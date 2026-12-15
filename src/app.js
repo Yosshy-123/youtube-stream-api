@@ -19,8 +19,8 @@ function acceptsGzip(header) {
   for (const part of header.split(',')) {
     const [rawName, ...params] = part.trim().split(';');
     const name = rawName.trim().toLowerCase();
-    const q = params.map((p) => p.trim()).find((p) => p.toLowerCase().startsWith('q='));
-    const refused = q !== undefined && Number(q.slice(2)) === 0;
+    const q = params.map((p) => p.trim()).find((p) => /^q\s*=/i.test(p));
+    const refused = q !== undefined && Number(q.slice(q.indexOf('=') + 1).trim()) === 0;
     if (name === 'gzip') return !refused;
     if (name === '*') star = !refused;
   }
@@ -53,10 +53,8 @@ function createHandler(service, { bodyCacheTtlMs = 0, bodyCacheMaxEntries = 256 
       'Content-Length': body.length,
       ...extraHeaders,
     };
-    if (useGzip) {
-      headers['Content-Encoding'] = 'gzip';
-      headers['Vary'] = 'Accept-Encoding';
-    }
+    headers['Vary'] = 'Accept-Encoding';
+    if (useGzip) headers['Content-Encoding'] = 'gzip';
     const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
     headers['X-Response-Time'] = `${ms.toFixed(1)}ms`;
     res.writeHead(code, headers);
@@ -129,12 +127,14 @@ function createHandler(service, { bodyCacheTtlMs = 0, bodyCacheMaxEntries = 256 
       // A disconnected client gets no answer; there is nobody to
       // read one, and writing to the dead socket only errors.
       if (controller.signal.aborted || isAbortError(e)) return;
+      const code =
+        Number.isInteger(e?.code) && e.code >= 400 && e.code <= 599 ? e.code : 500;
       await sendJson(
         req,
         res,
         startedAt,
-        e.code || 500,
-        { error: e.message || 'internal error' },
+        code,
+        { error: code === 500 ? 'internal error' : e.message || 'error' },
         e.cached === true,
         e.headers
       );

@@ -219,3 +219,17 @@ test('client disconnect aborts the signal handed to the service', async () => {
   assert.equal(seenSignal.aborted, true, 'disconnect propagates to the upstream round');
   await Promise.race([pending, new Promise((r) => setTimeout(r, 1_000))]);
 });
+
+test('gzip q-value with spaces is honored and internal errors are generic', async () => {
+  const big = { getStreams: async () => ({ payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) }, cached: false, complete: false }) };
+  const handle = createHandler(big);
+  const res = mockRes();
+  await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip; q = 0' } }, res);
+  assert.equal(res.headers['Content-Encoding'], undefined);
+  assert.equal(res.headers.Vary, 'Accept-Encoding');
+  const broken = createHandler({ getStreams: async () => { throw new Error('secret internals'); } });
+  const res2 = mockRes();
+  await broken({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res2);
+  assert.equal(res2.code, 500);
+  assert.equal(JSON.parse(res2.body.toString()).error, 'internal error');
+});

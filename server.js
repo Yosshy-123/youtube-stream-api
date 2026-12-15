@@ -72,3 +72,13 @@ server.keepAliveTimeout = 75_000; // let API clients reuse their connection acro
 server.headersTimeout = 80_000;
 server.requestTimeout = 60_000;
 server.listen(config.port, () => console.log(`youtube-stream-api listening on :${config.port}`));
+
+// Graceful shutdown: stop accepting, let in-flight responses finish,
+// and drop idle keep-alive sockets so the process can exit.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    server.close(() => process.exit(0));
+    server.closeIdleConnections?.();
+    setTimeout(() => process.exit(0), 10_000).unref();
+  });
+}

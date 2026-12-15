@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
-const { createAgent } = require('../src/agent');
+const { createAgent, parseProxyUrl } = require('../src/agent');
 
 test('no proxy -> plain keep-alive agent', () => {
   const agent = createAgent(null);
@@ -211,4 +211,8 @@ test('CONNECT 200 hands the socket to TLS; success and TLS failure each settle e
   failingTls.emit('secureConnect');
   assert.equal(failureCallbacks, 1);
   assert.ok(failingTls.destroyCalls > destroysBefore);
+});
+
+test('IPv6 proxy literal parses to a bare hostname', () => {
+  assert.equal(parseProxyUrl('http://[::1]:8080/').hostname, '::1');
 });

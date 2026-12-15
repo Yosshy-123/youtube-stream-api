@@ -199,3 +199,8 @@ test('a tokenless 200 suppresses retries; invalid expiry caches, past expiry doe
   assert.equal(await pot.get('visitor-B'), null); // zero-wait: re-minting in the background
   await waitFor(() => state.hits === hitsAfterStale + 1, 're-mint of the uncached stale token');
 });
+
+test('provider URL with credentials is rejected at construction', () => {
+  const { parsePotProviderUrl } = require('../src/pot');
+  assert.throws(() => parsePotProviderUrl('http://user:pass@127.0.0.1:4416'));
+});

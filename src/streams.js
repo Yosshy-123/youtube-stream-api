@@ -13,7 +13,8 @@
 // Numeric fields arrive as strings; "0" is a real value and stays 0,
 // only a missing or unparseable value becomes null.
 const num = (v) => {
-  if (v == null || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'string' || !/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(v.trim())) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
@@ -24,9 +25,19 @@ const str = (v) => (typeof v === 'string' && v !== '' ? v : null);
 
 // "video/mp4; codecs=\"avc1.64002a\"" -> { container: 'mp4', codecs: 'avc1.64002a' }
 function parseMime(mimeType) {
-  const m = mimeType?.match(/^[^/]+\/([^;]+)(?:;\s*codecs="([^"]+)")?/);
-  return { container: m?.[1] ?? null, codecs: m?.[2] ?? null };
+  if (typeof mimeType !== 'string') return { container: null, codecs: null };
+  const m = mimeType.match(/^[^/;]+\/([^;\s]+)/);
+  const c = mimeType.match(/;\s*codecs=(?:"([^"]+)"|([^;\s]+))/i);
+  return {
+    container: m ? m[1].trim().toLowerCase() : null,
+    codecs: c ? (c[1] ?? c[2]) : null,
+  };
 }
+
+const trackOf = (f) =>
+  f.audioTrack && typeof f.audioTrack === 'object' && !Array.isArray(f.audioTrack)
+    ? f.audioTrack
+    : null;
 
 // Every field is always present; a value the source did not provide
 // is null, never a missing key. Formats are never dropped for a
@@ -53,11 +64,12 @@ function audioEntry(f) {
     bitrate: num(f.bitrate),
     sampleRate: num(f.audioSampleRate),
     size: num(f.contentLength),
-    track: f.audioTrack
+    track: trackOf(f)
       ? {
-          id: str(f.audioTrack.id),
-          label: str(f.audioTrack.displayName),
-          isDefault: f.audioTrack.audioIsDefault == null ? null : !!f.audioTrack.audioIsDefault,
+          id: str(trackOf(f).id),
+          label: str(trackOf(f).displayName),
+          isDefault:
+            typeof trackOf(f).audioIsDefault === 'boolean' ? trackOf(f).audioIsDefault : null,
         }
       : null,
     url: f.url,
@@ -83,15 +95,18 @@ function shapeVideo(formats) {
   const seen = new Set();
   const kept = [];
   for (const f of formats) {
-    if (f.itag != null) {
-      if (seen.has(f.itag)) continue;
-      seen.add(f.itag);
+    const itag = num(f.itag);
+    if (itag != null) {
+      if (seen.has(itag)) continue;
+      seen.add(itag);
     }
     kept.push(f);
   }
   kept.sort(
     (a, b) =>
-      (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0)
+      (num(b.height) || 0) - (num(a.height) || 0) ||
+      (num(b.fps) || 0) - (num(a.fps) || 0) ||
+      (num(b.bitrate) || 0) - (num(a.bitrate) || 0)
   );
   return kept.map(videoEntry);
 }
@@ -114,12 +129,12 @@ function shapeAudio(formats) {
   const byIdentity = new Map();
   const kept = [];
   for (const f of formats) {
-    if (f.itag == null) {
-      kept.push({ f, trackId: f.audioTrack?.id ?? null });
+    if (num(f.itag) == null) {
+      kept.push({ f, trackId: str(trackOf(f)?.id) });
       continue;
     }
-    const trackId = f.audioTrack?.id ?? null;
-    const key = `${f.itag}|${trackId}`;
+    const trackId = str(trackOf(f)?.id);
+    const key = `${num(f.itag)}|${trackId}`;
     const prev = byIdentity.get(key);
     if (!prev) {
       const entry = { f, trackId, drc: isDrc(f.url) };
@@ -131,19 +146,27 @@ function shapeAudio(formats) {
     }
   }
 
-  const defaultId = kept.find((e) => e.f.audioTrack?.audioIsDefault)?.trackId ?? null;
+  const defaultIds = new Set(
+    kept.filter((e) => trackOf(e.f)?.audioIsDefault === true).map((e) => e.trackId)
+  );
   const trackBest = new Map();
+  const trackOrder = new Map();
   for (const e of kept) {
-    e.primary = e.trackId === null || e.trackId === defaultId;
+    e.primary = e.trackId === null || defaultIds.has(e.trackId);
+    if (!trackOrder.has(e.trackId)) trackOrder.set(e.trackId, trackOrder.size);
     if (!e.primary) {
-      trackBest.set(e.trackId, Math.max(trackBest.get(e.trackId) ?? 0, e.f.bitrate || 0));
+      trackBest.set(
+        e.trackId,
+        Math.max(trackBest.get(e.trackId) ?? 0, num(e.f.bitrate) || 0)
+      );
     }
   }
   kept.sort(
     (a, b) =>
       (a.primary ? 0 : 1) - (b.primary ? 0 : 1) ||
       (trackBest.get(b.trackId) ?? 0) - (trackBest.get(a.trackId) ?? 0) ||
-      (b.f.bitrate || 0) - (a.f.bitrate || 0)
+      trackOrder.get(a.trackId) - trackOrder.get(b.trackId) ||
+      (num(b.f.bitrate) || 0) - (num(a.f.bitrate) || 0)
   );
   return kept.map((e) => audioEntry(e.f));
 }
@@ -153,10 +176,17 @@ function shapeAudio(formats) {
 // this to treat an OK playability with zero usable formats as a
 // failed fetch instead of a successful empty answer.
 const isUsableFormat = (f) =>
-  !!f?.url && (f.mimeType?.startsWith('video/') || f.mimeType?.startsWith('audio/'));
+  typeof f?.url === 'string' &&
+  f.url !== '' &&
+  typeof f.mimeType === 'string' &&
+  /^(video|audio)\//i.test(f.mimeType);
 
-const hasUsableStreams = (data) =>
-  (data?.streamingData?.adaptiveFormats || []).some(isUsableFormat);
+const adaptiveFormats = (data) =>
+  Array.isArray(data?.streamingData?.adaptiveFormats)
+    ? data.streamingData.adaptiveFormats
+    : [];
+
+const hasUsableStreams = (data) => adaptiveFormats(data).some(isUsableFormat);
 
 function groupStreams(adaptiveSources) {
   // Only adaptiveFormats are consumed. A source response may also
@@ -164,9 +194,9 @@ function groupStreams(adaptiveSources) {
   const video = [];
   const audio = [];
   for (const data of adaptiveSources) {
-    for (const f of data.streamingData?.adaptiveFormats || []) {
+    for (const f of adaptiveFormats(data)) {
       if (!isUsableFormat(f)) continue;
-      if (f.mimeType.startsWith('video/')) video.push(f);
+      if (/^video\//i.test(f.mimeType)) video.push(f);
       else audio.push(f);
     }
   }
@@ -181,18 +211,20 @@ function buildPayload(id, adaptiveSources) {
   const streams = groupStreams(adaptiveSources);
   // An empty string is a missing value, not an answer: an empty
   // title (or duration) from one source falls through to the next.
-  const first = (pick) => {
+  const first = (pick, valid) => {
     for (const data of adaptiveSources) {
       const v = pick(data);
-      if (v != null && v !== '') return v;
+      if (valid(v)) return v;
     }
     return null;
   };
   return {
     id,
-    title: str(first((d) => d.videoDetails?.title)),
-    duration: num(first((d) => d.videoDetails?.lengthSeconds)),
-    expiresInSeconds: num(first((d) => d.streamingData?.expiresInSeconds)),
+    title: first((d) => d.videoDetails?.title, (v) => str(v) !== null),
+    duration: num(first((d) => d.videoDetails?.lengthSeconds, (v) => num(v) !== null)),
+    expiresInSeconds: num(
+      first((d) => d.streamingData?.expiresInSeconds, (v) => num(v) !== null)
+    ),
     streams,
   };
 }

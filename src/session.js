@@ -36,7 +36,8 @@ function fetchSession(agent) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(visitorId ? { visitorId, cookie } : null);
+      const ok = typeof visitorId === 'string' && /^[\x21-\x7e]+$/.test(visitorId);
+      resolve(ok ? { visitorId, cookie } : null);
     };
     const timer = setTimeout(() => {
       req.destroy();
@@ -56,11 +57,15 @@ function fetchSession(agent) {
       (res) => {
         if (res.statusCode !== 200) {
           res.on('error', () => {});
-          res.resume();
+          req.destroy();
           done(null);
           return;
         }
-        const cookie = (res.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ') || null;
+        const cookie =
+          (res.headers['set-cookie'] || [])
+            .map((c) => c.split(';')[0].trim())
+            .filter((c) => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[\x21-\x7e]*$/.test(c))
+            .join('; ') || null;
         const decoded = isGzipEncoded(res.headers['content-encoding']) ? res.pipe(zlib.createGunzip()) : res;
         // A piped response's own error does not reach the gunzip
         // stream, and an unlistened error event would crash the

@@ -57,11 +57,13 @@ function parseProxyUrl(raw) {
   } catch {
     throw invalid();
   }
-  return { hostname: url.hostname, port, username, password };
+  const hostname = url.hostname.replace(/^\[(.*)\]$/, '$1');
+  return { hostname, port, username, password };
 }
 
 function connectViaProxy(proxy, options, cb) {
-  const headers = { Host: `${options.host}:443` };
+  const targetPort = options.port || 443;
+  const headers = { Host: `${options.host}:${targetPort}` };
   if (proxy.username || proxy.password) {
     const auth = `${proxy.username}:${proxy.password}`;
     headers['Proxy-Authorization'] = `Basic ${Buffer.from(auth).toString('base64')}`;
@@ -107,15 +109,16 @@ function connectViaProxy(proxy, options, cb) {
     host: proxy.hostname,
     port: proxy.port,
     method: 'CONNECT',
-    path: `${options.host}:443`,
+    path: `${options.host}:${targetPort}`,
     headers,
   });
-  req.on('connect', (res, sock) => {
+  req.on('connect', (res, sock, head) => {
     socket = sock;
     if (res.statusCode !== 200) {
       done(new Error(`proxy CONNECT failed: ${res.statusCode}`));
       return;
     }
+    if (head && head.length) sock.unshift(head);
     tlsSocket = tls.connect({ socket, servername: options.host });
     tlsSocket.once('secureConnect', () => {
       tlsSocket.removeListener('error', onError);

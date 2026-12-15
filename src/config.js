@@ -7,7 +7,9 @@ const { parsePotProviderUrl } = require('./pot');
 // A malformed numeric env var must fall back to the default, never
 // become NaN (a NaN cache TTL would silently make entries immortal).
 const numEnv = (name, fallback) => {
-  const n = Number(process.env[name]);
+  const raw = process.env[name];
+  if (typeof raw !== 'string' || !/^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/.test(raw)) return fallback;
+  const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 
@@ -31,9 +33,9 @@ const CACHE_TTL_MAX_MS = 21_540_000;
 // The proxy and PO-provider URLs are validated at startup: a
 // malformed value must fail loudly here, not degrade silently into
 // direct connections or token-less requests.
-const httpsProxy = process.env.HTTPS_PROXY || null; // uppercase only; lowercase variants are ignored
+const httpsProxy = process.env.HTTPS_PROXY?.trim() || null; // uppercase only; lowercase variants are ignored
 if (httpsProxy) parseProxyUrl(httpsProxy);
-const potProviderUrl = process.env.POT_PROVIDER_URL || null; // optional bgutil PO token provider, e.g. http://127.0.0.1:4416
+const potProviderUrl = process.env.POT_PROVIDER_URL?.trim() || null; // optional bgutil PO token provider, e.g. http://127.0.0.1:4416
 if (potProviderUrl) parsePotProviderUrl(potProviderUrl);
 
 module.exports = {

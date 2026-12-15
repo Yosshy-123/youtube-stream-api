@@ -691,3 +691,27 @@ test('a cached empty answer is evicted and refetched, never served as a success'
   assert.ok(called.includes('VISIONOS'), 'the empty cached entry was not served');
   assert.equal(cached, false);
 });
+
+test('negative-cache hits do not re-arm the refusal cooldown', async () => {
+  let fetches = 0;
+  const svc = makeService(async (id, client, sess) => {
+    fetches++;
+    if (id === 'ABCDEFGHIJK') return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
+    if (sess?.visitorId === 'v1') return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
+    return okData(client.context.clientName);
+  }, { refusalCooldownMs: 200, negativeCacheMs: 10_000, goneCacheMs: 10_000 });
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
+  const afterFirst = fetches;
+  await sleep(120);
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
+  assert.equal(fetches, afterFirst, 'second answer came from the negative cache');
+  await sleep(120); // past the original cooldown, inside a re-armed one
+  const { payload } = await svc.getStreams('LMNOPQRSTUV');
+  assert.equal(payload.streams.video[0].itag, 137, 'retry loop still runs for a new video');
+});
+
+test('complete requires fresh sources and both groups', async () => {
+  const svc = makeService(async (id, client) => okData(client.context.clientName));
+  const first = await svc.getStreams('ABCDEFGHIJK');
+  assert.equal(first.complete, false, 'video-only payload is not complete');
+});
