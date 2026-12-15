@@ -27,13 +27,18 @@
 //      track), so it is never fetched on any other path — it exists
 //      to keep a usable payload when every primary adaptive source
 //      fails at once.
-//   5. A request in which refusals dominate arms a short
-//      cross-request cooldown (config.refusalCooldownMs): while it
-//      runs, each request still tries every client once — cached
-//      answers are served as usual, and a recovered egress is picked
-//      up on the very next request — but the session-refresh retry
-//      loop (layer 3) is skipped, so a flagged egress is not
-//      hammered while it is refusing.
+//   5. A round in which every source failed and refusals dominate
+//      the fresh fetches arms a short cross-request cooldown
+//      (config.refusalCooldownMs; an upstream Retry-After extends
+//      it). Both primaries refusing arms it provisionally, so a
+//      burst of rounds does not each spend a retry loop; the
+//      arming round itself is exempt and clears it on success.
+//      While it runs, each request still tries every client at
+//      most once — cached answers are served as usual, and a
+//      recovered egress is picked up on the very next request —
+//      but the session-refresh retry loop (layer 3) is skipped,
+//      so a flagged egress is not hammered while it is refusing.
+//      Negative-cache hits never arm or extend it.
 //   6. A partial refusal — some source answered, another refused —
 //      is answered immediately from what arrived, and the refused
 //      session is replaced in the background (at most once a minute
@@ -46,12 +51,6 @@
 // fallback decisions, is never response-cached, never makes a
 // payload complete, and is not a 404 for the gone-video judgement
 // (which stays "both primaries 404").
-//
-// A queue-full 503 is local overload, not upstream evidence: it is
-// never negative-cached, and once one occurs the round spends no
-// fallback fetches (IOS, retries, IOS_PRODUCER) piling onto the
-// queue — a partial payload is answered as-is, otherwise the 503
-// surfaces with its Retry-After.
 //
 // Failed client fetches are negative-cached per video for a short
 // window, so repeat requests for a refused or gone video spend no
@@ -135,6 +134,7 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
   // (0 = not cooling down). Armed by a refusal-dominated round,
   // below.
   let cooldownUntil = 0;
+  let cooldownOwner = null; // round that armed it; its own retry loop is exempt
   // Negative cache: a client fetch that failed for a video is not
   // repeated inside its window (see recordFailures). Without it, a
   // refused or gone video costs a full upstream round on every
@@ -161,13 +161,20 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
         failures.set(key, failed);
         const err = httpError(failed.error.code, failed.error.message, failed.error.headers);
         if (failed.error.upstreamStatusCode) err.upstreamStatusCode = failed.error.upstreamStatusCode;
+        if (failed.error.retryAfterMs) err.retryAfterMs = failed.error.retryAfterMs;
         if (failed.error.sessionUsed) err.sessionUsed = failed.error.sessionUsed;
         err.fromNegativeCache = true;
         throw err;
       }
       failures.delete(key); // expired: do not leave it behind
     }
-    const sess = await raceAbort(ensureSession(), signal);
+    let sess;
+    try {
+      sess = await raceAbort(ensureSession(), signal);
+    } catch (e) {
+      if (e && typeof e === 'object' && !isAbortError(e)) e.fromSession = true;
+      throw e;
+    }
     throwIfAborted(signal);
     let data;
     try {
@@ -222,7 +229,7 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
   function refreshRefusedSessionsInBackground(results) {
     const seen = new Set();
     for (const r of results) {
-      if (!refused(r)) continue;
+      if (!refused(r) || r.reason.fromNegativeCache) continue;
       const sess = r.reason?.sessionUsed;
       if (!sess?.visitorId || seen.has(sess.visitorId)) continue;
       seen.add(sess.visitorId);
@@ -292,6 +299,7 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
   }
 
   async function getStreamsOnce(id, signal) {
+    const round = {};
     // Lazy session resolution (see the header). ensureSession()
     // memoizes; adoptSession() swaps in a refreshed session after a
     // refusal so later fetches in this request use the fresh one.
@@ -316,7 +324,6 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
     // including failed ones — came from cache; any fresh upstream
     // fetch makes it a MISS.
     let allCached = true;
-    let sawQueueFull = false;
     const attempt = (name) =>
       getPlayer(id, name, ensureSession, signal).then(
         (r) => {
@@ -325,7 +332,6 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
         },
         (e) => {
           if (!e.fromNegativeCache) allCached = false;
-          if (e.code === 503) sawQueueFull = true;
           throw e;
         }
       );
@@ -344,18 +350,32 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
       vr.reason?.code === 404;
 
     let ios = null;
-    if (visionos.status === 'rejected' && vr.status === 'fulfilled' && !sawQueueFull) {
+    if (visionos.status === 'rejected' && vr.status === 'fulfilled') {
       // Layer 2: VR answered, so a payload exists either way. IOS
       // takes VISIONOS's place right away on the same session; no
       // session-refresh retry is spent completing the set.
       ios = await settled(attempt('ios'));
       throwIfAborted(signal);
-    } else if (visionos.status === 'rejected' && vr.status === 'rejected' && !videoGone() && !sawQueueFull) {
+    } else if (visionos.status === 'rejected' && vr.status === 'rejected' && !videoGone()) {
+      // Both primaries refused: arm the cooldown provisionally so
+      // rounds starting now do not each spend their own retry loop
+      // against a refusing egress. This round is exempt (it owns
+      // the cooldown); success below clears it.
+      const freshRefusals = primaries.filter(
+        (r) => refused(r) && !r.reason.fromNegativeCache
+      );
+      if (freshRefusals.length === primaries.length && Date.now() >= cooldownUntil) {
+        cooldownUntil = Date.now() + refusalCooldownMs;
+        cooldownOwner = round;
+      }
       // Layer 3: nothing answered. Back off first, then replace the
       // session and retry only the refused primaries. Skipped
       // entirely while a refusal cooldown (layer 5) runs.
       for (const delay of retryDelaysMs) {
-        if (Date.now() < cooldownUntil) break;
+        if (Date.now() < cooldownUntil && cooldownOwner !== round) break;
+        // An explicit upstream Retry-After outranks the fixed
+        // backoff: do not retry inside the window it named.
+        if (primaries.some((r) => r.reason?.retryAfterMs > delay)) break;
         if (!primaries.some(refused)) break;
         await sleep(delay + Math.random() * 100, signal);
         const fresh = await raceAbort(currentSession(sess), signal);
@@ -367,9 +387,8 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
         throwIfAborted(signal);
         [visionos, vr] = primaries;
         if (visionos.status === 'fulfilled' || vr.status === 'fulfilled') break;
-        if (sawQueueFull) break;
       }
-      if (visionos.status === 'rejected' && !videoGone() && !sawQueueFull) {
+      if (visionos.status === 'rejected' && !videoGone()) {
         ios = await settled(attempt('ios'));
         throwIfAborted(signal);
       }
@@ -377,10 +396,9 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
 
     // Layer 4: the final fallback (see the header). Only when no
     // adaptive source answered at all — and never for a gone video,
-    // where IOS_PRODUCER would 404 just the same, nor onto a full
-    // queue.
+    // where IOS_PRODUCER would 404 just the same.
     let producer = null;
-    if (!videoGone() && !sawQueueFull && [visionos, ios, vr].every((r) => r?.status !== 'fulfilled')) {
+    if (!videoGone() && [visionos, ios, vr].every((r) => r?.status !== 'fulfilled')) {
       producer = await settled(attempt('producer'));
       throwIfAborted(signal);
     }
@@ -389,16 +407,14 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
 
     // Record this round's final failures so repeat requests inside
     // the window spend no upstream fetch on them. A gone video gets
-    // the longer window; everything else the shorter one. A
-    // queue-full 503 is local overload and is never recorded: the
-    // next request must be free to try again at once.
+    // the longer window; everything else the shorter one.
     const recordFailures = () => {
       const now = Date.now();
       for (const [key, entry] of failures) if (now >= entry.until) failures.delete(key);
       const names = [['visionos', visionos], ['ios', ios], ['vr', vr], ['producer', producer]];
       for (const [name, r] of names) {
         if (r?.status !== 'rejected' || r.reason.fromNegativeCache) continue;
-        if (r.reason.code === 503 || isAbortError(r.reason)) continue;
+        if (isAbortError(r.reason) || r.reason.fromSession) continue;
         const ttl = videoGone() ? goneCacheMs : negativeCacheMs;
         if (ttl > 0) {
           failures.delete(`${name}:${id}`); // re-insert as the newest entry
@@ -418,19 +434,18 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
       // — every client refused, or all but one (e.g. VISIONOS 404
       // while VR, IOS and IOS_PRODUCER all refuse: the egress is
       // refusing even though one answer was not a refusal). A lone
-      // refusal among other failures never arms it, and a round cut
-      // short by a full queue is not evidence about the egress.
-      if (!sawQueueFull && attempted.filter(refused).length * 2 > attempted.length) {
-        cooldownUntil = Date.now() + refusalCooldownMs;
+      // refusal among other failures never arms it.
+      const fresh = attempted.filter((r) => !r.reason.fromNegativeCache);
+      if (fresh.length && fresh.filter(refused).length * 2 > fresh.length) {
+        const retryAfterMs = Math.max(0, ...fresh.map((r) => r.reason.retryAfterMs || 0));
+        cooldownUntil = Date.now() + Math.max(refusalCooldownMs, retryAfterMs);
+        cooldownOwner = round;
       }
-      // Surface a queue-full 503 first (the client should retry
-      // after the Retry-After, whatever else happened), then a
-      // refusal (LOGIN_REQUIRED's 403 first, then an HTTP-level
-      // 403's 502), so a refused egress is not masked by another
-      // client's 404; otherwise the first rejection in
+      // Surface a refusal first (LOGIN_REQUIRED's 403, then an
+      // HTTP-level 403's 502), so a refused egress is not masked
+      // by another client's 404; otherwise the first rejection in
       // client-priority order.
       const surfaced =
-        attempted.find((r) => r.reason?.code === 503) ??
         attempted.find((r) => r.reason?.code === 403) ??
         attempted.find((r) => r.reason?.upstreamStatusCode === 403 || r.reason?.upstreamStatusCode === 429) ??
         attempted[0];
@@ -441,16 +456,28 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
     // Layer 6: a usable payload exists and some source refused —
     // replace the refused session in the background.
     if (results.some(refused)) refreshRefusedSessionsInBackground(results);
+    if (cooldownOwner === round) {
+      cooldownUntil = 0;
+      cooldownOwner = null;
+    }
 
     try {
+      const payload = buildPayload(id, adaptiveResults.map((r) => r.value.data));
+      const trackSource = visionos.status === 'fulfilled' ? visionos : ios;
       return {
-        payload: buildPayload(id, adaptiveResults.map((r) => r.value.data)),
+        payload,
         cached: allCached,
-        // Complete = a track-complete source and VR both answered;
-        // only complete payloads may be body-cached by the HTTP layer.
+        // Complete = a track-complete source and VR both answered
+        // with fresh fetches and both groups are present; only
+        // complete payloads may be body-cached by the HTTP layer,
+        // so a body never outlives the URLs inside it.
         complete:
           vr.status === 'fulfilled' &&
-          (visionos.status === 'fulfilled' || ios?.status === 'fulfilled'),
+          !vr.value.cached &&
+          trackSource?.status === 'fulfilled' &&
+          !trackSource.value.cached &&
+          payload.streams.video.length > 0 &&
+          payload.streams.audio.length > 0,
       };
     } catch (e) {
       e.cached = allCached;

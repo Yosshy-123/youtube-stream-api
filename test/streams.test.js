@@ -245,3 +245,42 @@ test('container and codecs split from mimeType', () => {
   assert.equal(p.streams.video[0].container, 'webm');
   assert.equal(p.streams.video[0].codecs, 'vp09.00.50.08');
 });
+
+test('malformed upstream shapes never throw and never leak wrong types', () => {
+  const p = buildPayload('ABCDEFGHIJK', [
+    { videoDetails: { title: 42, lengthSeconds: 'abc' }, streamingData: { adaptiveFormats: 'nope' } },
+    {
+      videoDetails: { title: 'Real', lengthSeconds: '60' },
+      streamingData: {
+        expiresInSeconds: '21540',
+        adaptiveFormats: [
+          fmt({ itag: '137', height: true, bitrate: [] }),
+          fmt({ itag: 137, height: 720 }),
+          fmt({ itag: 140, mimeType: 123, url: 'https://x/bad-mime' }),
+          audioFmt({ itag: 251, url: 42 }),
+          audioFmt({ itag: 250, mimeType: 'AUDIO/WEBM; foo=bar; codecs=opus', audioTrack: 'x' }),
+        ],
+      },
+    },
+  ]);
+  assert.equal(p.title, 'Real');
+  assert.equal(p.duration, 60);
+  assert.deepEqual(p.streams.video.map((v) => v.itag), [137]);
+  assert.equal(p.streams.video[0].height, null);
+  assert.equal(p.streams.audio.length, 1);
+  assert.equal(p.streams.audio[0].container, 'webm');
+  assert.equal(p.streams.audio[0].codecs, 'opus');
+  assert.equal(p.streams.audio[0].track, null);
+});
+
+test('non-default audio tracks stay grouped when best bitrates tie', () => {
+  const track = (id) => ({ id, displayName: id, audioIsDefault: false });
+  const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
+    audioFmt({ itag: 251, bitrate: 140_000, audioTrack: track('es'), url: 'https://x/es140' }),
+    audioFmt({ itag: 251, bitrate: 140_000, audioTrack: track('fr'), url: 'https://x/fr140' }),
+    audioFmt({ itag: 250, bitrate: 128_000, audioTrack: track('es'), url: 'https://x/es128' }),
+    audioFmt({ itag: 250, bitrate: 128_000, audioTrack: track('fr'), url: 'https://x/fr128' }),
+  ] })]);
+  assert.deepEqual(p.streams.audio.map((a) => a.url),
+    ['https://x/es140', 'https://x/es128', 'https://x/fr140', 'https://x/fr128']);
+});

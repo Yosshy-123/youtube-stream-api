@@ -12,21 +12,22 @@
 // client spends no upstream fetch. A running job is the wrapped
 // function's own responsibility to abort.
 
-const { httpError, abortError } = require('./errors');
+const { abortError } = require('./errors');
 
-// maxQueue is the caller's explicit bound on waiting jobs; omitting
-// it means the queue is unbounded.
-function limitConcurrency(fn, max, maxQueue) {
+// Jobs beyond the cap wait in an unbounded queue, oldest first.
+function limitConcurrency(fn, max) {
   let active = 0;
-  const queue = []; // waiting jobs only, oldest first
+  const queue = []; // waiting jobs, oldest first; consumed via head
+  let head = 0;
 
   const pump = () => {
-    while (active < max && queue.length > 0) {
-      const job = queue.shift();
-      if (job.signal?.aborted) {
-        job.reject(abortError());
-        continue;
+    while (active < max && head < queue.length) {
+      const job = queue[head++];
+      if (head > 1024 && head * 2 >= queue.length) {
+        queue.splice(0, head);
+        head = 0;
       }
+      if (job.cancelled || job.signal?.aborted) continue;
       // Running now: queue-drop no longer applies.
       if (job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
       active++;
@@ -48,16 +49,12 @@ function limitConcurrency(fn, max, maxQueue) {
         reject(abortError());
         return;
       }
-      if (active >= max && maxQueue !== undefined && queue.length >= maxQueue) {
-        reject(httpError(503, 'upstream queue full', { 'Retry-After': '1' }));
-        return;
-      }
-      const job = { args, resolve, reject, signal, onAbort: null };
+      const job = { args, resolve, reject, signal, onAbort: null, cancelled: false };
       if (signal) {
         job.onAbort = () => {
-          const i = queue.indexOf(job);
-          if (i === -1) return; // already running or settled
-          queue.splice(i, 1);
+          if (job.cancelled) return;
+          job.cancelled = true;
+          job.args = null; // release the session/cookie it carried
           reject(abortError());
         };
         signal.addEventListener('abort', job.onAbort, { once: true });

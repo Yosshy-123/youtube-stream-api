@@ -93,11 +93,11 @@ test('invalid JSON -> 502', async () => {
   );
 });
 
-test('network error -> 502 with the original message', async () => {
+test('network error -> 502 with a generic message', async () => {
   const fetchPlayer = makeClient((options, cb, req) => req.emit('error', new Error('socket hang up')));
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && e.message === 'socket hang up'
+    (e) => e.code === 502 && e.message === 'upstream request failed'
   );
 });
 
@@ -230,4 +230,14 @@ test('abort before and during the fetch surfaces as AbortError; corrupt gzip is 
     () => cut('ABCDEFGHIJK', CLIENTS.visionos, null),
     (e) => e.code === 502 && /could not be decoded/.test(e.message)
   );
+});
+
+test('non-object JSON and 429 Retry-After are mapped safely', async () => {
+  const nullClient = makeClient((options, cb) => cb(fakeRes(200, 'null')));
+  await assert.rejects(() => nullClient('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) => e.code === 502);
+  const limited = makeClient((options, cb) =>
+    cb(fakeRes(429, 'slow down', { 'retry-after': '30' })));
+  await assert.rejects(() => limited('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) => e.code === 502 && e.upstreamStatusCode === 429 && e.retryAfterMs === 30_000);
 });

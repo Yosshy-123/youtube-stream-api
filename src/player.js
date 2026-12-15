@@ -139,7 +139,7 @@ function createPlayerClient({ agent, apiKey, timeoutMs, requestImpl = https.requ
       }).catch((e) => {
         if (signal?.aborted || isAbortError(e)) throw abortError();
         if (timedOut) throw httpError(502, 'upstream timeout');
-        throw httpError(502, e.message || 'upstream request failed');
+        throw httpError(502, 'upstream request failed');
       });
       resRef = res;
 
@@ -148,14 +148,24 @@ function createPlayerClient({ agent, apiKey, timeoutMs, requestImpl = https.requ
         throw abortError();
       }
       if (res.statusCode !== 200) {
-        res.on('error', () => {}); // draining must not crash the process
-        res.resume();
+        // The error body is not read: destroy instead of draining
+        // an unbounded body on a pooled socket.
+        res.on('error', () => {});
+        destroyUpstream(new Error(`upstream HTTP ${res.statusCode}`));
         // The upstream status rides along on the error: an HTTP-level 403
         // or 429 is a refusal just like LOGIN_REQUIRED, and service.js treats it
         // as one (session replacement + retry). The outward answer stays
         // 502 either way — only the retry behaviour changes.
         const err = httpError(502, `upstream HTTP ${res.statusCode}`);
         if (res.statusCode === 403 || res.statusCode === 429) err.upstreamStatusCode = res.statusCode;
+        if (res.statusCode === 429) {
+          const retryAfter = res.headers?.['retry-after'];
+          const seconds = Number(retryAfter);
+          const ms = Number.isFinite(seconds)
+            ? seconds * 1000
+            : Date.parse(retryAfter) - Date.now();
+          if (Number.isFinite(ms) && ms > 0) err.retryAfterMs = Math.min(ms, 3_600_000);
+        }
         throw err;
       }
       const decoded = isGzipEncoded(res.headers?.['content-encoding'])
@@ -183,11 +193,16 @@ function createPlayerClient({ agent, apiKey, timeoutMs, requestImpl = https.requ
         if (timedOut) throw httpError(502, 'upstream timeout');
         throw httpError(502, 'upstream response could not be decoded');
       }
+      let parsed;
       try {
-        return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch {
         throw httpError(502, 'upstream returned invalid JSON');
       }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw httpError(502, 'upstream returned invalid JSON');
+      }
+      return parsed;
     } finally {
       if (deadline) clearTimeout(deadline);
       if (signal) signal.removeEventListener('abort', onAbort);

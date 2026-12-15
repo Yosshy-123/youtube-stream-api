@@ -36,7 +36,7 @@ function parsePotProviderUrl(raw) {
     throw invalid();
   }
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) throw invalid();
-  if (url.search || url.hash) throw invalid();
+  if (url.search || url.hash || url.username || url.password) throw invalid();
   return text.replace(/\/+$/, '');
 }
 
@@ -78,8 +78,10 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
         failedUntil.set(binding, Date.now() + FAILURE_SUPPRESS_MS);
         return null;
       }
-      const { poToken, expiresAt } = await res.json();
-      if (!poToken) {
+      const text = await res.text();
+      if (text.length > 65_536) throw new Error('PO provider response too large');
+      const { poToken, expiresAt } = JSON.parse(text);
+      if (typeof poToken !== 'string' || poToken === '') {
         failedUntil.set(binding, Date.now() + FAILURE_SUPPRESS_MS);
         return null;
       }
