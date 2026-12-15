@@ -1,0 +1,42 @@
+{
+  "name": "youtube-stream-api",
+  "version": "1.0.0",
+  "description": "Speed-first API: video ID in, googlevideo stream URLs out (JSON)",
+  "main": "server.js",
+  "type": "commonjs",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yosshy-123/youtube-stream-api.git"
+  },
+  "homepage": "https://github.com/Yosshy-123/youtube-stream-api#readme",
+  "bugs": {
+    "url": "https://github.com/Yosshy-123/youtube-stream-api/issues"
+  },
+  "keywords": [
+    "youtube",
+    "stream",
+    "api",
+    "innertube",
+    "googlevideo",
+    "video",
+    "audio"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "server.js",
+    "src",
+    "README.md",
+    "API.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=90 --test-coverage-branches=85 --test-coverage-functions=90",
+    "check": "node -e \"const fs=require('fs'),cp=require('child_process'),path=require('path');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?(e.name==='node_modules'||e.name==='.git'?[]:walk(path.join(d,e.name))):e.name.endsWith('.js')?[path.join(d,e.name)]:[]);const files=walk('.');for(const f of files)cp.execFileSync(process.execPath,['--check',f],{stdio:'inherit'});console.log(files.length+' files OK')\""
+  },
+  "author": "Yosshy-123"
+}
