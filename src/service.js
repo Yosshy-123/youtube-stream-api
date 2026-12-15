@@ -47,12 +47,6 @@
 // payload complete, and is not a 404 for the gone-video judgement
 // (which stays "both primaries 404").
 //
-// A queue-full 503 is local overload, not upstream evidence: it is
-// never negative-cached, and once one occurs the round spends no
-// fallback fetches (IOS, retries, IOS_PRODUCER) piling onto the
-// queue — a partial payload is answered as-is, otherwise the 503
-// surfaces with its Retry-After.
-//
 // Failed client fetches are negative-cached per video for a short
 // window, so repeat requests for a refused or gone video spend no
 // upstream fetch; recovery is picked up when the window lapses.
@@ -316,7 +310,6 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
     // including failed ones — came from cache; any fresh upstream
     // fetch makes it a MISS.
     let allCached = true;
-    let sawQueueFull = false;
     const attempt = (name) =>
       getPlayer(id, name, ensureSession, signal).then(
         (r) => {
@@ -325,7 +318,6 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
         },
         (e) => {
           if (!e.fromNegativeCache) allCached = false;
-          if (e.code === 503) sawQueueFull = true;
           throw e;
         }
       );
@@ -344,13 +336,13 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
       vr.reason?.code === 404;
 
     let ios = null;
-    if (visionos.status === 'rejected' && vr.status === 'fulfilled' && !sawQueueFull) {
+    if (visionos.status === 'rejected' && vr.status === 'fulfilled') {
       // Layer 2: VR answered, so a payload exists either way. IOS
       // takes VISIONOS's place right away on the same session; no
       // session-refresh retry is spent completing the set.
       ios = await settled(attempt('ios'));
       throwIfAborted(signal);
-    } else if (visionos.status === 'rejected' && vr.status === 'rejected' && !videoGone() && !sawQueueFull) {
+    } else if (visionos.status === 'rejected' && vr.status === 'rejected' && !videoGone()) {
       // Layer 3: nothing answered. Back off first, then replace the
       // session and retry only the refused primaries. Skipped
       // entirely while a refusal cooldown (layer 5) runs.
@@ -367,9 +359,8 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
         throwIfAborted(signal);
         [visionos, vr] = primaries;
         if (visionos.status === 'fulfilled' || vr.status === 'fulfilled') break;
-        if (sawQueueFull) break;
       }
-      if (visionos.status === 'rejected' && !videoGone() && !sawQueueFull) {
+      if (visionos.status === 'rejected' && !videoGone()) {
         ios = await settled(attempt('ios'));
         throwIfAborted(signal);
       }
@@ -377,10 +368,9 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
 
     // Layer 4: the final fallback (see the header). Only when no
     // adaptive source answered at all — and never for a gone video,
-    // where IOS_PRODUCER would 404 just the same, nor onto a full
-    // queue.
+    // where IOS_PRODUCER would 404 just the same.
     let producer = null;
-    if (!videoGone() && !sawQueueFull && [visionos, ios, vr].every((r) => r?.status !== 'fulfilled')) {
+    if (!videoGone() && [visionos, ios, vr].every((r) => r?.status !== 'fulfilled')) {
       producer = await settled(attempt('producer'));
       throwIfAborted(signal);
     }
@@ -389,16 +379,14 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
 
     // Record this round's final failures so repeat requests inside
     // the window spend no upstream fetch on them. A gone video gets
-    // the longer window; everything else the shorter one. A
-    // queue-full 503 is local overload and is never recorded: the
-    // next request must be free to try again at once.
+    // the longer window; everything else the shorter one.
     const recordFailures = () => {
       const now = Date.now();
       for (const [key, entry] of failures) if (now >= entry.until) failures.delete(key);
       const names = [['visionos', visionos], ['ios', ios], ['vr', vr], ['producer', producer]];
       for (const [name, r] of names) {
         if (r?.status !== 'rejected' || r.reason.fromNegativeCache) continue;
-        if (r.reason.code === 503 || isAbortError(r.reason)) continue;
+        if (isAbortError(r.reason)) continue;
         const ttl = videoGone() ? goneCacheMs : negativeCacheMs;
         if (ttl > 0) {
           failures.delete(`${name}:${id}`); // re-insert as the newest entry
@@ -418,19 +406,15 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
       // — every client refused, or all but one (e.g. VISIONOS 404
       // while VR, IOS and IOS_PRODUCER all refuse: the egress is
       // refusing even though one answer was not a refusal). A lone
-      // refusal among other failures never arms it, and a round cut
-      // short by a full queue is not evidence about the egress.
-      if (!sawQueueFull && attempted.filter(refused).length * 2 > attempted.length) {
+      // refusal among other failures never arms it.
+      if (attempted.filter(refused).length * 2 > attempted.length) {
         cooldownUntil = Date.now() + refusalCooldownMs;
       }
-      // Surface a queue-full 503 first (the client should retry
-      // after the Retry-After, whatever else happened), then a
-      // refusal (LOGIN_REQUIRED's 403 first, then an HTTP-level
-      // 403's 502), so a refused egress is not masked by another
-      // client's 404; otherwise the first rejection in
+      // Surface a refusal first (LOGIN_REQUIRED's 403, then an
+      // HTTP-level 403's 502), so a refused egress is not masked
+      // by another client's 404; otherwise the first rejection in
       // client-priority order.
       const surfaced =
-        attempted.find((r) => r.reason?.code === 503) ??
         attempted.find((r) => r.reason?.code === 403) ??
         attempted.find((r) => r.reason?.upstreamStatusCode === 403 || r.reason?.upstreamStatusCode === 429) ??
         attempted[0];

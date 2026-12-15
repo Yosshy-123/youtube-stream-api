@@ -46,8 +46,7 @@ const fetchPlayer = limitConcurrency(
     apiKey: config.apiKey,
     timeoutMs: config.upstreamTimeoutMs,
   }),
-  config.upstreamConcurrency,
-  config.upstreamQueueMax
+  config.upstreamConcurrency
 );
 const cache = createTtlCache({ ttlMs: config.cacheTtlMs, maxEntries: config.cacheMaxEntries });
 const session = createSessionProvider({ agent, poolSize: config.sessionPoolSize, maxAgeMs: config.sessionMaxAgeMs });

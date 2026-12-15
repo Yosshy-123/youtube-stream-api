@@ -53,7 +53,6 @@ function createHandler(service, { bodyCacheTtlMs = 0, bodyCacheMaxEntries = 256 
       'Content-Length': body.length,
       ...extraHeaders,
     };
-    if (code === 503 && headers['Retry-After'] === undefined) headers['Retry-After'] = '1';
     if (useGzip) {
       headers['Content-Encoding'] = 'gzip';
       headers['Vary'] = 'Accept-Encoding';

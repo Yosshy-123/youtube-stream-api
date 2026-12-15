@@ -79,18 +79,7 @@ test('service errors propagate their status code', async () => {
   assert.equal(JSON.parse(res.body.toString()).error, 'login required');
   assert.equal(res.headers['X-Cache'], 'MISS');
 
-  // A 503 (upstream queue full) carries Retry-After so clients back
-  // off instead of hammering; a cached-flagged error reports HIT.
-  const busy = createHandler({
-    getStreams: async () => {
-      throw httpError(503, 'upstream queue full');
-    },
-  });
-  const res503 = mockRes();
-  await busy({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res503);
-  assert.equal(res503.code, 503);
-  assert.ok(Number(res503.headers['Retry-After']) >= 1, `Retry-After present, got ${res503.headers['Retry-After']}`);
-
+  // A cached-flagged error reports HIT.
   const cachedErr = createHandler({
     getStreams: async () => {
       const e = httpError(404, 'gone');

@@ -44,8 +44,7 @@ module.exports = {
   cacheMaxEntries: 1_000,
   upstreamTimeoutMs: 3_000, // per-fetch total deadline, headers and body: a hung primary must not stall the response when the other primary already answered (normal fetch ~200ms, observed tail ~800ms)
   upstreamConcurrency: 12, // measured knee for 20-video bursts (8 has a bad tail, 16 no better, 24 worse)
-  upstreamQueueMax: 128, // queued player fetches beyond this are refused with 503 instead of piling up upstream load
-  negativeCacheMs: 15_000, // a failed client fetch is not retried for the same video inside this window (queue-full 503s excepted)
+  negativeCacheMs: 15_000, // a failed client fetch is not retried for the same video inside this window
   goneCacheMs: 60_000, // both primaries 404: the video is gone, do not re-ask upstream inside this window
   // Bot-wall resilience (see session.js / service.js / pot.js):
   sessionPoolSize: 2, // rotating visitor sessions; one flagged session poisons only its own requests

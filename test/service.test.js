@@ -611,35 +611,6 @@ test('an OK response with zero formats is a failure: fallback runs, never respon
   assert.equal(counts.IOS_PRODUCER, 1);
 });
 
-test('503 queue-full: no fallback is spent and the failure is not negative-cached', async () => {
-  const counts = {};
-  const svc = makeService(async (id, client) => {
-    const name = client.context.clientName;
-    counts[name] = (counts[name] || 0) + 1;
-    if (id === 'ABCDEFGHIJK' && (name === 'VISIONOS' || name === 'ANDROID_VR')) {
-      throw httpError(503, 'upstream queue full');
-    }
-    if (id === 'LMNOPQRSTUV' && name === 'VISIONOS') throw httpError(503, 'upstream queue full');
-    return okData(name);
-  }, { negativeCacheMs: 60_000, goneCacheMs: 60_000 });
-
-  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 503);
-  assert.equal(counts.IOS || 0, 0, 'no IOS fallback on top of a full queue');
-  assert.equal(counts.IOS_PRODUCER || 0, 0, 'no producer fallback on top of a full queue');
-  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 503);
-  assert.equal(counts.VISIONOS, 2, '503 is not negative-cached: primaries are retried');
-  assert.equal(counts.ANDROID_VR, 2);
-
-  // Partial 503 with VR answering: degraded payload, still no IOS.
-  const partial = await svc.getStreams('LMNOPQRSTUV');
-  assert.deepEqual(partial.payload.streams.video.map((v) => v.itag), [248]);
-  assert.equal(counts.IOS || 0, 0);
-  const vrBefore = counts.ANDROID_VR;
-  await svc.getStreams('LMNOPQRSTUV');
-  assert.equal(counts.VISIONOS, 4, 'the 503 client is refetched on repeat');
-  assert.equal(counts.ANDROID_VR, vrBefore, 'the answering client stays cached');
-});
-
 test('abort during the retry backoff stops the round; a session failure surfaces as-is', async () => {
   // Both primaries refuse, so the round enters the backoff sleep
   // before replacing the session. Disconnecting there must end

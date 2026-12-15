@@ -1,7 +1,7 @@
 'use strict';
 // An Error carrying the HTTP status code the API should answer with,
 // plus any extra response headers that status requires (Allow on a
-// 405, Retry-After on a 503).
+// 405).
 
 const httpError = (code, message, headers) =>
   Object.assign(new Error(message), { code }, headers ? { headers } : null);

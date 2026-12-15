@@ -29,22 +29,6 @@ test('rejections propagate and free the slot', async () => {
   assert.equal(await limited(2), 2);
 });
 
-test('queue beyond the cap is refused with 503', async () => {
-  const limited = limitConcurrency(
-    async () => {
-      await new Promise((r) => setTimeout(r, 20));
-      return 1;
-    },
-    1,
-    1
-  );
-  const first = limited();
-  const second = limited(); // queued
-  await assert.rejects(() => limited(), (e) => e.code === 503);
-  assert.equal(await first, 1);
-  assert.equal(await second, 1);
-});
-
 test('a queued job whose signal aborts before it runs is discarded, never executed', async () => {
   const calls = [];
   let release;
