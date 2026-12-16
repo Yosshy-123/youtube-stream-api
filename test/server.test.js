@@ -596,3 +596,23 @@ test('a second shutdown signal forces immediate exit, same or different', { skip
     assert.equal(await response, 'cut off', 'the unfinished request is cut by the forced exit');
   }
 });
+
+test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header cap', async (t) => {
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => proxy.close());
+  const { port } = await spawnServer(t, proxy);
+
+  const expect = await rawExchange(
+    port,
+    'GET /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nExpect: banana\r\n\r\n'
+  );
+  assert.match(expect, /^HTTP\/1\.1 417 /);
+
+  const huge = await rawExchange(
+    port,
+    `GET /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nX-Pad: ${'a'.repeat(20_000)}\r\n\r\n`
+  );
+  assert.match(huge, /^HTTP\/1\.1 431 /);
+});

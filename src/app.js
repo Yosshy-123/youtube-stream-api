@@ -171,23 +171,38 @@ function createHandler(service, { bodyCacheMaxEntries = 256, bodyCacheMaxBytes =
   // adds up exactly when bursts arrive. Compression is an
   // optimization, never a failure mode: a gzip error falls back to
   // the plain body.
-  const serialized = new WeakMap(); // payload -> { plain, gzippedPromise }
+  const serialized = new WeakMap(); // payload -> { plain, gzippedPromise, onGzipStart }
   function serializePayload(payload, wantGzip) {
     let entry = serialized.get(payload);
     if (!entry) {
-      entry = { plain: Buffer.from(JSON.stringify(payload)), gzippedPromise: null };
+      entry = {
+        plain: Buffer.from(JSON.stringify(payload)),
+        gzippedPromise: null,
+        // Set when a plain-first caller stores the body before
+        // any gzip caller started compressing: the stored entry
+        // adopts the compression when it later starts, instead
+        // of paying for a second one on its first gzip hit.
+        onGzipStart: null,
+      };
       serialized.set(payload, entry);
     }
     if (!wantGzip || entry.plain.length < GZIP_MIN_BYTES) {
-      return Promise.resolve({ plain: entry.plain, gzipped: null, gzippedPromise: entry.gzippedPromise });
+      return Promise.resolve({
+        plain: entry.plain,
+        gzipped: null,
+        gzippedPromise: entry.gzippedPromise,
+        serializedEntry: entry,
+      });
     }
     if (!entry.gzippedPromise) {
       entry.gzippedPromise = gzip(entry.plain).catch(() => null);
+      entry.onGzipStart?.(entry.gzippedPromise);
     }
     return entry.gzippedPromise.then((gzipped) => ({
       plain: entry.plain,
       gzipped,
       gzippedPromise: entry.gzippedPromise,
+      serializedEntry: entry,
     }));
   }
 
@@ -375,7 +390,8 @@ function createHandler(service, { bodyCacheMaxEntries = 256, bodyCacheMaxBytes =
           storedPartialToken = partialToken;
         }
       }
-      const { plain, gzipped, gzippedPromise } = await serializePayload(payload, gzipAccepted);
+      const { plain, gzipped, gzippedPromise, serializedEntry } =
+        await serializePayload(payload, gzipAccepted);
       send(res, startedAt, 200, plain, gzipped, cached, undefined, sendOptions);
       if (bodyUntil > Date.now()) {
         pruneBodies();
@@ -404,15 +420,22 @@ function createHandler(service, { bodyCacheMaxEntries = 256, bodyCacheMaxBytes =
             // caller lands after the store: adopt it into the
             // charge when it arrives, if this entry is still
             // the stored one and no hit adopted it first. Until
-            // then its buffer is transient, not retained.
-            if (!gzipped && gzippedPromise) {
-              gzippedPromise.then((landed) => {
-                if (!landed || entry.gzipped || bodies.get(id) !== entry) return;
-                entry.gzipped = landed;
-                totalBodyBytes += bodyBytes(entry) - entry.bytes;
-                entry.bytes = bodyBytes(entry);
-                enforceBodyBudget();
-              });
+            // then its buffer is transient, not retained. The
+            // same adoption is armed for a compression a later
+            // coalesced caller has not started yet.
+            if (!gzipped) {
+              const adopt = (promise) => {
+                entry.gzippedPromise = promise;
+                promise.then((landed) => {
+                  if (!landed || entry.gzipped || bodies.get(id) !== entry) return;
+                  entry.gzipped = landed;
+                  totalBodyBytes += bodyBytes(entry) - entry.bytes;
+                  entry.bytes = bodyBytes(entry);
+                  enforceBodyBudget();
+                });
+              };
+              if (gzippedPromise) adopt(gzippedPromise);
+              else serializedEntry.onGzipStart = adopt;
             }
           }
         }

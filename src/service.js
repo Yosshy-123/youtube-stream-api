@@ -327,6 +327,12 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
   const failureDeletionGenerations = new Map(); // id -> record object
   const generationRecordFor = (id) => {
     let record = failureDeletionGenerations.get(id);
+    if (record) {
+      // Touch: a video whose partial body keeps being served
+      // must not lose its record to a thousand colder videos.
+      failureDeletionGenerations.delete(id);
+      failureDeletionGenerations.set(id, record);
+    }
     if (!record) {
       record = {};
       failureDeletionGenerations.set(id, record);
@@ -1276,11 +1282,22 @@ function createStreamService({ fetchPlayer, cache, session, pot, retryDelaysMs, 
     // the set a fresh round would build: false once a background
     // session replacement has deleted a failure entry for that
     // video since. Deletions for other videos do not invalidate it.
-    isPartialCacheCurrent: (token) =>
-      token !== null &&
-      typeof token === 'object' &&
-      token.record !== undefined &&
-      failureDeletionGenerations.get(token.id) === token.record,
+    isPartialCacheCurrent: (token) => {
+      if (
+        token === null ||
+        typeof token !== 'object' ||
+        token.record === undefined ||
+        failureDeletionGenerations.get(token.id) !== token.record
+      ) {
+        return false;
+      }
+      // Touch on hits as well as on partial rounds: a body that
+      // keeps being served must not lose its record to colder
+      // videos and force a needless re-round.
+      failureDeletionGenerations.delete(token.id);
+      failureDeletionGenerations.set(token.id, token.record);
+      return true;
+    },
   };
 }
 

@@ -1311,3 +1311,18 @@ test('VISITOR_DATA JSON escapes are decoded before the token is used', async (t)
   );
   assert.equal(malformedFirst.visitorId, 'visitor-ok2');
 });
+
+test('with every slot empty, a failed fill tries the next slot before answering null', async () => {
+  let calls = 0;
+  const provider = createSessionProvider({
+    agent: null,
+    poolSize: 2,
+    maxAgeMs: 60_000,
+    fetchImpl: async () => {
+      calls++;
+      return calls === 1 ? null : { visitorId: 's2', cookie: 'c2' };
+    },
+  });
+  assert.equal((await provider.get()).visitorId, 's2');
+  assert.equal(calls, 2);
+});

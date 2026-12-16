@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+    # edited covers retargeting: without it, a pull request
+    # retargeted at main keeps the checks computed against its
+    # old base, version bump included.
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * 1'
@@ -12,7 +16,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The weekly schedule gets its own group: sharing the push
+  # group would let it replace a pending push run — the one
+  # carrying a new version's release — and the schedule run
+  # itself never releases.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -31,7 +39,11 @@ jobs:
           - os: ubuntu-latest
             node: 26
           - os: windows-latest
+            node: 22
+          - os: windows-latest
             node: 26
+          - os: macos-latest
+            node: 22
           - os: macos-latest
             node: 26
     steps:
@@ -57,11 +69,33 @@ jobs:
           node-version: 22
       - run: npm run test:coverage
 
+  # One stable check name standing for the whole matrix plus the
+  # coverage gate, so branch protection can require all of it
+  # without enumerating matrix job names.
+  gate:
+    name: all tests
+    needs: [test, coverage]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the test matrix and coverage to have passed
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          COVERAGE_RESULT: ${{ needs.coverage.result }}
+        run: |
+          echo "test matrix: $TEST_RESULT"
+          echo "coverage: $COVERAGE_RESULT"
+          test "$TEST_RESULT" = "success" && test "$COVERAGE_RESULT" = "success"
+
   version:
     name: version bump
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +108,67 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           SENDER: ${{ github.event.sender.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF"
           git show FETCH_HEAD:package.json > "$RUNNER_TEMP/base-package.json"
-          node scripts/check-version-bump.js "$RUNNER_TEMP/base-package.json" package.json "$AUTHOR" "$SENDER"
+          # Judge with the base branch's copy of the checker when
+          # it has one: a pull request must not be able to weaken
+          # the very check that gates it. The head copy is only
+          # the bootstrap for a base that predates the script.
+          if git show FETCH_HEAD:scripts/check-version-bump.js > "$RUNNER_TEMP/check-version-bump.js" 2>/dev/null; then
+            checker="$RUNNER_TEMP/check-version-bump.js"
+          else
+            checker="scripts/check-version-bump.js"
+          fi
+          # The changed-file list only decides the Dependabot
+          # exemption, so only a Dependabot pull request pays
+          # for the API call — and only it can be stopped by
+          # the call failing. Renames list both paths, so
+          # moving a source file under .github/ does not count
+          # as a workflow-only change. The API caps the list at
+          # 3000 files; a list that long gets a sentinel that
+          # closes the exemption instead of hiding its tail.
+          : > "$RUNNER_TEMP/changed-files.txt"
+          if [ "$AUTHOR" = "dependabot[bot]" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+              --paginate --jq '.[] | .filename, (.previous_filename // empty)' \
+              > "$RUNNER_TEMP/changed-files.txt"
+            if [ "$(wc -l < "$RUNNER_TEMP/changed-files.txt")" -ge 3000 ]; then
+              echo "changed-file-list-truncated" >> "$RUNNER_TEMP/changed-files.txt"
+            fi
+          fi
+          node "$checker" "$RUNNER_TEMP/base-package.json" package.json \
+            "$AUTHOR" "$SENDER" "$RUNNER_TEMP/changed-files.txt"
+
+  # Releases are cut from this workflow, after the full matrix
+  # and the coverage gate pass on main, so a platform-specific
+  # failure stops the release instead of shipping past it. A
+  # manual dispatch on main is the recovery path after fixing a
+  # wedge (draft release, stray tag); the script scans the whole
+  # version history, so a superseded or skipped run is recovered
+  # by the next one.
+  release:
+    name: release
+    needs: [test, coverage]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Create releases for versions that do not have one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/create-releases.js

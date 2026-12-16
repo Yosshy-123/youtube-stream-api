@@ -1105,3 +1105,154 @@ test('dropped queued husks are compacted without losing live entries', async (t)
   const errors = await Promise.all(outcomes);
   assert.ok(errors.every((e) => e.name === 'AbortError'));
 });
+
+test('a 101 CONNECT answer fails at once, not at the deadline', async (t) => {
+  const proxy = http.createServer();
+  const sockets = new Set();
+  proxy.on('connect', (req, socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n');
+    // then hold the socket open: a close-delimited read would
+    // wait out the whole CONNECT deadline here.
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    proxy.close();
+  });
+  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  t.after(() => agent.destroy());
+  const started = Date.now();
+  const err = await new Promise((resolve) => {
+    agent.createConnection({ host: 'www.youtube.com', timeout: 5_000 }, (e) => resolve(e));
+  });
+  assert.match(err.message, /malformed response/);
+  assert.ok(Date.now() - started < 2_000, `failed promptly: ${Date.now() - started}ms`);
+});
+
+test('Transfer-Encoding without chunked delimits the CONNECT error body by close', async (t) => {
+  // Content-Length beside a non-chunked Transfer-Encoding must
+  // be ignored: the body ends at the close, and the socket is
+  // not pooled for reuse.
+  let connects = 0;
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    connects++;
+    socket.on('error', () => {});
+    socket.end(
+      'HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello world'
+    );
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => proxy.close());
+  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  t.after(() => agent.destroy());
+  for (let i = 0; i < 2; i++) {
+    const err = await new Promise((resolve) => {
+      agent.createConnection({ host: 'www.youtube.com' }, (e) => resolve(e));
+    });
+    assert.match(err.message, /proxy CONNECT failed: 502/);
+  }
+  assert.equal(connects, 2, 'the close-delimited socket was not reused');
+});
+
+test('a TLS session ticket is offered on the next tunnelled connection', async (t) => {
+  const tls = require('tls');
+  const { EventEmitter } = require('events');
+  const originalConnect = tls.connect;
+  t.after(() => {
+    tls.connect = originalConnect;
+  });
+  const proxy = http.createServer();
+  const proxySockets = new Set();
+  proxy.on('connect', (req, socket) => {
+    proxySockets.add(socket);
+    socket.on('error', () => {});
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    for (const s of proxySockets) s.destroy();
+    proxy.close();
+  });
+  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  t.after(() => agent.destroy());
+
+  const ticket = Buffer.from('session-ticket');
+  const seenSessions = [];
+  tls.connect = (options) => {
+    seenSessions.push(options.session ?? null);
+    const fake = new EventEmitter();
+    fake.destroy = () => {};
+    process.nextTick(() => {
+      fake.emit('secureConnect');
+      fake.emit('session', ticket);
+    });
+    return fake;
+  };
+  const connectOnce = () =>
+    new Promise((resolve, reject) => {
+      agent.createConnection({ host: 'www.youtube.com' }, (err, sock) =>
+        err ? reject(err) : resolve(sock)
+      );
+    });
+  await connectOnce();
+  await new Promise((r) => setImmediate(r)); // let the ticket land
+  await connectOnce();
+  assert.deepEqual(seenSessions, [null, ticket]);
+});
+
+test('a TLS handshake failure drops the offered session ticket', async (t) => {
+  const tls = require('tls');
+  const { EventEmitter } = require('events');
+  const originalConnect = tls.connect;
+  t.after(() => {
+    tls.connect = originalConnect;
+  });
+  const proxy = http.createServer();
+  const proxySockets = new Set();
+  proxy.on('connect', (req, socket) => {
+    proxySockets.add(socket);
+    socket.on('error', () => {});
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    for (const s of proxySockets) s.destroy();
+    proxy.close();
+  });
+  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  t.after(() => agent.destroy());
+
+  const ticket = Buffer.from('rejected-ticket');
+  const seenSessions = [];
+  let attempt = 0;
+  tls.connect = (options) => {
+    seenSessions.push(options.session ?? null);
+    const fake = new EventEmitter();
+    fake.destroy = () => {};
+    attempt++;
+    if (attempt === 2) {
+      process.nextTick(() => fake.emit('error', new Error('handshake rejected')));
+    } else {
+      process.nextTick(() => {
+        fake.emit('secureConnect');
+        if (attempt === 1) fake.emit('session', ticket);
+      });
+    }
+    return fake;
+  };
+  const connectOnce = () =>
+    new Promise((resolve) => {
+      agent.createConnection({ host: 'www.youtube.com' }, (err, sock) =>
+        resolve({ err, sock })
+      );
+    });
+  await connectOnce();
+  await new Promise((r) => setImmediate(r));
+  const failed = await connectOnce();
+  assert.match(failed.err.message, /handshake rejected/);
+  await connectOnce();
+  assert.deepEqual(seenSessions, [null, ticket, null]);
+});

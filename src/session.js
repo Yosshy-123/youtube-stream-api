@@ -379,10 +379,19 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
       fill(slot); // background: the substitute answers now
       return Promise.resolve(other);
     }
-    if (Date.now() < slot.failedUntil) {
-      return Promise.resolve(null);
-    }
-    return fill(slot).then((v) => v ?? otherValue());
+    // No slot holds a session: try each empty slot that is not
+    // cooling down, in turn, before answering session-less. The
+    // picked slot cooling down — or its fill failing — must not
+    // waste the other slot's chance to mint one; the extra
+    // homepage fetch is spent only on this already-failing path.
+    const candidates = [slot, ...slots.filter((s) => s !== slot && !s.value)].filter(
+      (s) => Date.now() >= s.failedUntil
+    );
+    const attempt = (index) => {
+      if (index >= candidates.length) return Promise.resolve(otherValue());
+      return fill(candidates[index]).then((v) => v ?? attempt(index + 1));
+    };
+    return attempt(0);
   }
 
   // Replace the refused session (matched by generation, falling

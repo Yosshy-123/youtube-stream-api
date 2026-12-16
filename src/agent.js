@@ -228,8 +228,12 @@ function parseConnectHead(buffer) {
       continue;
     }
     const value = line.slice(colon + 1).trim();
-    headers[name] = headers[name] === undefined ? value : `${headers[name]}, ${value}`;
+    // Collected, then joined once below: joining on every line
+    // copies the accumulated value per duplicate, which a head
+    // full of repeated kept headers turns quadratic.
+    (headers[name] ??= []).push(value);
   }
+  for (const name of Object.keys(headers)) headers[name] = headers[name].join(', ');
   return { httpVersion: status[1], statusCode: Number(status[2]), headers };
 }
 
@@ -344,8 +348,24 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     }
   };
   const onError = (err) => done(err);
+  // A failure inside the TLS handshake — as opposed to the
+  // CONNECT stage, which says nothing about the session — is
+  // marked so the agent can drop a session ticket the peer may
+  // have rejected instead of offering it forever.
+  const onTlsError = (err) => {
+    try {
+      err.tlsHandshakeFailed = true;
+    } catch {
+      // A frozen error object still fails the connection.
+    }
+    done(err);
+  };
   const onAbort = () => done(abortError());
-  const timer = setTimeout(() => done(new Error('proxy CONNECT timeout')), deadlineMs);
+  const timer = setTimeout(() => {
+    const err = new Error('proxy CONNECT timeout');
+    if (tlsSocket) err.tlsHandshakeFailed = true;
+    done(err);
+  }, deadlineMs);
   timer.unref();
 
   if (signal?.aborted) {
@@ -456,6 +476,10 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   const bodyKind = (parsed) => {
     const encoding = (parsed.headers['transfer-encoding'] || '').toLowerCase();
     if (/(^|,)\s*chunked\s*$/.test(encoding)) return 'chunked';
+    // A Transfer-Encoding that does not end in chunked delimits
+    // the body by the close; a Content-Length beside it is
+    // ignored, not a length to trust for socket reuse.
+    if (parsed.headers['transfer-encoding'] !== undefined) return 'close';
     if (parsed.headers['content-length'] !== undefined) return 'length';
     return 'close';
   };
@@ -514,7 +538,13 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     headChunks = [];
     headBytes = 0;
     headTail = Buffer.alloc(0);
-    if (parsed.statusCode >= 100 && parsed.statusCode < 200 && parsed.statusCode !== 101) {
+    if (parsed.statusCode === 101) {
+      // Switching Protocols is neither an interim answer nor a
+      // CONNECT tunnel: fail now instead of reading a close-
+      // delimited body until the deadline.
+      throw new Error('proxy CONNECT failed: malformed response');
+    }
+    if (parsed.statusCode >= 100 && parsed.statusCode < 200) {
       // An interim response: discard it and parse the final one.
       return rest;
     }
@@ -527,10 +557,10 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
       if (rest.length) socket.unshift(rest);
       tlsSocket = tls.connect({ socket, ...tlsOptionsOf(options) });
       tlsSocket.once('secureConnect', () => {
-        tlsSocket.removeListener('error', onError);
+        tlsSocket.removeListener('error', onTlsError);
         done(null, tlsSocket);
       });
-      tlsSocket.once('error', onError);
+      tlsSocket.once('error', onTlsError);
       return EMPTY;
     }
     // Non-2xx: read the error body to its end, capped, so the
@@ -710,11 +740,20 @@ function createAgent(proxyUrl) {
   if (!proxyUrl) return agent;
   const proxy = parseProxyUrl(proxyUrl);
   const pool = createProxySocketPool();
+  // TLS session resumption, which replacing createConnection
+  // would otherwise bypass: Node's own https.Agent caches the
+  // session per agent key and offers it on the next connection,
+  // so a reconnect after an idle socket died resumes instead of
+  // paying a full handshake. The tunnelled path keeps the same
+  // cache here, keyed the same way, capped like the socket pool.
+  const tlsSessions = new Map(); // agent key -> session buffer
+  const TLS_SESSION_CACHE_MAX = 16;
   const destroyAgent = agent.destroy.bind(agent);
   let destroyed = false;
   agent.destroy = () => {
     if (destroyed) return;
     destroyed = true;
+    tlsSessions.clear();
     pool.destroyAll();
     // Queued connections are answered with an error and their
     // timers/listeners released; pending CONNECTs are cancelled
@@ -796,7 +835,40 @@ function createAgent(proxyUrl) {
       if (entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
       pending++;
       const remainingMs = Math.max(0, entry.deadlineAt - performance.now());
-      entry.cancel = connectViaProxy(proxy, pool, entry.options, (err, sock) => {
+      const sessionKey =
+        entry.options._agentKey ||
+        `${entry.options.host}:${entry.options.port || 443}:${entry.options.servername || ''}`;
+      const offeredSession =
+        entry.options.session === undefined ? tlsSessions.get(sessionKey) : undefined;
+      const connectOptions = offeredSession
+        ? { ...entry.options, session: offeredSession }
+        : entry.options;
+      entry.cancel = connectViaProxy(proxy, pool, connectOptions, (err, sock) => {
+        if (err?.tlsHandshakeFailed && offeredSession) {
+          if (tlsSessions.get(sessionKey) === offeredSession) {
+            tlsSessions.delete(sessionKey);
+          }
+        }
+        if (sock && typeof sock.on === 'function') {
+          // Tickets can arrive after the handshake (TLS 1.3), so
+          // the listener outlives the connect callback. A socket
+          // that errors drops the session it was offered: a
+          // rejected resumption must not be offered forever.
+          sock.once('session', (session) => {
+            tlsSessions.delete(sessionKey);
+            tlsSessions.set(sessionKey, session);
+            while (tlsSessions.size > TLS_SESSION_CACHE_MAX) {
+              tlsSessions.delete(tlsSessions.keys().next().value);
+            }
+          });
+          if (offeredSession) {
+            sock.once('error', () => {
+              if (tlsSessions.get(sessionKey) === offeredSession) {
+                tlsSessions.delete(sessionKey);
+              }
+            });
+          }
+        }
         // The pending slot is released whatever the callback does:
         // a throwing agent callback must not leak the slot and
         // wedge every later connection behind it. The exception

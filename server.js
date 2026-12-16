@@ -102,7 +102,10 @@ function handleRequest(req, res) {
   }
   handler(req, res);
 }
-const server = http.createServer(handleRequest);
+// maxHeaderSize is pinned to the documented 16KiB: left to the
+// runtime default, an operator's NODE_OPTIONS could silently
+// move the 431 boundary the API document states.
+const server = http.createServer({ maxHeaderSize: 16_384 }, handleRequest);
 server.on('connection', (socket) => {
   sockets.add(socket);
   socket.once('close', () => {

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # edited covers retargeting, as in ci.yml.
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
   schedule:
     - cron: '43 4 * * 1'

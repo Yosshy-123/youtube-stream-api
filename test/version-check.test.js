@@ -58,3 +58,103 @@ test('only Dependabot is exempt from the version bump', () => {
   assert.equal(checkVersionBump('1.1.0', '1.1.0', 'github-actions[bot]').ok, false);
   assert.equal(checkVersionBump('1.1.0', '1.1.0', undefined).ok, false);
 });
+
+test('huge numeric components order exactly, not by float rounding', () => {
+  assert.equal(
+    compareSemver(
+      parseSemver('99999999999999999999.0.0'),
+      parseSemver('99999999999999999998.0.0')
+    ),
+    1
+  );
+  assert.equal(
+    compareSemver(
+      parseSemver('1.0.0-99999999999999999999'),
+      parseSemver('1.0.0-99999999999999999998')
+    ),
+    1
+  );
+  assert.equal(parseSemver(1.2), null);
+  assert.equal(parseSemver(undefined), null);
+});
+
+test('build metadata alone is not a version raise', () => {
+  assert.equal(checkVersionBump('1.2.0', '1.2.0+build', 'someone').ok, false);
+});
+
+test('Dependabot exemption survives a maintainer branch update only for workflow-only changes', () => {
+  const workflowsOnly = ['.github/workflows/ci.yml'];
+  assert.equal(
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer', workflowsOnly).ok,
+    true
+  );
+  assert.equal(
+    checkVersionBump(
+      '1.1.0',
+      '1.1.0',
+      'dependabot[bot]',
+      'maintainer',
+      [...workflowsOnly, 'src/app.js']
+    ).ok,
+    false
+  );
+  assert.equal(
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer', []).ok,
+    false
+  );
+  // The exemption never covers lowering or breaking the version.
+  assert.equal(
+    checkVersionBump('1.1.0', '1.0.0', 'dependabot[bot]', 'dependabot[bot]').ok,
+    false
+  );
+  assert.equal(
+    checkVersionBump('1.1.0', 'oops', 'dependabot[bot]', 'dependabot[bot]').ok,
+    false
+  );
+});
+
+test('the CLI fails closed with a readable message on malformed input', () => {
+  const { spawnSync } = require('child_process');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-'));
+  try {
+    const base = path.join(dir, 'base.json');
+    const head = path.join(dir, 'head.json');
+    fs.writeFileSync(base, '{"version":"1.1.0"}');
+    fs.writeFileSync(head, 'not json');
+    const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
+    const bad = spawnSync(process.execPath, [script, base, head, 'someone'], {
+      encoding: 'utf8',
+    });
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /version check failed/);
+    assert.doesNotMatch(bad.stderr, /at Object|node:internal/);
+
+    fs.writeFileSync(head, '{"version":"1.2.0"}');
+    const good = spawnSync(process.execPath, [script, base, head, 'someone'], {
+      encoding: 'utf8',
+    });
+    assert.equal(good.status, 0);
+    assert.match(good.stdout, /version raised/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a Dependabot sender does not exempt changes outside .github/', () => {
+  assert.equal(
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'dependabot[bot]', [
+      '.github/workflows/ci.yml',
+      'src/app.js',
+    ]).ok,
+    false
+  );
+  assert.equal(
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'dependabot[bot]', [
+      '.github/workflows/ci.yml',
+    ]).ok,
+    true
+  );
+});
