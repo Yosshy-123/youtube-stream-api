@@ -10,6 +10,11 @@ const http = require('http');
 const net = require('net');
 const path = require('path');
 
+// Windows has no SIGTERM delivery to child processes; kill()
+// terminates the child outright, so graceful-shutdown behavior
+// cannot be observed there.
+const noSigterm = process.platform === 'win32' && 'no SIGTERM on Windows';
+
 const request = (port, method, urlPath) =>
   new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath }, (res) => {
@@ -248,12 +253,7 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
   assert.match(`${result.stderr}${result.stdout}`, /failed to listen/);
 });
 
-test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection', {
-  // Windows has no SIGTERM delivery to child processes; kill()
-  // terminates the child outright, so there is no graceful path
-  // to observe there.
-  skip: process.platform === 'win32' && 'no SIGTERM on Windows',
-}, async (t) => {
+test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection', { skip: noSigterm }, async (t) => {
   const proxy = http.createServer();
   proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
@@ -283,7 +283,7 @@ test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection
   assert.ok(Date.now() - started < 5_000, `shutdown was prompt: ${Date.now() - started}ms`);
 });
 
-test('server.js finishes an in-flight request on SIGTERM before exiting', async (t) => {
+test('server.js finishes an in-flight request on SIGTERM before exiting', { skip: noSigterm }, async (t) => {
   // The stub proxy answers CONNECTs at once during boot warmup,
   // then stalls each one for 700ms, so the API request below is
   // genuinely in flight (waiting on upstream) when SIGTERM lands.
@@ -453,10 +453,10 @@ test('CONNECT is answered 405, Expect gets the final response, unknown methods g
 
   const exited = exitOf(child);
   child.kill('SIGTERM');
-  assert.equal((await exited).code, 0);
+  if (!noSigterm) assert.equal((await exited).code, 0);
 });
 
-test('SIGTERM finishes a keep-alive in-flight request, then exits without waiting', async (t) => {
+test('SIGTERM finishes a keep-alive in-flight request, then exits without waiting', { skip: noSigterm }, async (t) => {
   const { child, port, state } = await spawnStallingServer(t);
   state.delayMs = 700;
   // A keep-alive agent: after the response the socket stays open
@@ -496,7 +496,7 @@ test('SIGTERM finishes a keep-alive in-flight request, then exits without waitin
   assert.ok(at - respondedAt < 3_000, `exit followed the response promptly: ${at - respondedAt}ms`);
 });
 
-test('SIGTERM exits promptly with sockets that never completed a request', async (t) => {
+test('SIGTERM exits promptly with sockets that never completed a request', { skip: noSigterm }, async (t) => {
   const proxy = http.createServer();
   proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
@@ -528,7 +528,7 @@ test('SIGTERM exits promptly with sockets that never completed a request', async
   assert.ok(at - started < 5_000, `shutdown was prompt: ${at - started}ms`);
 });
 
-test('SIGTERM lets both pipelined responses on one socket finish', async (t) => {
+test('SIGTERM lets both pipelined responses on one socket finish', { skip: noSigterm }, async (t) => {
   const { child, port, state } = await spawnStallingServer(t);
   state.delayMs = 700;
   // Two requests pipelined on one socket: the first waits on
@@ -562,7 +562,7 @@ test('SIGTERM lets both pipelined responses on one socket finish', async (t) => 
   assert.ok(at - started < 5_000, `shutdown was prompt: ${at - started}ms`);
 });
 
-test('a second shutdown signal forces immediate exit, same or different', async (t) => {
+test('a second shutdown signal forces immediate exit, same or different', { skip: noSigterm }, async (t) => {
   for (const [first, second] of [['SIGTERM', 'SIGTERM'], ['SIGTERM', 'SIGINT']]) {
     const { child, port, state } = await spawnStallingServer(t);
     state.delayMs = 5_000;
