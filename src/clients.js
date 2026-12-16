@@ -1,9 +1,10 @@
 'use strict';
 // The Innertube clients this API uses, and why:
 //
-//   VISIONOS   - adaptive co-primary. Returns every adaptive format
-//                (144p..2160p + audio in every language track,
-//                VP9/AV1/AVC). Its URLs also accept a plain GET — a
+//   VISIONOS   - adaptive co-primary. Usually returns the full
+//                adaptive set (144p..2160p + audio in every
+//                language track, VP9/AV1/AVC) when upstream
+//                offers it. Its URLs also accept a plain GET — a
 //                bonus, not a requirement: the API contract is
 //                Range GET.
 //   ANDROID_VR - adaptive co-primary, fetched in parallel with
@@ -16,16 +17,17 @@
 //                VISIONOS; its URLs are range-only.
 //   IOS_PRODUCER - the final fallback, fetched only when the whole
 //                adaptive side (VISIONOS, ANDROID_VR and IOS) failed.
-//                H.264/mp4 only, up to 1080p, default audio track only
-//                — a strict subset of the primaries. Its URLs
+//                H.264/mp4 only, typically up to 1080p, default
+//                audio track only — a strict subset of the
+//                primaries. Its URLs
 //                redirect: 302 -> 206 on a Range GET, 302 -> 200 on
 //                a plain GET.
 //
 // Every client needs the visitor session from datacenter IPs
 // (LOGIN_REQUIRED without one). WEB-family clients return
-// signatureCipher (slow deciphering), and TV / MWEB / ANDROID_TESTSUITE
-// answer UNPLAYABLE from this network even with a session and a PO
-// token.
+// signatureCipher (slow deciphering), and TV / MWEB /
+// ANDROID_TESTSUITE have answered UNPLAYABLE from this kind of
+// network even with a session and a PO token.
 
 // Locale is shared by every client; defined once here so a client
 // entry only carries what makes it distinct.

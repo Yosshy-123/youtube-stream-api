@@ -65,3 +65,221 @@ test('a queued job whose signal aborts before it runs is discarded, never execut
   await assert.rejects(() => limited('never', dead.signal), (e) => e.name === 'AbortError');
   assert.deepEqual(calls, ['first']);
 });
+
+test('many cancelled queued jobs neither run nor block the job behind them', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (name === 'first') await gate;
+    return name;
+  }, 1);
+  const first = limited('first');
+  const controllers = [];
+  const cancelled = [];
+  for (let i = 0; i < 50; i++) {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const job = limited(`cancelled-${i}`, controller.signal);
+    job.catch(() => {});
+    cancelled.push(job);
+  }
+  const last = limited('last');
+  for (const controller of controllers) controller.abort();
+  release();
+  assert.equal(await first, 'first');
+  assert.equal(await last, 'last');
+  assert.deepEqual(calls, ['first', 'last'], 'cancelled jobs never ran');
+  const outcomes = await Promise.allSettled(cancelled);
+  assert.ok(outcomes.every((o) => o.status === 'rejected' && o.reason.name === 'AbortError'));
+});
+
+test('priority jobs run ahead of queued normal jobs, inside the same cap', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (name === 'first') await gate;
+    return name;
+  }, 1);
+  const jobs = [
+    limited('first'),
+    limited('normal-1'),
+    limited('normal-2'),
+    limited('fallback', null, { priority: true }),
+  ];
+  release();
+  await Promise.all(jobs);
+  assert.deepEqual(calls, ['first', 'fallback', 'normal-1', 'normal-2']);
+});
+
+test('priority lane cannot starve normal jobs: four priority, then the oldest normal', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (name === 'first') await gate;
+    return name;
+  }, 1);
+  const jobs = [limited('first'), limited('normal')];
+  for (let i = 1; i <= 6; i++) jobs.push(limited(`priority-${i}`, null, { priority: true }));
+  release();
+  await Promise.all(jobs);
+  assert.deepEqual(calls, [
+    'first',
+    'priority-1',
+    'priority-2',
+    'priority-3',
+    'priority-4',
+    'normal',
+    'priority-5',
+    'priority-6',
+  ]);
+});
+
+test('a queued priority job whose signal aborts is discarded like any other', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (name === 'first') await gate;
+    return name;
+  }, 1);
+  const first = limited('first');
+  const controller = new AbortController();
+  const queued = limited('fallback', controller.signal, { priority: true });
+  queued.catch(() => {});
+  const normal = limited('normal');
+  controller.abort();
+  release();
+  assert.equal(await first, 'first');
+  assert.equal(await normal, 'normal');
+  await assert.rejects(queued, (e) => e.name === 'AbortError');
+  assert.deepEqual(calls, ['first', 'normal']);
+});
+
+test('priority jobs that ran with no normal job waiting do not count toward starvation', async () => {
+  const calls = [];
+  const gates = new Map();
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (gates.has(name)) await gates.get(name);
+    return name;
+  }, 1);
+  const hold = (name) => {
+    let release;
+    gates.set(name, new Promise((r) => (release = r)));
+    return release;
+  };
+  // Four priority jobs jump nobody: the normal lane is empty.
+  const release1 = hold('gate-1');
+  const early = [limited('gate-1')];
+  for (let i = 1; i <= 4; i++) early.push(limited(`early-priority-${i}`, null, { priority: true }));
+  release1();
+  await Promise.all(early);
+  // A normal job arriving afterwards must not jump the next
+  // priority job on the early jobs' account.
+  const release2 = hold('gate-2');
+  const round = [limited('gate-2'), limited('normal'), limited('priority-next', null, { priority: true })];
+  release2();
+  await Promise.all(round);
+  assert.deepEqual(calls.slice(-3), ['gate-2', 'priority-next', 'normal']);
+});
+
+test('the starvation count resets when the waiting normal job cancels', async () => {
+  const calls = [];
+  const gates = new Map();
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (gates.has(name)) await gates.get(name);
+    return name;
+  }, 1);
+  const hold = (name) => {
+    let release;
+    gates.set(name, new Promise((r) => (release = r)));
+    return release;
+  };
+  const release1 = hold('gate-1');
+  const releaseP4 = hold('priority-4');
+  const controller = new AbortController();
+  const jobs = [limited('gate-1'), limited('normal-gone', controller.signal)];
+  for (let i = 1; i <= 4; i++) jobs.push(limited(`priority-${i}`, null, { priority: true }));
+  jobs.forEach((j) => j.catch(() => {}));
+  release1();
+  // Wait until the fourth priority job is running (the count is
+  // at four), then cancel the normal job it was jumping.
+  const deadline = Date.now() + 2_000;
+  while (!calls.includes('priority-4') && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  assert.ok(calls.includes('priority-4'));
+  controller.abort();
+  releaseP4();
+  await Promise.allSettled(jobs);
+  // The count built up against the cancelled job must not make
+  // the next normal job jump the next priority job.
+  const release2 = hold('gate-2');
+  const round = [limited('gate-2'), limited('normal-next'), limited('priority-next', null, { priority: true })];
+  release2();
+  await Promise.all(round);
+  assert.deepEqual(calls.slice(-3), ['gate-2', 'priority-next', 'normal-next']);
+});
+
+test('a queue past the compaction threshold keeps order and keeps working', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (n) => {
+    calls.push(n);
+    if (n === 0) await gate;
+    return n;
+  }, 1);
+  const jobs = [limited(0)];
+  for (let i = 1; i <= 1_100; i++) jobs.push(limited(i));
+  release();
+  const results = await Promise.all(jobs);
+  assert.deepEqual(results, Array.from({ length: 1_101 }, (_, i) => i));
+  assert.deepEqual(calls, results);
+  // After the consumed prefix was compacted away, the lane still
+  // accepts and runs new work.
+  assert.equal(await limited(2_000), 2_000);
+});
+
+test('a burst of cancelled queued jobs is swept, and live work behind them still runs', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (n) => {
+    calls.push(n);
+    if (n === 0) await gate;
+    return n;
+  }, 1);
+  const blocker = limited(0);
+  // Far past the husk-compaction threshold, all cancelled while
+  // the cap is saturated: their husks must not pile up behind
+  // the running job or delay the live job queued after them.
+  const controllers = [];
+  const cancelled = [];
+  for (let i = 1; i <= 3_000; i++) {
+    const controller = new AbortController();
+    controllers.push(controller);
+    cancelled.push(
+      limited(i, controller.signal).then(
+        () => 'ran',
+        (e) => e.name
+      )
+    );
+  }
+  const live = limited(9_999);
+  for (const controller of controllers) controller.abort();
+  assert.deepEqual(await Promise.all(cancelled), Array(3_000).fill('AbortError'));
+  release();
+  assert.equal(await blocker, 0);
+  assert.equal(await live, 9_999);
+  assert.deepEqual(calls, [0, 9_999], 'cancelled jobs never executed');
+  assert.equal(await limited(10_000), 10_000, 'the lane keeps working after the sweep');
+});

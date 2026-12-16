@@ -56,3 +56,25 @@ jobs:
         with:
           node-version: 22
       - run: npm run test:coverage
+
+  version:
+    name: version bump
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Compare package.json version with the base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          git show FETCH_HEAD:package.json > "$RUNNER_TEMP/base-package.json"
+          node scripts/check-version-bump.js "$RUNNER_TEMP/base-package.json" package.json "$AUTHOR" "$SENDER"

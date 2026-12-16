@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm run check
+      - run: npm test
+
+  release:
+    name: release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # Every version main has carried gets a release, oldest
+      # first: a run superseded while queued (concurrency keeps
+      # only one pending run) is recovered by the next run, which
+      # creates any missing intermediate releases too.
+      - name: Create releases for versions that do not have one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          versions="$(
+            git log --first-parent --reverse --format=%H -- package.json |
+            while read -r commit; do
+              version="$(git show "$commit:package.json" | node -e "
+                let data = '';
+                process.stdin.on('data', (c) => (data += c));
+                process.stdin.on('end', () => console.log(JSON.parse(data).version));
+              ")"
+              echo "$version $commit"
+            done | awk '!seen[$1]++'
+          )"
+          echo "$versions" | while read -r version commit; do
+            node -e "
+              const { parseSemver } = require('./scripts/check-version-bump');
+              if (!parseSemver(process.argv[1])) {
+                console.error('not valid semver: ' + process.argv[1]);
+                process.exit(1);
+              }
+            " "$version" || exit 1
+            tag="v$version"
+            if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+              if [ "$draft" = "true" ]; then
+                echo "release $tag exists as a draft; publish or delete it manually" >&2
+                exit 1
+              fi
+              echo "release $tag already exists"
+              continue
+            fi
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
+            case $? in
+              0)
+                echo "tag $tag already exists without a release; refusing to reuse it" >&2
+                exit 1
+                ;;
+              2) ;;
+              *)
+                echo "could not check whether tag $tag exists" >&2
+                exit 1
+                ;;
+            esac
+            prerelease=""
+            case "${version%%+*}" in
+              *-*) prerelease="--prerelease" ;;
+            esac
+            gh release create "$tag" --target "$commit" --title "$tag" --generate-notes $prerelease || exit 1
+          done

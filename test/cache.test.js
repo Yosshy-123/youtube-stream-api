@@ -6,15 +6,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createTtlCache } = require('../src/cache');
 
-test('set/get round-trip and TTL expiry', async () => {
+const get = (cache, key) => cache.getEntry(key)?.value;
+
+test('set/getEntry round-trip and TTL expiry', async () => {
   const cache = createTtlCache({ ttlMs: 20, maxEntries: 10 });
   cache.set('a', 1);
-  assert.equal(cache.get('a'), 1);
+  assert.equal(get(cache, 'a'), 1);
   const deadline = Date.now() + 2_000;
-  while (cache.get('a') !== undefined && Date.now() < deadline) {
+  while (get(cache, 'a') !== undefined && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 5));
   }
-  assert.equal(cache.get('a'), undefined);
+  assert.equal(get(cache, 'a'), undefined);
 });
 
 test('overflow evicts the oldest entries only', () => {
@@ -23,23 +25,23 @@ test('overflow evicts the oldest entries only', () => {
   cache.set('b', 2);
   cache.set('c', 3);
   cache.set('d', 4); // evicts 'a', keeps the rest
-  assert.equal(cache.get('a'), undefined);
-  assert.equal(cache.get('b'), 2);
-  assert.equal(cache.get('c'), 3);
-  assert.equal(cache.get('d'), 4);
+  assert.equal(get(cache, 'a'), undefined);
+  assert.equal(get(cache, 'b'), 2);
+  assert.equal(get(cache, 'c'), 3);
+  assert.equal(get(cache, 'd'), 4);
 });
 
-test('a get refreshes recency: the untouched entry is evicted first', () => {
+test('a lookup refreshes recency: the untouched entry is evicted first', () => {
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 2 });
   cache.set('a', 1);
   cache.set('b', 2);
-  assert.equal(cache.get('a'), 1); // 'a' is now the most recently used
+  assert.equal(get(cache, 'a'), 1); // 'a' is now the most recently used
   cache.set('c', 3); // evicts 'b', not 'a'
-  assert.equal(cache.get('a'), 1);
-  assert.equal(cache.get('b'), undefined);
-  assert.equal(cache.get('c'), 3);
+  assert.equal(get(cache, 'a'), 1);
+  assert.equal(get(cache, 'b'), undefined);
+  assert.equal(get(cache, 'c'), 3);
   cache.delete('c'); // explicit invalidation (service evicts empty answers this way)
-  assert.equal(cache.get('c'), undefined);
+  assert.equal(get(cache, 'c'), undefined);
   cache.delete('c'); // deleting an absent key is a no-op, not an error
 });
 
@@ -49,7 +51,114 @@ test('re-setting a key makes it the newest entry', () => {
   cache.set('b', 2);
   cache.set('a', 10); // 'a' is newest now; 'b' is the oldest
   cache.set('c', 3); // evicts 'b'
-  assert.equal(cache.get('a'), 10);
-  assert.equal(cache.get('b'), undefined);
-  assert.equal(cache.get('c'), 3);
+  assert.equal(get(cache, 'a'), 10);
+  assert.equal(get(cache, 'b'), undefined);
+  assert.equal(get(cache, 'c'), 3);
+});
+
+test('a per-entry TTL can only shorten the cache TTL; getEntry reports store time', async () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 10 });
+  const before = Date.now();
+  cache.set('short', 1, { ttlMs: 20 });
+  cache.set('long', 2, { ttlMs: 999_999_999 }); // capped at the cache TTL, never extended
+  cache.set('plain', 3);
+  assert.equal(get(cache, 'short'), 1);
+  const entry = cache.getEntry('plain');
+  assert.equal(entry.value, 3);
+  assert.ok(entry.at >= before && entry.at <= Date.now());
+  assert.equal(cache.getEntry('missing'), undefined);
+  const deadline = Date.now() + 2_000;
+  while (get(cache, 'short') !== undefined && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(get(cache, 'short'), undefined, 'short per-entry TTL expires first');
+  assert.equal(get(cache, 'long'), 2);
+  assert.equal(get(cache, 'plain'), 3);
+});
+
+test('getEntry and set report the entry expiry', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 10 });
+  const before = Date.now();
+  const stored = cache.set('a', 1, { ttlMs: 5_000 });
+  assert.ok(stored.at >= before && stored.at <= Date.now());
+  assert.equal(stored.expiresAt, stored.at + 5_000);
+  const entry = cache.getEntry('a');
+  assert.equal(entry.at, stored.at);
+  assert.equal(entry.expiresAt, stored.expiresAt);
+  // A per-entry TTL above the cache TTL reports the capped expiry.
+  const capped = cache.set('b', 2, { ttlMs: 999_999_999 });
+  assert.equal(capped.expiresAt, capped.at + 60_000);
+});
+
+test('overflow sweeps expired entries before evicting live ones', async () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 3 });
+  cache.set('live-oldest', 1);
+  cache.set('short-lived', 2, { ttlMs: 20 });
+  cache.set('live-newest', 3);
+  await new Promise((r) => setTimeout(r, 40)); // short-lived expires
+  cache.set('incoming', 4); // overflow: the expired entry goes, not the oldest live one
+  assert.equal(get(cache, 'live-oldest'), 1);
+  assert.equal(get(cache, 'short-lived'), undefined);
+  assert.equal(get(cache, 'live-newest'), 3);
+  assert.equal(get(cache, 'incoming'), 4);
+});
+
+test('byte budget evicts oldest entries even under the count cap', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 2_000 });
+  const big = 'x'.repeat(400); // charged 40 + 800 = 840 bytes each
+  cache.set('a', big);
+  cache.set('b', big);
+  cache.set('c', big); // 2520 > 2000: 'a' goes, count cap never binds
+  assert.equal(get(cache, 'a'), undefined);
+  assert.equal(get(cache, 'b'), big);
+  assert.equal(get(cache, 'c'), big);
+});
+
+test('an entry larger than the whole byte budget is not stored', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 1_000 });
+  cache.set('small', 'x'.repeat(100));
+  const stored = cache.set('huge', 'x'.repeat(1_000)); // charged over budget
+  assert.equal(get(cache, 'huge'), undefined);
+  assert.equal(get(cache, 'small'), 'x'.repeat(100), 'the oversized entry evicts nothing');
+  assert.ok(stored.expiresAt > stored.at, 'expiry is still reported');
+});
+
+test('re-setting a key replaces its byte charge', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 2_000 });
+  const big = 'x'.repeat(400);
+  cache.set('a', big);
+  cache.set('b', big);
+  cache.set('a', 'y'); // 'a' shrinks: room for 'c' without evicting 'b'
+  cache.set('c', big);
+  assert.equal(get(cache, 'a'), 'y');
+  assert.equal(get(cache, 'b'), big);
+  assert.equal(get(cache, 'c'), big);
+});
+
+test('byte-budget overflow sweeps expired entries before evicting live ones', async () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 2_000 });
+  const big = 'x'.repeat(400);
+  cache.set('live', big);
+  cache.set('short-lived', big, { ttlMs: 20 });
+  await new Promise((r) => setTimeout(r, 40));
+  cache.set('incoming', big); // over budget only with the expired entry counted
+  assert.equal(get(cache, 'live'), big);
+  assert.equal(get(cache, 'short-lived'), undefined);
+  assert.equal(get(cache, 'incoming'), big);
+});
+
+test('normal-sized entries are unaffected by the production byte budget', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 1_000, maxBytes: 192 * 1024 * 1024 });
+  const normal = {
+    streamingData: {
+      adaptiveFormats: Array.from({ length: 40 }, () => ({
+        itag: 137,
+        url: `https://rr.example/videoplayback?${'x'.repeat(500)}`,
+        mimeType: 'video/mp4',
+      })),
+    },
+  };
+  for (let i = 0; i < 1_000; i++) cache.set(`k${i}`, normal);
+  assert.equal(get(cache, 'k0'), normal, 'the count cap binds first at normal sizes');
+  assert.equal(get(cache, 'k999'), normal);
 });
