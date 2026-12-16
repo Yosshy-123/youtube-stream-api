@@ -225,7 +225,10 @@ test('server.js also boots in-process and logs its listening port', async (t) =>
 test('server.js exits non-zero when the port is already in use', async (t) => {
   const { spawnSync } = require('child_process');
   const blocker = net.createServer();
-  await new Promise((r) => blocker.listen(0, '127.0.0.1', r));
+  // Bind every interface like server.js does: a loopback-only
+  // blocker does not conflict with an all-interfaces listen on
+  // macOS and Windows.
+  await new Promise((r) => blocker.listen(0, r));
   t.after(() => blocker.close());
   const proxy = http.createServer();
   proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
@@ -245,7 +248,12 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
   assert.match(`${result.stderr}${result.stdout}`, /failed to listen/);
 });
 
-test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection', async (t) => {
+test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection', {
+  // Windows has no SIGTERM delivery to child processes; kill()
+  // terminates the child outright, so there is no graceful path
+  // to observe there.
+  skip: process.platform === 'win32' && 'no SIGTERM on Windows',
+}, async (t) => {
   const proxy = http.createServer();
   proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
