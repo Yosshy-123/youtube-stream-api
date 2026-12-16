@@ -1,6 +1,6 @@
 {
   "name": "youtube-stream-api",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Speed-first API: video ID in, googlevideo stream URLs out (JSON)",
   "main": "server.js",
   "type": "commonjs",
@@ -35,8 +35,8 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test",
-    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=90 --test-coverage-branches=85 --test-coverage-functions=90",
-    "check": "node -e \"const fs=require('fs'),cp=require('child_process'),path=require('path');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?(e.name==='node_modules'||e.name==='.git'?[]:walk(path.join(d,e.name))):e.name.endsWith('.js')?[path.join(d,e.name)]:[]);const files=walk('.');for(const f of files)cp.execFileSync(process.execPath,['--check',f],{stdio:'inherit'});console.log(files.length+' files OK')\""
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=97 --test-coverage-branches=92 --test-coverage-functions=93",
+    "check": "node scripts/check-syntax.js"
   },
   "author": "Yosshy-123"
 }
