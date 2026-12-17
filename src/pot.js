@@ -1,51 +1,22 @@
 'use strict';
 // Optional PO (Proof-of-Origin) token provider. When POT_PROVIDER_URL
 // points at a bgutil-ytdlp-pot-provider server (the yt-dlp ecosystem's
-// BotGuard token minter), fetch a token bound to the current visitor
-// session and attach it to player requests. Tokens live ~6h and are
-// cached until shortly before expiry.
+// BotGuard token minter), tokens bound to the current visitor session
+// are minted, cached per binding until shortly before expiry, and
+// attached to player requests.
 //
-// Two failure-proofing rules:
-//   - Any provider failure degrades to "no token" — a token must never
-//     become a new way for requests to fail. A failed mint is not
-//     retried for 30s, on either the zero-wait path or the refresh
-//     path, and the suppression covers the whole provider, not
-//     just the binding that failed: a dead provider must not be
-//     re-asked by every new session the pool rotates to. A token
-//     that arrives already expired counts as a failure for this
-//     purpose. An expired token is handed to nobody — not even a
-//     refresh caller that waited for the mint: it is discarded
-//     with the mint, never cached and never served, and the
-//     caller falls back to a still-valid cached token or none. A
-//     successful mint clears the suppression — provider-wide and
-//     per-binding — only when the mint started after the failure
-//     was recorded: a mint already in flight when the failure
-//     landed proves nothing about the provider after that failure,
-//     so its success is cached for its own binding but leaves the
-//     suppression standing for everyone else.
-//   - get() never waits: a slow (cold) provider must not stall the
-//     request path. The request proceeds without a token while the
-//     mint finishes in the background and lands in the cache for the
-//     next request. Only the refusal-retry path waits, and only up
-//     to a soft deadline; a forced re-mint that fails, expires on
-//     arrival, or outlasts that deadline never discards a cached
-//     token that is still valid — the cached token is served
-//     instead of none. Concurrent forced refreshes for one
-//     binding share one mint — including a background mint a
-//     forced refresh joins, whose landing then counts as the
-//     forced mint — and a forced mint that just landed answers
-//     further forced refreshes for the same binding for 30s
-//     instead of minting again per slot (both pool slots can
-//     carry the same visitor id). A cached token inside its last
-//     five minutes (with a longer total life) is still served
-//     while its replacement is minted in the background, so
-//     expiry never lands on the request path either. Mints in flight are capped across
-//     bindings: past the cap a new binding is answered from its
-//     cache (or none) instead of queueing another mint behind a
-//     slow provider.
-// The provider's Rust build can work through an egress proxy
-// (token in ~50ms once warm); the Node.js build may not reach
-// BotGuard through a proxy, depending on the environment.
+// Two failure-proofing rules, detailed at the functions below:
+//   - Any provider failure degrades to "no token" (or a still-valid
+//     cached token): a token must never become a new way for
+//     requests to fail, and a failed mint suppresses re-asking for
+//     a while, provider-wide.
+//   - The request path never waits for a mint. Only the
+//     refusal-retry path waits, and only up to a soft deadline;
+//     background mints land in the cache for the next request.
+//
+// The provider's Rust build can work through an egress proxy; the
+// Node.js build may not reach BotGuard through one, depending on
+// the environment.
 
 const { isWellFormedHostname } = require('./hostname');
 
@@ -56,11 +27,11 @@ const FAILURE_SUPPRESS_MS = 30_000;
 // beyond the ~6h lifetime tokens actually have.
 const MAX_TOKEN_LENGTH = 8_192;
 const MAX_TOKEN_LIFETIME_MS = 6 * 3_600_000;
-const EXPIRY_MARGIN_MS = 300_000; // stop serving a token this long before its expiry
-// Bindings rotate with the session pool, so both per-binding maps
-// are capped: expired entries are swept first, then the
-// least-recently-used entries go. Mints in flight are capped at
-// the same count across bindings (see request()).
+// Background re-mint starts this long before expiry; the cached
+// token keeps being served until it actually expires.
+const EXPIRY_MARGIN_MS = 300_000;
+// Cap for the per-binding maps and for mints in flight across
+// bindings (see prune() / request()).
 const MAX_CACHE_ENTRIES = 32;
 
 // Validate a POT_PROVIDER_URL value and return the base URL the
@@ -81,6 +52,10 @@ function parsePotProviderUrl(raw) {
   if (/[\x00-\x1f\x7f]/.test(text) || text.includes('?') || text.includes('#')) {
     throw invalid();
   }
+  // The scheme must be spelled with its slashes, as in
+  // parseProxyUrl: "http:host" parses as the same URL but is
+  // not the documented form.
+  if (!/^https?:\/\//i.test(text)) throw invalid();
   let url;
   try {
     url = new URL(text);
@@ -96,14 +71,15 @@ function parsePotProviderUrl(raw) {
   // Plain http only to a loopback provider: the binding (the
   // visitor id) and the minted token cross this connection, and
   // neither may travel a network in cleartext. A provider
-  // anywhere else must be https. The parser has already
+  // anywhere else must be https. Only the literal loopback
+  // spellings below count: a subdomain of localhost resolves
+  // wherever the resolver sends it. The parser has already
   // normalized exotic IPv4 spellings ("0x7f.1") to dotted
   // decimal, so the loopback test sees the real address.
   if (url.protocol === 'http:') {
     const host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
     const loopback =
       host === 'localhost' ||
-      host.endsWith('.localhost') ||
       host === '::1' ||
       /^127\.\d+\.\d+\.\d+$/.test(host) ||
       // IPv4-mapped loopback, in the parser's hex spelling.
@@ -146,25 +122,19 @@ function parsePotProviderUrl(raw) {
 function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
   if (!url) return null;
   const endpoint = `${parsePotProviderUrl(url)}/get_pot`;
-  // Tokens are cached PER BINDING: the session pool rotates between
-  // sessions, and a single-slot cache would thrash — every request
-  // would miss and re-mint on every request. A Map keeps one
-  // token per live session instead.
-  // binding -> { token, until, refreshAt }: until is the hard
-  // expiry the token stops being served at; refreshAt (five
-  // minutes earlier, when the token lived long enough to have
-  // one) is when a background replacement mint starts while the
-  // cached token keeps being served.
+  // Tokens are cached per binding: the session pool rotates between
+  // sessions, and a single-slot cache would re-mint on every
+  // rotation. binding -> { token, until, refreshAt }: until is the
+  // hard expiry; refreshAt (EXPIRY_MARGIN_MS earlier, when the
+  // token lived long enough to have one) is when a background
+  // replacement mint starts while the cached token keeps serving.
   const cache = new Map();
-  const failedUntil = new Map(); // binding -> { until, at }; a dead provider is not retried inside the window
-  let providerFailedUntil = 0; // the same suppression, provider-wide (see the header)
-  let providerFailedAt = 0; // when that failure was recorded, for the clearing rule above
+  const failedUntil = new Map(); // binding -> { until, at }
+  let providerFailedUntil = 0; // the same suppression, provider-wide
+  let providerFailedAt = 0; // when that failure was recorded (see clearSuppressionForSuccess)
   const inflight = new Map(); // binding -> { promise, mint } (see request())
-  // When a foreground forced mint last landed per binding. Both
-  // session-pool slots can carry the same visitor id, so two
-  // refusal retries can force a re-mint for one binding moments
-  // apart; the token the first mint just produced answers the
-  // second instead of a second mint for the same binding.
+  // When a foreground forced mint last landed per binding (see the
+  // dedupe in request()).
   const forcedMintAt = new Map(); // binding -> timestamp
   const FORCED_MINT_DEDUPE_MS = 30_000;
 
@@ -201,6 +171,11 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
     return hit;
   };
 
+  // A failed mint (an already-expired token included) is not
+  // retried inside the suppression window, on either the zero-wait
+  // or the refresh path. The suppression covers the whole provider,
+  // not just the binding that failed: a dead provider must not be
+  // re-asked by every new session the pool rotates to.
   const suppressFailure = (binding) => {
     const now = Date.now();
     const until = now + FAILURE_SUPPRESS_MS;
@@ -276,7 +251,10 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
         chunks.push(chunk);
       }
       const text = Buffer.concat(chunks).toString('utf8');
-      const { poToken, expiresAt } = JSON.parse(text);
+      // A UTF-8 BOM is an encoding artifact, not JSON content:
+      // JSON.parse would refuse the whole body over it, so the one
+      // leading BOM is dropped before parsing (as in player.js).
+      const { poToken, expiresAt } = JSON.parse(text.replace(/^\uFEFF/, ''));
       if (typeof poToken !== 'string' || poToken === '' || poToken.length > MAX_TOKEN_LENGTH) {
         suppressFailure(binding);
         return null;
@@ -327,17 +305,17 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
     }
   }
 
-  // One mint per binding at a time, whoever asks: a refresh that
-  // arrives while a background mint is already running joins it
-  // instead of starting a second mint for the same binding.
-  // The still-valid cached token for a binding, or null. Judged
-  // at call time: a token that expired while a mint ran is not
-  // a fallback.
+  // The still-valid cached token for a binding, or null. Judged at
+  // call time: a token that expired while a mint ran is not a
+  // fallback.
   const validCached = (binding) => {
     const hit = cache.get(binding);
     return hit && Date.now() < hit.until ? hit.token : null;
   };
 
+  // One mint per binding at a time, whoever asks: a refresh that
+  // arrives while a background mint is already running joins it
+  // instead of starting a second mint for the same binding.
   function request(binding, force, foregroundForce = false) {
     prune();
     const hit = touch(binding);
@@ -392,10 +370,8 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
     ]);
 
   return {
-    // Zero-wait: a token is optional, so the request path never waits
-    // for one. A missing token is minted in the background and lands
-    // in cache for the next request; a recently failed mint is not
-    // retried inside its suppression window.
+    // Zero-wait: a missing token is minted in the background and
+    // lands in cache for the next request.
     get(binding) {
       prune();
       const hit = touch(binding);
@@ -410,14 +386,12 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
       request(binding, false);
       return Promise.resolve(null);
     },
-    // refresh() runs on the refusal-retry path, where a fresh token
-    // may be what rescues the request; there the soft deadline
-    // applies (the mint still lands in cache either way). The
-    // failure suppression applies here too: force means "ignore the
+    // The refusal-retry path, where a fresh token may be what
+    // rescues the request: the soft deadline applies (the mint
+    // still lands in cache either way), and a mint that fails or
+    // outlasts it falls back to the still-valid cached token
+    // instead of discarding it for none. Force means "ignore the
     // cached token", never "retry a provider that just failed".
-    // A mint that outlasts the deadline falls back to the cached
-    // token when it is still valid, instead of discarding it for
-    // none.
     refresh: (binding) =>
       withSoftDeadline(request(binding, true, true)).then(
         (token) => token ?? validCached(binding)

@@ -1,36 +1,23 @@
 'use strict';
 // YouTube Stream API — speed-first, zero dependencies.
 //
-//   GET /api/stream?id=VIDEO_ID -> one JSON document describing every
-//   stream of the video, grouped by kind:
-//     streams.video    - video-only tracks, usually 144p..2160p, best first
-//     streams.audio    - audio-only tracks, primary track first
-//                        (surround entries carry track: null), then
-//                        the other tracks, best first in each group;
-//                        pick an audio entry by its track, not by
-//                        position alone.
+//   GET /api/stream?id=VIDEO_ID -> one JSON document with the
+//   adaptive streams that could be fetched, grouped by kind:
+//     streams.video - video-only tracks, best first
+//     streams.audio - audio-only tracks. The leading group mixes
+//                     the default track with track: null entries
+//                     (surround, or a single track / no track info
+//                     from the source) by bitrate, best first;
+//                     other tracks follow, grouped by track with
+//                     groups ordered by their best bitrate.
+//                     Pick by track, not by position alone.
+//   Fetch routes: VISIONOS and ANDROID_VR are co-primaries whose
+//   formats are merged; IOS takes over only when VISIONOS fails,
+//   and IOS_PRODUCER runs only when every adaptive route fails.
 //
-// This file only wires the modules in src/ together and starts listening:
-//   config   - environment and constants
-//   clients  - the Innertube client definitions (VISIONOS +
-//              ANDROID_VR as adaptive co-primaries whose formats are
-//              merged, IOS as VISIONOS's fallback, IOS_PRODUCER as
-//              the final fallback)
-//   agent    - keep-alive agent (+ proxy tunnel)
-//   decode   - shared Content-Encoding decoding for upstream bodies
-//   drain    - bounded draining of non-200 upstream error bodies
-//   errors   - HTTP-status errors and client-disconnect aborts
-//   hostname - well-formed DNS hostname validation
-//   player   - the Innertube player request
-//   session  - the visitor-session pool
-//   pot      - the optional PO token provider
-//   limit    - the upstream concurrency limiter
-//   cache    - TTL cache for player responses
-//   streams  - pure shaping of player responses into the API payload
-//   service  - parallel fetch with merged adaptive primaries, session
-//              refresh/retry with backoff, refusal cooldown,
-//              payload assembly
-//   app      - HTTP routing / validation / JSON responses
+// This file wires the src/ modules together and owns the HTTP
+// server lifecycle (listen, timeouts, warmup, shutdown); the
+// module map is in docs/architecture.md.
 
 const http = require('http');
 const config = require('./src/config');
@@ -67,17 +54,14 @@ const service = createStreamService({
   bodyCacheTtlMs: config.cacheTtlMs,
 });
 
-// Boot warmup (fire-and-forget): establish the visitor session so
-// the first real request skips the session fetch. No player fetch
-// is spent on warmup — upstream requests are the scarce resource.
-for (let i = 0; i < config.sessionPoolSize; i++) session.get().catch(() => {});
+const handler = createHandler(service, {
+  bodyCacheMaxEntries: config.bodyCacheMaxEntries,
+  bodyCacheMaxBytes: config.bodyCacheMaxBytes,
+});
 
-const handler = createHandler(service, { bodyCacheMaxBytes: config.bodyCacheMaxBytes });
-
-// In-flight requests per socket, for shutdown: a socket is only
-// idle when its count reaches zero. Pipelined requests on one
-// socket are each counted, so the socket stays open until every
-// response on it has finished.
+// In-flight requests per socket, for shutdown: pipelined
+// requests are counted individually, and a socket is idle only
+// when its count reaches zero.
 const sockets = new Set();
 const inFlight = new Map(); // socket -> in-flight request count
 let shuttingDown = false;
@@ -93,9 +77,8 @@ function handleRequest(req, res) {
       if (remaining > 0) inFlight.set(socket, remaining);
       else inFlight.delete(socket);
       if (shuttingDown && remaining === 0) {
-        // Recheck on the next tick: a pipelined request already
-        // received on this socket registers its own count first,
-        // and only a socket still idle then is closed.
+        // Recheck next tick, after any pipelined request already
+        // received has registered its own count.
         setImmediate(() => destroyIfIdle(socket));
       }
     });
@@ -114,15 +97,15 @@ server.on('connection', (socket) => {
   });
   if (shuttingDown) socket.destroy();
 });
-// This API never reads a request body, so an Expect: 100-continue
-// request is answered with its final response directly instead of
-// a 100 that invites a body nobody reads. The handler judges the
-// request as usual (405 for a non-GET, the payload for a GET) and
-// closes the connection when a body was declared.
+// This API never reads a request body, so Expect: 100-continue
+// gets the final response directly, not a 100 inviting a body.
+// The handler judges as usual, in order: unknown path 404, then
+// non-GET 405, then a bad id 400. A declared body closes the
+// connection after the response.
 server.on('checkContinue', handleRequest);
-// CONNECT names no endpoint here: it is answered 405 with
-// Allow: GET, like any other non-GET method, and the connection
-// closes — there is no tunnel to hand the socket to.
+// CONNECT is the exception to that order: always 405 with
+// Allow: GET, whatever path it names, and the connection closes
+// — there is no tunnel to hand the socket to.
 server.on('connect', (req, socket) => {
   const startedAt = process.hrtime.bigint();
   const body = JSON.stringify({ error: 'method not allowed' });
@@ -145,22 +128,15 @@ server.on('connect', (req, socket) => {
     ].join('\r\n')
   );
 });
-// Ordered keepAlive < headers < request, so each bound is the
-// one that actually applies to its phase: an idle reused socket
-// is kept 75s, a fresh connection gets 80s to deliver its
-// headers, and the whole request (headers plus any body) 90s.
-// A requestTimeout below headersTimeout would silently cap the
-// header wait at the smaller value. These bounds cover receiving
-// the request only: once a request has arrived in full, neither
-// timeout cuts the handler — a request waiting in the upstream
-// concurrency queue (which has no wait cap) is not reaped by
-// them, however long the queue takes.
-server.keepAliveTimeout = 75_000; // let API clients reuse their connection across calls
+// Ordered keepAlive (75s idle reuse) < headers (80s) < request
+// (90s, headers plus body), so no bound silently caps an earlier
+// phase. They cover receiving only: a fully received request
+// waiting in the uncapped upstream queue is never reaped by them.
+server.keepAliveTimeout = 75_000;
 server.headersTimeout = 80_000;
 server.requestTimeout = 90_000;
-// Check connection timeouts every few seconds instead of the 30s
-// default, so a stalled connection is reaped near its deadline
-// rather than up to half a minute past it.
+// Reap stalled connections near their deadline, not up to the
+// 30s default checking interval past it.
 server.connectionsCheckingInterval = 5_000;
 // A listen failure (port already in use, permission denied) is a
 // startup error: log it and exit non-zero instead of crashing on
@@ -177,21 +153,20 @@ server.listen(config.port, () => {
   server.removeListener('error', onListenError);
   server.on('error', (err) => console.error(`youtube-stream-api server error: ${err.message}`));
   console.log(`youtube-stream-api listening on :${config.port}`);
+  // Warm the session pool only after listening succeeds, so a
+  // process that fails to bind spends no upstream session
+  // fetches (the scarce resource) on its way out. Fire-and-
+  // forget, and no player fetch is spent on warmup.
+  for (let i = 0; i < config.sessionPoolSize; i++) session.get().catch(() => {});
 });
 
 // Graceful shutdown: stop accepting, let in-flight responses
-// finish, and close every socket with no request in flight —
-// idle keep-alive sockets, sockets that sent nothing yet, and
-// sockets whose headers never completed (closeIdleConnections
-// alone leaves the last two). As each in-flight response
-// finishes, its socket is closed the same way (see
-// handleRequest), so the process exits as soon as the last
-// response is done; the periodic sweep is a backstop for any
-// socket that becomes idle without that transition. A response
-// still unfinished after 10s is cut off by the force-exit timer.
-// A second signal, of either kind, forces immediate exit with
-// the same code the force-exit timer uses: repeating the signal
-// is the operator saying not to wait out the grace period.
+// finish, and destroy every idle socket — including ones that
+// sent nothing or never completed headers, which
+// closeIdleConnections alone leaves. Finished responses close
+// their socket via handleRequest; the sweep backstops any socket
+// that goes idle without that transition. After 10s, or on a
+// second signal of either kind, exit immediately (code 0).
 function shutdown() {
   if (shuttingDown) process.exit(0);
   shuttingDown = true;

@@ -1,4 +1,5 @@
 'use strict';
+// httpError shape: a real Error carrying code and message.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

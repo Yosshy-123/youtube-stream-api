@@ -1,31 +1,41 @@
 'use strict';
 // Shared Content-Encoding decoding for upstream responses (the
 // player JSON and the homepage session fetch). Tokens are
-// case-insensitive; gzip is what the requests ask for, x-gzip is
-// its historic alias, and deflate is decoded too, so an upstream
-// that answers with either still yields the body instead of a
-// decode failure. A header may list several codings ("gzip,
-// deflate"): they were applied in the listed order, so they are
-// removed in reverse order. Unknown codings (and "identity") are
-// passed through untouched — the caller's own validation (JSON
-// parse, token scan) decides whether the result is usable. At most
-// three decoder stages are stacked: a header naming more is a
-// decode failure (thrown), not a chain to build without bound.
+// case-insensitive. gzip is what the requests ask for; x-gzip (its
+// historic alias), deflate and brotli (br) are decoded too, so an
+// upstream answering with any of them still yields the body. Brotli
+// is decoded but not advertised: requests keep asking for gzip,
+// whose negotiation and cost are the known quantity.
 //
-// Every stage's output is byte-capped as it flows: the caller's
-// cap binds only the final stream, and without a per-stage bound
-// an intermediate stage could expand without limit into the next
-// decoder (empty gzip members with large extra fields, re-gzipped)
-// while the final output stays small — CPU and memory spent on
-// bytes nobody ever reads. The default cap matches the player
-// body's own; a caller with a smaller final cap passes it so
-// intermediates are held to the same envelope.
+// A header may list several codings ("gzip, deflate"): they were
+// applied in the listed order, so they are removed in reverse
+// order. At most three known decoder stages are stacked; a header
+// naming more is a decode failure (thrown), not a chain to build
+// without bound.
+//
+// Unknown codings (and "identity") get no decoder stage. Mixed with
+// known ones ("gzip, zstd"), the known stages are still removed
+// and the unknown coding's bytes reach the caller as they are —
+// the caller's own validation (JSON parse, token scan) decides
+// whether the result is usable. Unknown tokens do not count
+// toward the stage cap.
+//
+// Every stage's output is byte-capped as it flows: the caller's cap
+// binds only the final stream, and without a per-stage bound an
+// intermediate stage could expand without limit into the next
+// decoder while the final output stays small. The default cap
+// matches the player body's own; a caller with a smaller final cap
+// passes it so intermediates are held to the same envelope.
 
 const zlib = require('zlib');
 const { Transform } = require('stream');
 
 const MAX_DECODE_STAGES = 3;
 const DEFAULT_MAX_STAGE_BYTES = 8 * 1024 * 1024;
+// Decoder output chunk size: bodies run to hundreds of KB, so
+// the 16KiB default would hand the byte cap (and the consumer)
+// many small chunks per body.
+const DECODER_CHUNK_BYTES = 64 * 1024;
 
 const byteCap = (maxBytes) => {
   let total = 0;
@@ -33,6 +43,13 @@ const byteCap = (maxBytes) => {
     transform(chunk, _encoding, callback) {
       total += chunk.length;
       if (total > maxBytes) {
+        // The part of this chunk up to the cap is delivered
+        // before the error: it is inside the caller's envelope,
+        // and a consumer scanning the prefix (the session token
+        // scan) must not lose bytes solely because the chunk
+        // that carried them also crossed the cap.
+        const allowed = maxBytes - (total - chunk.length);
+        if (allowed > 0) this.push(chunk.subarray(0, allowed));
         const err = new Error('decoded stage too large');
         err.code = 'DECODE_TOO_LARGE';
         callback(err);
@@ -47,9 +64,10 @@ const byteCap = (maxBytes) => {
 // "__proto__" must be an unknown coding passed through untouched,
 // never an inherited Object member mistaken for a decoder.
 const DECODERS = new Map([
-  ['gzip', () => zlib.createGunzip()],
-  ['x-gzip', () => zlib.createGunzip()],
-  ['deflate', () => zlib.createInflate()],
+  ['gzip', () => zlib.createGunzip({ chunkSize: DECODER_CHUNK_BYTES })],
+  ['x-gzip', () => zlib.createGunzip({ chunkSize: DECODER_CHUNK_BYTES })],
+  ['deflate', () => zlib.createInflate({ chunkSize: DECODER_CHUNK_BYTES })],
+  ['br', () => zlib.createBrotliDecompress({ chunkSize: DECODER_CHUNK_BYTES })],
 ]);
 
 // Pipe res through the decoders its Content-Encoding names.

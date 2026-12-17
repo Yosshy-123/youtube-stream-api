@@ -1,13 +1,12 @@
 'use strict';
-// Draining a non-200 upstream response body so its keep-alive
-// socket can be reused instead of destroyed. The error itself is
-// reported to the caller at once; the drain runs behind it, under
-// two bounds: at most MAX_ERROR_BODY_BYTES are read, and the whole
-// drain gets a short grace period. A body that ends inside both
-// bounds leaves the socket clean for the agent's pool (Node returns
-// it there itself once the response ends); a body past either
-// bound destroys the request, so a trickling or unbounded error
-// body never holds a pooled socket hostage.
+// Draining a non-200 upstream response body so its keep-alive socket
+// can be reused instead of destroyed. The error is reported to the
+// caller at once; the drain runs behind it under two bounds —
+// MAX_ERROR_BODY_BYTES read, and a short grace period. A body that
+// ends inside both leaves the socket clean for the agent's pool
+// (Node returns it there itself once the response ends); past
+// either bound the request is destroyed, so a trickling or
+// unbounded error body never holds a pooled socket hostage.
 
 const MAX_ERROR_BODY_BYTES = 65_536; // 64KiB
 const DRAIN_GRACE_MS = 100;

@@ -1,7 +1,9 @@
 'use strict';
+// Version-bump checker tests: semver parsing/precedence, the bump
+// requirement and its Dependabot exemption, and log sanitizing.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseSemver, compareSemver, checkVersionBump } = require('../scripts/check-version-bump');
+const { parseSemver, compareSemver, checkVersionBump, sanitizeForLog } = require('../scripts/check-version-bump');
 
 test('semver precedence follows the spec ordering', () => {
   const order = [
@@ -25,8 +27,6 @@ test('semver precedence follows the spec ordering', () => {
     );
     assert.equal(compareSemver(parseSemver(order[i]), parseSemver(order[i - 1])), 1);
   }
-  // Build metadata does not affect precedence.
-  assert.equal(compareSemver(parseSemver('1.2.0+build.1'), parseSemver('1.2.0+build.2')), 0);
 });
 
 test('invalid semver spellings are refused', () => {
@@ -78,8 +78,69 @@ test('huge numeric components order exactly, not by float rounding', () => {
   assert.equal(parseSemver(undefined), null);
 });
 
-test('build metadata alone is not a version raise', () => {
+test('build metadata is refused outright, not merely not a raise', () => {
+  assert.equal(parseSemver('1.2.0+build'), null);
+  assert.equal(parseSemver('1.2.0-rc.1+build.5'), null);
   assert.equal(checkVersionBump('1.2.0', '1.2.0+build', 'someone').ok, false);
+  assert.equal(checkVersionBump('1.2.0', '1.3.0+build', 'someone').ok, false);
+  assert.equal(checkVersionBump('1.2.0+build', '1.3.0', 'someone').ok, false);
+  // Even the Dependabot exemption does not carry it.
+  assert.equal(
+    checkVersionBump('1.2.0', '1.2.0+build', 'dependabot[bot]', 'dependabot[bot]').ok,
+    false
+  );
+});
+
+test('versions longer than 249 characters are refused', () => {
+  // 249 + the tag's "v" + git's ".lock" lock-file suffix stays
+  // inside a 255-byte path component.
+  const atLimit = `1.0.0-${'a'.repeat(243)}`;
+  assert.equal(atLimit.length, 249);
+  assert.notEqual(parseSemver(atLimit), null);
+  assert.equal(parseSemver(`${atLimit}a`), null);
+  assert.equal(checkVersionBump('1.0.0', `${atLimit}a`, 'someone').ok, false);
+});
+
+test('a version ending in .lock is refused in any letter case', () => {
+  for (const bad of ['1.0.0-alpha.lock', '1.0.0-alpha.LOCK', '1.0.0-alpha.Lock', '1.0.0-rc.1.lock']) {
+    assert.equal(parseSemver(bad), null, bad);
+    assert.equal(checkVersionBump('0.9.0', bad, 'someone').ok, false, bad);
+  }
+  // ".lock" anywhere but the end, and a longer final identifier
+  // merely starting with it, name ordinary prereleases.
+  assert.notEqual(parseSemver('1.0.0-lock.alpha'), null);
+  assert.notEqual(parseSemver('1.0.0-alpha.lockfile'), null);
+  assert.notEqual(parseSemver('1.0.0-alpha.xlock'), null);
+});
+
+test('unverified strings cannot inject a workflow command into the log', () => {
+  const hostile = '1.0.0\n::error::pwned\r\n::set-output name=x::y\u001b[31m';
+  const sanitized = sanitizeForLog(hostile);
+  assert.ok(!/[\r\n]/.test(sanitized), sanitized);
+  assert.ok(!sanitized.includes('\u001b'), sanitized);
+  assert.equal(sanitizeForLog('plain\ttext'), 'plain text');
+  // End to end: the CLI prints the hostile head version escaped,
+  // on one line, and still fails the check.
+  const { spawnSync } = require('child_process');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-hostile-'));
+  try {
+    const base = path.join(dir, 'base.json');
+    const head = path.join(dir, 'head.json');
+    fs.writeFileSync(base, '{"version":"1.1.0"}');
+    fs.writeFileSync(head, JSON.stringify({ version: hostile }));
+    const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
+    const result = spawnSync(process.execPath, [script, base, head, 'someone'], {
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 1);
+    assert.ok(!/^::/m.test(result.stdout + result.stderr), result.stdout + result.stderr);
+    assert.equal((result.stdout + result.stderr).trim().split('\n').length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('Dependabot exemption survives a maintainer branch update only for workflow-only changes', () => {
@@ -157,4 +218,50 @@ test('a Dependabot sender does not exempt changes outside .github/', () => {
     ]).ok,
     true
   );
+});
+
+test('changed paths are normalized before the .github/ exemption is judged', () => {
+  const exempt = (files) =>
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer', files).ok;
+  assert.equal(exempt(['.github/workflows/ci.yml']), true);
+  assert.equal(exempt(['./.github/workflows/ci.yml']), true);
+  assert.equal(exempt(['.github//workflows/ci.yml']), true);
+  assert.equal(exempt(['.github/workflows/../dependabot.yml']), true);
+  // Escaping .github/ after normalization closes the exemption,
+  // however the path is spelled.
+  assert.equal(exempt(['.github/../src/app.js']), false);
+  assert.equal(exempt(['.github/workflows/../../src/app.js']), false);
+  assert.equal(exempt(['../.github/workflows/ci.yml']), false);
+  assert.equal(exempt(['/.github/workflows/ci.yml']), false);
+  assert.equal(exempt(['.github\\workflows\\ci.yml']), false);
+  assert.equal(exempt(['.github']), false);
+  assert.equal(exempt(['.github/']), false);
+  assert.equal(exempt(['.github/workflows/ci.yml', '.github/../package.json']), false);
+  assert.equal(exempt(['changed-file-list-truncated']), false);
+});
+
+test('the CLI tolerates a UTF-8 BOM in package.json and the changed-file list', () => {
+  const { spawnSync } = require('child_process');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-bom-'));
+  try {
+    const base = path.join(dir, 'base.json');
+    const head = path.join(dir, 'head.json');
+    const changed = path.join(dir, 'changed.txt');
+    fs.writeFileSync(base, '\uFEFF{"version":"1.1.0"}');
+    fs.writeFileSync(head, '\uFEFF{"version":"1.1.0"}');
+    fs.writeFileSync(changed, '\uFEFF.github/workflows/ci.yml\r\n');
+    const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
+    const result = spawnSync(
+      process.execPath,
+      [script, base, head, 'dependabot[bot]', 'maintainer', changed],
+      { encoding: 'utf8' }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Dependabot/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,94 +1,275 @@
 'use strict';
 // Create a GitHub Release for every version main has carried
 // that does not have one yet, oldest first. Run by the release
-// job in .github/workflows/ci.yml after the test matrix and the
-// coverage gate pass on a push to main (or a manual dispatch on
-// main, which is the recovery path after fixing a wedge below).
+// job in .github/workflows/ci.yml (push, manual dispatch, or
+// weekly schedule on main, after the test matrix and coverage
+// gate); operation and recovery are in docs/development.md.
 //
-// Scanning the whole first-parent history of package.json — not
-// just the pushed commit — is what makes the automation
-// self-healing: a run superseded while queued, a push whose
-// commit message skipped CI, or a failed run leaves missing
-// releases that the next run creates, intermediate versions
-// included. The first commit that carried a version is its
-// release target; a version that reappears later does not move
-// the target.
+// Invariants: the scan covers the whole first-parent history of
+// package.json, so a superseded, skipped, or failed run leaves
+// missing releases — intermediate versions included — that the
+// next run creates. The first commit that carried a version is
+// its release target; a later reappearance does not move it.
+// Only the highest stable version may carry the "Latest" label.
+// A historical commit with no usable version (package.json
+// missing or malformed, an invalid version — build metadata
+// counts as invalid — or git show failing for any reason) is
+// skipped with a warning: it names no release anyone could
+// create and must not block later versions. HEAD is stricter:
+// no usable version there fails the run.
 //
-// Fail-closed wedges, by design: a draft release, or a tag that
-// exists without a release, stops the scan at that version
-// instead of guessing — publish or delete the draft, or delete
-// the stray tag, then re-run. A historical commit whose
-// package.json is missing, malformed, or carries no valid semver
-// version is skipped with a warning instead: it names no release
-// anyone could create, and must not block every later version.
-// The version at HEAD is held to the stricter rule — invalid
-// there fails the run, because that is the version this push was
-// supposed to release.
+// Only a run whose HEAD is still the tip of main may set the
+// "Latest" label: an old schedule or re-run checks out an older
+// commit, its scan sees an older highest stable version, and
+// marking that Latest would demote the newer release. A stale
+// run still creates its missing releases, with --latest=false,
+// and leaves the label alone. Freshness is verified before
+// anything is created and re-verified immediately before the
+// label is set, at creation and at repair alike: main can
+// advance while the scan runs, and a run that has gone stale
+// by then creates with --latest=false or skips the repair
+// instead of touching the label. Failing to verify HEAD
+// against main's tip stops the run before the label is
+// touched (before anything is created, for the first check),
+// like the state wedges below.
 //
-// The runner is injectable so the whole decision table is unit
-// tested without GitHub: run(command, args) resolves to
-// { code, stdout, stderr } and never rejects for a non-zero exit.
+// State wedges stop the scan at that version instead of
+// guessing: a draft release naming its tag, an existing release
+// whose prerelease flag disagrees with the version, a tag that
+// exists without a release, a malformed entry in either
+// listing (or a duplicated release tag), or — when a highest
+// stable version exists — failing to read back the "Latest"
+// label, or reading back no tag (404 included: that
+// release is known to exist by then, so it is an anomaly, not
+// an absence). Fix the state manually, then re-run; the
+// schedule retries a wedge nobody notices. Operational failures
+// (a git/gh call failing, a create failing) stop the run too.
+//
+// Subprocess environments are explicit. gh gets GH_REPO from
+// GITHUB_REPOSITORY when that is set, so it never has to infer
+// the repository from the git remote. Git never receives
+// GH_TOKEN or GITHUB_TOKEN; the one remote git read (ls-remote)
+// authenticates through a GIT_CONFIG_* extraheader built from
+// the token instead, so it does not depend on the repository
+// being public and the token never appears in argv.
+//
+// The runner is injectable so the decision table is unit tested
+// without GitHub: run(command, args, envOverrides) resolves to
+// { code, stdout, stderr } and never rejects for a non-zero
+// exit. An override value of undefined removes the variable.
 const { execFile } = require('child_process');
-const { parseSemver, compareSemver } = require('./check-version-bump');
+// Semver parsing/precedence and log sanitizing are the shared
+// implementations from the version-bump checker, so a version
+// means the same here as at the pull-request gate.
+const { parseSemver, compareSemver, sanitizeForLog } = require('./check-version-bump');
 
-function defaultRun(command, args) {
+// Subprocesses are local git reads, one remote git read
+// (ls-remote), or gh calls — the paginated release listing is
+// several API requests inside one subprocess. The minute bounds
+// each subprocess as a whole, so a hung call fails the run
+// instead of eating the job's whole timeout in silence.
+const SUBPROCESS_TIMEOUT_MS = 60 * 1000;
+
+function defaultRun(command, args, timeoutMs = SUBPROCESS_TIMEOUT_MS, envOverrides) {
+  let env;
+  if (envOverrides) {
+    env = { ...process.env };
+    for (const [key, value] of Object.entries(envOverrides)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
   return new Promise((resolve) => {
-    execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      resolve({
-        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-        stdout: stdout || '',
-        // A spawn failure or maxBuffer overflow leaves stderr
-        // empty; the error's own message is the diagnostic.
-        stderr: stderr || (err ? err.message : ''),
-      });
-    });
+    execFile(
+      command,
+      args,
+      { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, env },
+      (err, stdout, stderr) => {
+        const timedOut = Boolean(err && err.killed && err.signal);
+        resolve({
+          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          stdout: stdout || '',
+          // A spawn failure, timeout, or maxBuffer overflow can
+          // leave stderr empty; the error's own message is the
+          // diagnostic.
+          stderr:
+            stderr ||
+            (err
+              ? timedOut
+                ? `${command} timed out after ${timeoutMs}ms`
+                : err.message
+              : ''),
+        });
+      }
+    );
   });
 }
 
-// Every distinct valid version on the first-parent history,
-// oldest first, as { version, commit, prerelease }. Invalid
-// historical entries are reported through warn() and skipped;
-// an invalid version at HEAD throws.
-async function collectVersions(run, warn) {
-  const log = await run('git', [
-    'log',
-    '--first-parent',
-    '--reverse',
-    '--format=%H',
-    '--',
-    'package.json',
-  ]);
+// Environment overrides for a gh subprocess (see the header).
+function ghEnv(env) {
+  const overrides = {};
+  if (env.GITHUB_REPOSITORY) overrides.GH_REPO = env.GITHUB_REPOSITORY;
+  return overrides;
+}
+
+// Environment overrides for a git subprocess: the token
+// variables are always removed, and a remote read additionally
+// gets the extraheader entry, appended to any GIT_CONFIG_*
+// entries the environment already carries.
+function gitEnv(env, authenticate = false) {
+  const overrides = { GH_TOKEN: undefined, GITHUB_TOKEN: undefined };
+  const token = env.GH_TOKEN || env.GITHUB_TOKEN;
+  if (!authenticate || !token) return overrides;
+  const parsed = Number.parseInt(env.GIT_CONFIG_COUNT, 10);
+  const index = Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+  const server = (env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, '');
+  overrides.GIT_CONFIG_COUNT = String(index + 1);
+  overrides[`GIT_CONFIG_KEY_${index}`] = `http.${server}/.extraheader`;
+  overrides[`GIT_CONFIG_VALUE_${index}`] =
+    `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+  return overrides;
+}
+
+// Every existing release from one paginated listing (several
+// API requests, one subprocess), as a tag -> { isDraft,
+// isPrerelease } map, instead of one lookup per version: the
+// subprocess count stays constant however long the history
+// grows. A failed call, a malformed entry, or a duplicated tag
+// stops the run rather than being read as absence. A release
+// the listing somehow omitted is not silently accepted either:
+// its tag is checked before any create (see fetchExistingTags),
+// so the scan wedges there as tag-without-release; only if the
+// tag listing missed it too does the create call fail and stop
+// the scan. Drafts are included: the release job's token can
+// see them, and a draft naming a version's tag must wedge the
+// scan, not be duplicated past.
+async function fetchExistingReleases(run, env) {
+  const list = await run(
+    'gh',
+    [
+      'api',
+      '--paginate',
+      'repos/:owner/:repo/releases?per_page=100',
+      '--jq',
+      '.[] | {tagName: .tag_name, isDraft: .draft, isPrerelease: .prerelease}',
+    ],
+    ghEnv(env)
+  );
+  if (list.code !== 0) {
+    throw new Error(`could not list releases: ${list.stderr.trim()}`);
+  }
+  const releases = new Map();
+  for (const line of list.stdout.split('\n')) {
+    if (line.trim() === '') continue;
+    let entry = null;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      entry = null;
+    }
+    // A draft that names no tag yet reserves no version's tag:
+    // it is not this scan's wedge and is skipped — but only in
+    // exactly that shape (a draft, with a boolean prerelease
+    // flag). A published release with no tag, or an entry whose
+    // other fields are malformed, is not a state this scan can
+    // reason about and stops the run like every other malformed
+    // entry. An empty-string tagName is not the untagged-draft
+    // shape either: the API spells that null, so an empty string
+    // is an unknown shape and stops the run instead of being
+    // waved through as untagged.
+    if (
+      entry &&
+      entry.tagName === null &&
+      entry.isDraft === true &&
+      typeof entry.isPrerelease === 'boolean'
+    ) {
+      continue;
+    }
+    if (
+      !entry ||
+      typeof entry.tagName !== 'string' ||
+      entry.tagName === '' ||
+      typeof entry.isDraft !== 'boolean' ||
+      typeof entry.isPrerelease !== 'boolean'
+    ) {
+      throw new Error('could not list releases: unexpected gh output');
+    }
+    if (releases.has(entry.tagName)) {
+      throw new Error(`could not list releases: duplicate release for tag ${entry.tagName}`);
+    }
+    releases.set(entry.tagName, {
+      isDraft: entry.isDraft,
+      isPrerelease: entry.isPrerelease,
+    });
+  }
+  return releases;
+}
+
+// Every tag on the remote in one listing, fetched lazily on the
+// first missing release (a run that creates nothing never pays
+// for it, and a listing failure there cannot fail a run that
+// needed no tag check). Peeled annotated-tag lines ("^{}")
+// name the same tag and collapse into it.
+async function fetchExistingTags(run, env) {
+  const lsRemote = await run('git', ['ls-remote', '--tags', 'origin'], gitEnv(env, true));
+  if (lsRemote.code !== 0) {
+    throw new Error(`could not list tags: ${lsRemote.stderr.trim()}`);
+  }
+  const tags = new Set();
+  for (const rawLine of lsRemote.stdout.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (line === '') continue;
+    // Every non-empty line must be a tag ref in ls-remote's
+    // shape. Anything else is output this scan cannot reason
+    // about: reading it as "no such tag" could let a create
+    // reuse a tag that exists, so it stops the run instead.
+    const match = /^[0-9a-f]{40,64}\trefs\/tags\/(.+)$/.exec(line);
+    const tag = match ? match[1].replace(/\^\{\}$/, '') : '';
+    if (!match || tag === '') {
+      throw new Error('could not list tags: unexpected git output');
+    }
+    tags.add(tag);
+  }
+  return tags;
+}
+
+function versionFromPackageJson(text) {
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, '')).version;
+  } catch {
+    return null;
+  }
+}
+
+// Every distinct valid version on the first-parent history, in
+// first-appearance order, as { version, commit, prerelease,
+// parsed },
+// where parsed is the parseSemver result the ordering and
+// notes-range checks compare with. Unusable historical entries
+// are warned about and skipped; HEAD throws (see the header).
+async function collectVersions(run, warn, env = {}) {
+  const log = await run(
+    'git',
+    ['log', '--first-parent', '--reverse', '--format=%H', '--', 'package.json'],
+    gitEnv(env)
+  );
   if (log.code !== 0) throw new Error(`git log failed: ${log.stderr.trim()}`);
   const commits = log.stdout.split('\n').filter(Boolean);
-  // The version at HEAD is validated unconditionally: when HEAD
-  // did not itself touch package.json it never appears in the
-  // history walk, and an invalid version there must fail the
-  // run instead of being skipped as a historical entry while
-  // its release silently never happens.
-  const headShow = await run('git', ['show', 'HEAD:package.json']);
-  let headVersion = null;
-  if (headShow.code === 0) {
-    try {
-      headVersion = JSON.parse(headShow.stdout).version;
-    } catch {
-      headVersion = null;
-    }
-  }
+  // HEAD is validated unconditionally: when it did not itself
+  // touch package.json it never appears in the history walk.
+  // Any git show failure here lands in the same throw, reported
+  // as an invalid version (null), not distinguished by cause.
+  const headShow = await run('git', ['show', 'HEAD:package.json'], gitEnv(env));
+  const headVersion =
+    headShow.code === 0 ? versionFromPackageJson(headShow.stdout) : null;
   if (!parseSemver(headVersion)) {
     throw new Error(`package.json version at HEAD is not valid semver: ${headVersion}`);
   }
   const versions = [];
   const seen = new Set();
   for (const commit of commits) {
-    const show = await run('git', ['show', `${commit}:package.json`]);
-    let version = null;
-    if (show.code === 0) {
-      try {
-        version = JSON.parse(show.stdout).version;
-      } catch {
-        version = null;
-      }
-    }
+    const show = await run('git', ['show', `${commit}:package.json`], gitEnv(env));
+    const version = show.code === 0 ? versionFromPackageJson(show.stdout) : null;
     const parsed = parseSemver(version);
     if (!parsed) {
       warn(`skipping ${commit}: no valid semver version in package.json`);
@@ -101,53 +282,128 @@ async function collectVersions(run, warn) {
   return versions;
 }
 
-async function createReleases({ run = defaultRun, log = console.log, warn = console.error } = {}) {
-  const versions = await collectVersions(run, warn);
+// Whether HEAD is still the tip of main, and so this run may
+// set the "Latest" label (see the header). A mismatch is a
+// stale run, warned about and allowed to create; a failed or
+// malformed lookup throws, because a run that cannot verify
+// freshness must not guess at the label either way.
+async function verifyHeadIsMainTip(run, env, warn) {
+  const head = await run('git', ['rev-parse', 'HEAD'], gitEnv(env));
+  const headSha = head.stdout.trim().toLowerCase();
+  if (head.code !== 0 || !/^[0-9a-f]{40,64}$/.test(headSha)) {
+    throw new Error(
+      `could not check HEAD against the tip of main: ${
+        head.code !== 0 ? head.stderr.trim() : 'unexpected git output'
+      }`
+    );
+  }
+  const main = await run(
+    'gh',
+    ['api', 'repos/:owner/:repo/git/ref/heads/main', '--jq', '.object.sha'],
+    ghEnv(env)
+  );
+  const mainSha = main.stdout.trim().toLowerCase();
+  if (main.code !== 0 || !/^[0-9a-f]{40,64}$/.test(mainSha)) {
+    throw new Error(
+      `could not check the tip of main: ${
+        main.code !== 0 ? main.stderr.trim() : 'unexpected gh output'
+      }`
+    );
+  }
+  if (headSha === mainSha) return true;
+  warn(
+    `HEAD ${headSha} is not the tip of main (${mainSha}); ` +
+      'creating missing releases without touching Latest'
+  );
+  return false;
+}
+
+async function createReleases({
+  run = (command, args, envOverrides) =>
+    defaultRun(command, args, SUBPROCESS_TIMEOUT_MS, envOverrides),
+  env = process.env,
+  // The defaults sanitize: commit hashes, tags and gh stderr in
+  // these messages are unverified strings headed for the
+  // workflow log (see sanitizeForLog).
+  log = (message) => console.log(sanitizeForLog(message)),
+  warn = (message) => console.error(sanitizeForLog(message)),
+} = {}) {
+  const versions = await collectVersions(run, warn, env);
   if (versions.length === 0) throw new Error('no version found in package.json history');
-  // The highest stable version is the only one allowed to
-  // become the "Latest" release; a backfilled older release —
-  // or a prerelease above every stable version — must not take
-  // that label from it.
+  // The "Latest" owner (see the header); computed once here so
+  // creation and the repair below agree on it.
   const stable = versions.filter((v) => !v.prerelease);
   const highestStable = stable.reduce(
     (a, b) => (a === null || compareSemver(b.parsed, a.parsed) > 0 ? b : a),
     null
   );
+  // Verified before anything is created, and only when a
+  // stable version exists whose label is at stake. A later
+  // re-verification that finds the run stale clears this, so
+  // the repair below is skipped as it is for a stale start.
+  let latestAllowed = highestStable
+    ? await verifyHeadIsMainTip(run, env, warn)
+    : false;
+  const existingReleases = await fetchExistingReleases(run, env);
+  let existingTags = null; // fetched lazily, once (see fetchExistingTags)
   let previous = null;
   for (const entry of versions) {
     const { version, commit, prerelease } = entry;
     const tag = `v${version}`;
-    const view = await run('gh', ['release', 'view', tag, '--json', 'isDraft', '--jq', '.isDraft']);
-    if (view.code === 0) {
-      const isDraft = view.stdout.trim();
-      if (isDraft !== 'true' && isDraft !== 'false') {
-        throw new Error(`could not check release ${tag}: unexpected gh output`);
-      }
-      if (isDraft === 'true') {
+    const existing = existingReleases.get(tag);
+    if (existing) {
+      if (existing.isDraft) {
         throw new Error(`release ${tag} exists as a draft; publish or delete it manually`);
+      }
+      // A wrong prerelease flag is not the release this version
+      // names (it also corrupts who can be Latest): wedge
+      // instead of silently accepting it.
+      // targetCommitish is deliberately not verified: what gh
+      // returns for it (branch name vs commit) depends on how
+      // the release was created, so comparing it with the
+      // first-carrying commit would wedge on spelling, not
+      // substance.
+      if (existing.isPrerelease !== prerelease) {
+        throw new Error(
+          `release ${tag} exists with isPrerelease=${existing.isPrerelease}, ` +
+            `expected ${prerelease}; fix or delete it manually`
+        );
       }
       log(`release ${tag} already exists`);
       previous = entry;
       continue;
     }
-    // Only a definite "not found" means the release is missing.
-    // Any other failure (auth, network, rate limit) stops the
-    // run instead of being misread as absence.
-    if (!/not found/i.test(view.stderr)) {
-      throw new Error(`could not check release ${tag}: ${view.stderr.trim()}`);
-    }
-    const lsRemote = await run('git', [
-      'ls-remote',
-      '--exit-code',
-      '--tags',
-      'origin',
-      `refs/tags/${tag}`,
-    ]);
-    if (lsRemote.code === 0) {
+    if (existingTags === null) existingTags = await fetchExistingTags(run, env);
+    if (existingTags.has(tag)) {
       throw new Error(`tag ${tag} already exists without a release; refusing to reuse it`);
     }
-    if (lsRemote.code !== 2) {
-      throw new Error(`could not check whether tag ${tag} exists: ${lsRemote.stderr.trim()}`);
+    const notesArgs = [];
+    // Generated notes cover the range since the immediately
+    // preceding version in the history scan, and only when that
+    // predecessor is strictly lower: naming its tag keeps the
+    // notes from swallowing later versions' changes. In every
+    // other case — the first version in the history, or a
+    // predecessor that is higher than this version (a version
+    // that went down, a backfill below its predecessor) —
+    // generated notes would fall back to GitHub's own choice of
+    // starting point, which can be a later version's tag and a
+    // range covering changes this release does not contain.
+    // Those releases carry explicit notes instead of a range
+    // nobody chose. A lower version earlier than the immediate
+    // predecessor does not change this: the range is judged
+    // against the predecessor alone.
+    if (previous && compareSemver(previous.parsed, entry.parsed) < 0) {
+      notesArgs.push('--generate-notes', '--notes-start-tag', `v${previous.version}`);
+    } else {
+      notesArgs.push('--notes', `Release ${tag}.`);
+    }
+    // Re-verify immediately before setting Latest (see the
+    // header): the scan and any earlier creates took time, and
+    // main may have advanced past this HEAD meanwhile.
+    let markLatest = false;
+    if (latestAllowed && version === highestStable.version) {
+      markLatest = await verifyHeadIsMainTip(run, env, warn);
+      if (!markLatest) latestAllowed = false;
     }
     const args = [
       'release',
@@ -157,59 +413,63 @@ async function createReleases({ run = defaultRun, log = console.log, warn = cons
       commit,
       '--title',
       tag,
-      '--generate-notes',
-      highestStable && version === highestStable.version ? '--latest' : '--latest=false',
+      markLatest ? '--latest' : '--latest=false',
+      ...notesArgs,
     ];
-    // Generated notes cover the range since the previous
-    // version's tag; naming it keeps a backfilled release's
-    // notes from swallowing later versions' changes. Only a
-    // strictly lower previous version names a sane range.
-    if (previous && compareSemver(previous.parsed, entry.parsed) < 0) {
-      args.push('--notes-start-tag', `v${previous.version}`);
-    }
     if (prerelease) args.push('--prerelease');
-    const created = await run('gh', args);
+    const created = await run('gh', args, ghEnv(env));
     if (created.code !== 0) {
       throw new Error(`could not create release ${tag}: ${created.stderr.trim()}`);
     }
+    existingReleases.set(tag, { isDraft: false, isPrerelease: prerelease });
+    existingTags.add(tag);
     log(`created release ${tag}`);
     previous = entry;
   }
-  // The Latest label is only set at creation time above; a
-  // highest-stable release that already existed without it
+  // Repair Latest: the label is set at creation time above, so
+  // a highest-stable release that already existed without it
   // (created by hand, or superseded by a backfill) keeps the
-  // wrong label forever unless it is repaired here.
-  if (highestStable) {
-    const latest = await run('gh', [
-      'api',
-      'repos/:owner/:repo/releases/latest',
-      '--jq',
-      '.tag_name',
-    ]);
-    if (latest.code === 0 && latest.stdout.trim() !== `v${highestStable.version}`) {
-      const edit = await run('gh', [
-        'release',
-        'edit',
-        `v${highestStable.version}`,
-        '--latest',
-      ]);
+  // wrong label unless fixed here. A stale run skips the repair
+  // entirely, read-back included. The read-back failure rule is
+  // in the header.
+  if (highestStable && latestAllowed) {
+    const latest = await run(
+      'gh',
+      ['api', 'repos/:owner/:repo/releases/latest', '--jq', '.tag_name'],
+      ghEnv(env)
+    );
+    if (latest.code !== 0) {
+      throw new Error(`could not check the latest release: ${latest.stderr.trim()}`);
+    }
+    const latestTag = latest.stdout.trim();
+    if (latestTag === '') {
+      throw new Error('could not check the latest release: unexpected gh output');
+    }
+    if (latestTag !== `v${highestStable.version}`) {
+      // Re-verify immediately before setting Latest (see the
+      // header): a run gone stale since the first check leaves
+      // the label alone instead of demoting a newer release.
+      if (!(await verifyHeadIsMainTip(run, env, warn))) return;
+      const edit = await run(
+        'gh',
+        ['release', 'edit', `v${highestStable.version}`, '--latest'],
+        ghEnv(env)
+      );
       if (edit.code !== 0) {
         throw new Error(
           `could not mark v${highestStable.version} as latest: ${edit.stderr.trim()}`
         );
       }
       log(`marked v${highestStable.version} as latest`);
-    } else if (latest.code !== 0 && !/404|not found/i.test(latest.stderr)) {
-      warn(`could not check the latest release: ${latest.stderr.trim()}`);
     }
   }
 }
 
 if (require.main === module) {
   createReleases().catch((err) => {
-    console.error(err.message);
+    console.error(sanitizeForLog(err.message));
     process.exit(1);
   });
 }
 
-module.exports = { collectVersions, createReleases };
+module.exports = { collectVersions, createReleases, defaultRun };

@@ -7,24 +7,51 @@
 // changed-files, when given, is a file listing the pull request's
 // changed paths, one per line.
 //
-// Dependabot pull requests are exempt: they only bump the
-// workflows' action pins, and a version raise for that would mint
-// a release of unchanged code. The exemption requires the pull
-// request author to be Dependabot and either the event sender to
-// be Dependabot too, or every changed file to live under
-// .github/ — the second arm keeps the exemption when a maintainer
-// updates the branch (which makes the sender human) while closing
-// it the moment anything outside the workflows changes. A re-run
-// keeps the original event payload, so it stays exempt either
-// way. No other author is exempt. Even an exempt pull request
-// must carry a valid semver version, and may not lower it.
+// A version is plain semver: build metadata ("1.2.0+build") is
+// refused, because it does not raise precedence yet would name a
+// release tag distinct from the version it duplicates. A version
+// ending in ".lock" (any letter case) is refused too: the release
+// tag "v<version>" would end in ".lock", which git reserves for
+// ref lock files and refuses as a ref name. Versions longer than
+// 249 characters are refused as well: the tag adds the "v" prefix
+// and git's lock file adds ".lock", and 249 + 1 + 5 stays inside
+// the 255-byte single path component common filesystems allow,
+// so every accepted version names a tag that can actually be
+// created and locked.
+//
+// Dependabot pull requests are exempt from raising the version:
+// they only bump the workflows' action pins, and a raise for that
+// would mint a release of unchanged code. The author must be
+// Dependabot either way. When a changed-file list is given it
+// decides alone — the exemption holds only for a non-empty list
+// whose every path, after normalization, lives under .github/,
+// so an empty list or a maintainer's push reaching outside
+// .github/ closes it, whoever the sender is. Only callers that
+// cannot list the files fall back to requiring the sender to be
+// Dependabot too. Even an exempt pull request must carry a valid
+// version, and may not lower it.
 const fs = require('fs');
 
+const MAX_VERSION_LENGTH = 249;
+
+// Escape C0/C1/DEL control characters (tab becomes a space) in
+// unverified strings headed for the workflow log, so embedded
+// newlines or terminal escapes cannot start a line of their own
+// — a line starting with "::" would be a workflow command. The
+// scope is only those controls: printable text, "::" included,
+// and other Unicode separators pass through unchanged, so a
+// string that itself begins with "::" is not neutralized.
+function sanitizeForLog(text) {
+  return String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, (ch) =>
+    ch === '\t' ? ' ' : `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}
 const SEMVER_RE =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$/;
 
 function parseSemver(text) {
-  if (typeof text !== 'string') return null;
+  if (typeof text !== 'string' || text.length > MAX_VERSION_LENGTH) return null;
+  if (/\.lock$/i.test(text)) return null;
   const match = SEMVER_RE.exec(text);
   if (!match) return null;
   return {
@@ -38,8 +65,7 @@ function parseSemver(text) {
 // Semver precedence: core first, a release outranks its
 // prereleases, prerelease identifiers compare numerically when
 // both numeric, ASCII otherwise, numeric below alphanumeric, and
-// a shorter identifier list below a longer one it prefixes. Build
-// metadata never affects precedence.
+// a shorter identifier list below a longer one it prefixes.
 function compareSemver(a, b) {
   for (let i = 0; i < 3; i++) {
     if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1;
@@ -64,21 +90,45 @@ function compareSemver(a, b) {
   return 0;
 }
 
+// Normalize a changed-file path before judging it, so
+// ".github/../x" does not pass as workflow-only for its prefix.
+// Tolerant of spellings that resolve inside the repository:
+// empty and "." segments collapse, and ".." pops a segment, so
+// "x/../.github/y" and ".github//y" normalize under .github/.
+// Only a non-string or empty path, a backslash or NUL, a leading
+// "/", or a ".." escaping the root returns null (closing the
+// exemption); a path resolving to the root itself returns "".
+function normalizeChangedPath(file) {
+  if (typeof file !== 'string' || file === '') return null;
+  if (file.includes('\\') || file.includes('\0') || file.startsWith('/')) return null;
+  const segments = [];
+  for (const segment of file.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (segments.length === 0) return null;
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  return segments.join('/');
+}
+
+function isUnderGithubDir(file) {
+  const normalized = normalizeChangedPath(file);
+  return normalized !== null && normalized.startsWith('.github/');
+}
+
 function checkVersionBump(baseVersion, headVersion, author, sender, changedFiles) {
   const base = parseSemver(baseVersion);
   const head = parseSemver(headVersion);
   if (!base) return { ok: false, message: `base version is not valid semver: ${baseVersion}` };
   if (!head) return { ok: false, message: `head version is not valid semver: ${headVersion}` };
-  // When the changed-file list is known it decides alone: a
-  // Dependabot sender does not exempt a change that reaches
-  // outside .github/ (a maintainer's push onto the branch,
-  // later rebased by Dependabot, included). The sender arm is
-  // only the fallback for callers that cannot list the files.
+  // Exemption arms: see the header.
   const dependabotExempt =
     author === 'dependabot[bot]' &&
     (Array.isArray(changedFiles)
-      ? changedFiles.length > 0 &&
-        changedFiles.every((file) => file.startsWith('.github/'))
+      ? changedFiles.length > 0 && changedFiles.every(isUnderGithubDir)
       : sender === 'dependabot[bot]');
   if (dependabotExempt) {
     // Exempt from raising, not from sanity: a lowered version
@@ -103,9 +153,15 @@ function checkVersionBump(baseVersion, headVersion, author, sender, changedFiles
 if (require.main === module) {
   const [baseFile, headFile, author, sender, changedFilesFile] = process.argv.slice(2);
   try {
-    const readVersion = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).version;
+    // A UTF-8 BOM is an editor artifact, not a version change;
+    // JSON.parse would refuse the whole file over it.
+    const readText = (file) => fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const readVersion = (file) => JSON.parse(readText(file)).version;
     const changedFiles = changedFilesFile
-      ? fs.readFileSync(changedFilesFile, 'utf8').split('\n').filter(Boolean)
+      ? readText(changedFilesFile)
+          .split('\n')
+          .map((line) => line.replace(/\r$/, ''))
+          .filter(Boolean)
       : undefined;
     const result = checkVersionBump(
       readVersion(baseFile),
@@ -114,14 +170,14 @@ if (require.main === module) {
       sender,
       changedFiles
     );
-    console.log(result.message);
+    console.log(sanitizeForLog(result.message));
     process.exit(result.ok ? 0 : 1);
   } catch (err) {
     // A missing or malformed package.json fails the check with a
     // readable reason, never a stack trace and never a pass.
-    console.error(`version check failed: ${err.message}`);
+    console.error(sanitizeForLog(`version check failed: ${err.message}`));
     process.exit(1);
   }
 }
 
-module.exports = { parseSemver, compareSemver, checkVersionBump };
+module.exports = { parseSemver, compareSemver, checkVersionBump, sanitizeForLog };

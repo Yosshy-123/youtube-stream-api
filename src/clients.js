@@ -1,33 +1,26 @@
 'use strict';
-// The Innertube clients this API uses, and why:
+// The Innertube clients this API uses, chosen for the coverage each
+// adds (the API contract for every URL is Range GET):
 //
-//   VISIONOS   - adaptive co-primary. Usually returns the full
-//                adaptive set (144p..2160p + audio in every
-//                language track, VP9/AV1/AVC) when upstream
-//                offers it. Its URLs also accept a plain GET — a
-//                bonus, not a requirement: the API contract is
-//                Range GET.
-//   ANDROID_VR - adaptive co-primary, fetched in parallel with
-//                VISIONOS and merged. The only source of surround
-//                audio (itag 256/258); carries the default audio track
-//                only. Its URLs are range-only (plain GET: 403).
-//                Without a session: LOGIN_REQUIRED.
-//   IOS        - the fallback for VISIONOS's role, fetched only when
-//                VISIONOS failed. Same coverage and tracks as
-//                VISIONOS; its URLs are range-only.
-//   IOS_PRODUCER - the final fallback, fetched only when the whole
-//                adaptive side (VISIONOS, ANDROID_VR and IOS) failed.
-//                H.264/mp4 only, typically up to 1080p, default
-//                audio track only — a strict subset of the
-//                primaries. Its URLs
-//                redirect: 302 -> 206 on a Range GET, 302 -> 200 on
-//                a plain GET.
+//   VISIONOS     - adaptive co-primary; the track-complete source,
+//                  usually the full adaptive set with audio in
+//                  every language track.
+//   ANDROID_VR   - adaptive co-primary, fetched in parallel with
+//                  VISIONOS and merged; the only source of surround
+//                  audio (itag 256/258), default audio track only.
+//   IOS          - fallback for VISIONOS's role, fetched only when
+//                  VISIONOS failed; same coverage and tracks.
+//   IOS_PRODUCER - final fallback, fetched only when the whole
+//                  adaptive side failed. Generally the narrowest
+//                  set (H.264/mp4 only, typically up to 1080p,
+//                  default audio track only), not a guaranteed
+//                  subset of what the primaries would have given.
 //
-// Every client needs the visitor session from datacenter IPs
-// (LOGIN_REQUIRED without one). WEB-family clients return
-// signatureCipher (slow deciphering), and TV / MWEB /
-// ANDROID_TESTSUITE have answered UNPLAYABLE from this kind of
-// network even with a session and a PO token.
+// Every fetch carries the visitor session when one is available
+// (session-less fetches happen only when none is), as the
+// session is part of the bot-wall defence. Only clients that
+// return adaptive format URLs directly are used: clients whose
+// formats need signature deciphering are not.
 
 // Locale is shared by every client; defined once here so a client
 // entry only carries what makes it distinct.

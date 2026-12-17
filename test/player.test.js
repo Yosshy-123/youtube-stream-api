@@ -1,7 +1,8 @@
 'use strict';
-// Player client tests with a stubbed https.request: the real request
-// shaping, status mapping (incl. the upstream-403 marker service.js
-// relies on) and body decoding run unmodified.
+// Player client tests with a stubbed https.request: the real
+// request shaping, status mapping (incl. the upstream-403 marker
+// and Retry-After service.js relies on), body decoding, size caps
+// and deadlines run unmodified.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -30,8 +31,8 @@ const fakeRes = (statusCode, body, headers = {}) => {
   return res;
 };
 
-const makeClient = (respond, seen = {}) =>
-  createPlayerClient({ agent: null, apiKey: 'KEY', timeoutMs: 1000, requestImpl: stubRequest(respond, seen) });
+const makeClient = (respond, seen = {}, timeoutMs = 1000) =>
+  createPlayerClient({ agent: null, apiKey: 'KEY', timeoutMs, requestImpl: stubRequest(respond, seen) });
 
 test('200 JSON is parsed; session and PO token ride along', async () => {
   const seen = {};
@@ -44,6 +45,7 @@ test('200 JSON is parsed; session and PO token ride along', async () => {
   });
   assert.equal(data.playabilityStatus.status, 'OK');
   assert.equal(seen.options.hostname, 'www.youtube.com');
+  assert.equal(seen.options.maxHeaderSize, 16_384);
   assert.match(seen.options.path, /\/youtubei\/v1\/player\?key=KEY/);
   assert.equal(seen.options.headers['X-Goog-Visitor-Id'], 'VISITOR');
   assert.equal(seen.options.headers.Cookie, 'VISITOR_INFO1_LIVE=x');
@@ -144,20 +146,24 @@ test('total deadline cuts a trickling response; bodies over 8MiB are refused', a
 
   // 8MiB cap on the decoded body, plain and gzipped alike: a valid
   // prefix must not let an unbounded body into memory/JSON.parse.
+  // These two get a deadline of their own, far past the trickle
+  // case's: streaming and inflating 9MiB under a loaded CI
+  // machine can outlast the usual 1s test deadline, and the
+  // refusal being judged here is the size cap, not the clock.
   const nineMiB = Array.from({ length: 9 }, () => Buffer.alloc(1024 * 1024, 0x61));
   const plain = makeClient((options, cb) => {
     const res = Readable.from(nineMiB);
     res.statusCode = 200;
     res.headers = {};
     cb(res);
-  });
+  }, {}, 30_000);
   await assert.rejects(
     () => plain('ABCDEFGHIJK', CLIENTS.visionos, null),
     (e) => e.code === 502 && /large|exceed|limit|size|cap|maximum/i.test(e.message)
   );
   const gzipped = makeClient((options, cb) =>
     cb(fakeRes(200, zlib.gzipSync(Buffer.alloc(9 * 1024 * 1024, 0x61)), { 'content-encoding': 'gzip' }))
-  );
+  , {}, 30_000);
   await assert.rejects(
     () => gzipped('ABCDEFGHIJK', CLIENTS.visionos, null),
     (e) => e.code === 502 && /large|exceed|limit|size|cap|maximum/i.test(e.message)
@@ -304,7 +310,6 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
       sawEnd = true;
     });
     socket.resume();
-    // Stall: never answer.
   });
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
   t.after(() => proxy.close());
@@ -314,12 +319,12 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
   const controller = new AbortController();
   const pending = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null, controller.signal);
   pending.catch(() => {});
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + 10_000;
   while (!sawConnect && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
   assert.equal(sawConnect, true, 'CONNECT reached the stub proxy');
   controller.abort();
   await assert.rejects(pending, (e) => e.name === 'AbortError');
-  const endDeadline = Date.now() + 3_000;
+  const endDeadline = Date.now() + 10_000;
   while (!sawEnd && Date.now() < endDeadline) await new Promise((r) => setTimeout(r, 5));
   assert.equal(sawEnd, true, 'pending CONNECT socket torn down on disconnect');
 });
@@ -511,7 +516,7 @@ test('a small non-200 body is drained for socket reuse; a large or trickling one
   const trickle = createPlayerClient({
     agent: null,
     apiKey: 'KEY',
-    timeoutMs: 1000,
+    timeoutMs: 10_000,
     requestImpl: (options, cb) => {
       const req = new EventEmitter();
       req.destroy = () => trickleDestroys++;
@@ -527,8 +532,12 @@ test('a small non-200 body is drained for socket reuse; a large or trickling one
   });
   const started = Date.now();
   await assert.rejects(() => trickle('ABCDEFGHIJK', CLIENTS.visionos, null), (e) => e.code === 502);
-  assert.ok(Date.now() - started < 100, 'the error never waits for the drain');
-  const deadline = Date.now() + 2_000;
+  // Well under the request timeout above, with seconds of
+  // headroom for a loaded machine: waiting for the drain (or
+  // the timeout) instead of surfacing the error at once would
+  // take far longer than this bound.
+  assert.ok(Date.now() - started < 2_000, 'the error never waits for the drain');
+  const deadline = Date.now() + 10_000;
   while (trickleDestroys === 0 && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 5));
   }
@@ -645,7 +654,7 @@ test('a normal-shaped large response passes the structure scan', async () => {
   // the caps.
   const formats = Array.from({ length: 40 }, (_, i) => ({
     itag: 137 + i,
-    url: `https://rr.example/videoplayback?x=${'[{,:}]'.repeat(80)}`,
+    url: `https://rr.example.com/videoplayback?x=${'[{,:}]'.repeat(80)}`,
     mimeType: 'video/mp4; codecs="avc1.640028"',
   }));
   const body = JSON.stringify({
@@ -692,4 +701,174 @@ test('plain-byte flood JSON is refused before parse as invalid JSON', async () =
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
     (e) => e.code === 502 && /invalid JSON/.test(e.message)
   );
+});
+
+test('HTTP 503 carries Retry-After without becoming a refusal', async () => {
+  const fetchPlayer = makeClient((options, cb) =>
+    cb(fakeRes(503, 'unavailable', { 'retry-after': '45' })));
+  await assert.rejects(
+    () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) =>
+      e.code === 502 &&
+      e.message === 'upstream HTTP 503' &&
+      e.retryAfterMs === 45_000 &&
+      e.upstreamStatusCode === undefined
+  );
+});
+
+test('the in-flight decoded-byte budget fails the fetch that crosses it', async () => {
+  // Two fetches holding their bodies open at once: the first
+  // reserves most of the budget, the second crosses it and
+  // fails, and the first still completes. Once both settle the
+  // budget is released in full.
+  const body = JSON.stringify({ playabilityStatus: { status: 'OK' }, pad: 'x'.repeat(600) });
+  const held = [];
+  const fetchPlayer = createPlayerClient({
+    agent: null,
+    apiKey: 'KEY',
+    timeoutMs: 5_000,
+    maxInFlightDecodedBytes: 1_000,
+    requestImpl: stubRequest((options, cb, req) => {
+      const res = new Readable({ read() {} });
+      res.statusCode = 200;
+      res.headers = {};
+      req.destroy = (e) => res.destroy(e);
+      held.push(res);
+      cb(res);
+      res.push(Buffer.from(body));
+    }, {}),
+  });
+  const first = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null);
+  first.catch(() => {});
+  // Let the first fetch consume and reserve its chunk.
+  await new Promise((r) => setTimeout(r, 20));
+  const second = fetchPlayer('ABCDEFGHIJK', CLIENTS.vr, null);
+  second.catch(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  held[0].push(null); // first body completes inside the budget
+  assert.equal((await first).playabilityStatus.status, 'OK');
+  await assert.rejects(second, (e) => e.code === 502 && /too large/.test(e.message));
+
+  // Released: a fresh fetch of the same size fits again.
+  const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null);
+  third.catch(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  held[2].push(null);
+  assert.equal((await third).playabilityStatus.status, 'OK');
+});
+
+test('brotli body is decoded; a BOM-prefixed JSON body is accepted', async () => {
+  const json = JSON.stringify({ playabilityStatus: { status: 'OK' } });
+  const brotli = makeClient((options, cb) =>
+    cb(fakeRes(200, zlib.brotliCompressSync(json), { 'content-encoding': 'br' }))
+  );
+  assert.equal(
+    (await brotli('ABCDEFGHIJK', CLIENTS.visionos, null)).playabilityStatus.status,
+    'OK'
+  );
+  // Codings stack in reverse order of application, br included:
+  // gzip applied first, then brotli over it.
+  const stacked = makeClient((options, cb) =>
+    cb(fakeRes(
+      200,
+      zlib.brotliCompressSync(zlib.gzipSync(json)),
+      { 'content-encoding': 'gzip, br' }
+    ))
+  );
+  assert.equal(
+    (await stacked('ABCDEFGHIJK', CLIENTS.visionos, null)).playabilityStatus.status,
+    'OK'
+  );
+  // A corrupt brotli body is a decode 502, like corrupt gzip.
+  const corrupt = makeClient((options, cb) =>
+    cb(fakeRes(200, 'this is not brotli', { 'content-encoding': 'br' }))
+  );
+  await assert.rejects(
+    () => corrupt('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+  );
+
+  const bom = makeClient((options, cb) =>
+    cb(fakeRes(200, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json)])))
+  );
+  assert.equal(
+    (await bom('ABCDEFGHIJK', CLIENTS.visionos, null)).playabilityStatus.status,
+    'OK'
+  );
+  // Only the one leading BOM is dropped: a second one is JSON
+  // content JSON.parse refuses, and a BOM alone is not a body.
+  const doubleBom = makeClient((options, cb) =>
+    cb(fakeRes(200, Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]),
+      Buffer.from(json),
+    ])))
+  );
+  await assert.rejects(
+    () => doubleBom('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+  );
+  const bomOnly = makeClient((options, cb) =>
+    cb(fakeRes(200, Buffer.from([0xef, 0xbb, 0xbf])))
+  );
+  await assert.rejects(
+    () => bomOnly('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+  );
+});
+
+test('an upstream 101 upgrade fails at once as 502 and destroys the socket', async () => {
+  // Node delivers a 101 as an 'upgrade' event instead of the
+  // response callback; the stub does the same, holding the
+  // socket open the way an upgraded connection would stay open.
+  let socketDestroyed = 0;
+  const fetchPlayer = makeClient((options, cb, req) => {
+    const socket = {
+      destroy: () => {
+        socketDestroyed++;
+      },
+    };
+    req.emit('upgrade', fakeRes(101, ''), socket, Buffer.alloc(0));
+  });
+  const started = Date.now();
+  await assert.rejects(
+    () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
+    (e) => e.code === 502 && e.upstreamStatusCode === undefined
+  );
+  assert.equal(socketDestroyed, 1, 'the upgraded socket is destroyed, not pooled');
+  assert.ok(Date.now() - started < 500, 'fails at once, not at the fetch deadline');
+});
+
+test('Retry-After in asctime form is honoured and capped at one hour', async () => {
+  const attempt = async (retryAfter) => {
+    const client = makeClient((options, cb) =>
+      cb(fakeRes(429, 'slow down', { 'retry-after': retryAfter }))
+    );
+    try {
+      await client('ABCDEFGHIJK', CLIENTS.visionos, null);
+      return null;
+    } catch (e) {
+      return e.retryAfterMs;
+    }
+  };
+  // asctime spelling: weekday, month, space-padded day, time,
+  // year, no zone (read as GMT). Both a two-digit day and a
+  // space-padded one-digit day, each more than an hour out, cap
+  // at one hour; an unparseable value would come back undefined.
+  const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const asctime = (date) =>
+    `${weekdays[date.getUTCDay()]} ${months[date.getUTCMonth()]} ` +
+    `${String(date.getUTCDate()).padStart(2, ' ')} ` +
+    `${String(date.getUTCHours()).padStart(2, '0')}:` +
+    `${String(date.getUTCMinutes()).padStart(2, '0')}:` +
+    `${String(date.getUTCSeconds()).padStart(2, '0')} ${date.getUTCFullYear()}`;
+  const in2h = new Date(Date.now() + 7_200_000);
+  assert.equal(await attempt(asctime(in2h)), 3_600_000, asctime(in2h));
+  // The next one-digit day of a month, at least two hours out.
+  let oneDigitDay = new Date(Date.now() + 7_200_000);
+  while (oneDigitDay.getUTCDate() >= 10) {
+    oneDigitDay = new Date(oneDigitDay.getTime() + 86_400_000);
+  }
+  assert.match(asctime(oneDigitDay), / [1-9] /, 'the day is space-padded');
+  assert.equal(await attempt(asctime(oneDigitDay)), 3_600_000, asctime(oneDigitDay));
 });

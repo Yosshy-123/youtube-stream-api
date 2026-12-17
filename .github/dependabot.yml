@@ -8,9 +8,29 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     groups:
-      # Minor and patch bumps travel together; a major bump gets
-      # its own pull request so one breaking action update cannot
-      # block every other pin update behind it.
+      # codeql-action's init and analyze are versioned together
+      # and must move in one pull request, major bumps included:
+      # either one updated alone can break the workflow the pair
+      # runs. This group comes first so its pattern wins over the
+      # catch-all below.
+      codeql-action:
+        patterns:
+          - 'github/codeql-action/*'
+        update-types:
+          - major
+          - minor
+          - patch
+      # Groups apply to version updates unless applies-to says
+      # otherwise, so the same pairing needs its own group for
+      # security updates.
+      codeql-action-security:
+        applies-to: security-updates
+        patterns:
+          - 'github/codeql-action/*'
+      # Every other action: minor and patch bumps travel
+      # together; a major bump gets its own pull request so one
+      # breaking action update cannot block every other pin
+      # update behind it.
       actions:
         patterns:
           - '*'

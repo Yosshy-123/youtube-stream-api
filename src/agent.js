@@ -1,7 +1,9 @@
 'use strict';
-// One keep-alive HTTPS agent for all upstream traffic, optionally
-// tunnelled through HTTPS_PROXY (CONNECT). Warm sockets are where most
-// of the latency win comes from, so the agent is shared and long-lived.
+// One keep-alive HTTPS agent for the YouTube-bound traffic (player
+// fetches and the homepage session fetch), optionally tunnelled
+// through HTTPS_PROXY (CONNECT). The PO token provider does not use
+// it. Warm sockets are where most of the latency win comes from, so
+// the agent is shared and long-lived.
 
 const https = require('https');
 const net = require('net');
@@ -10,18 +12,20 @@ const { abortError } = require('./errors');
 const { isWellFormedHostname } = require('./hostname');
 
 // CONNECT + TLS handshake together get one hard deadline: a proxy
-// that accepts the TCP connection and then stalls must not hold a
-// concurrency slot (or the request) indefinitely. A request with a
-// shorter timeout of its own (the player fetch's 3s) caps the
-// deadline at that instead, and a disconnect abort tears a pending
-// CONNECT down at once: pending connections are not yet agent
-// sockets, so without this they would accumulate outside the
-// agent's socket limit while their requests are already gone.
+// that accepts TCP then stalls must not hold a concurrency slot
+// indefinitely. A shorter request timeout caps it instead, and a
+// disconnect abort tears a pending CONNECT down at once — pending
+// connections are not yet agent sockets, so otherwise they would
+// accumulate outside the agent's socket limit.
 const PROXY_CONNECT_TIMEOUT_MS = 10_000;
 // A non-2xx CONNECT answer carries a small error body. It is read
 // to its end (at most this many bytes) so the proxy socket can be
 // reused for the next CONNECT instead of paying a fresh TCP
-// handshake per failure; a body past the cap destroys the socket.
+// handshake per failure. Reuse is the exception-checked path, not
+// the default: the body must end exactly where its framing says
+// (no trailing bytes), the answer must allow keep-alive, and the
+// pool must accept the socket — a close-delimited body, an
+// over-cap or malformed body, or extra bytes all destroy it.
 const MAX_CONNECT_ERROR_BODY_BYTES = 65_536;
 const MAX_CONNECT_HEADER_BYTES = 65_536;
 // On top of the per-head and per-body caps, the whole CONNECT
@@ -52,6 +56,11 @@ function parseProxyUrl(raw) {
   if (/[\x00-\x1f\x7f]/.test(text) || text.includes('?') || text.includes('#')) {
     throw invalid();
   }
+  // The scheme must be spelled with its slashes: the parser
+  // accepts "http:host:port" and "http:/host:port" as the same
+  // URL, but the documented form is http:// and a missing slash
+  // is a spelling error, not a variant to honour.
+  if (!/^http:\/\//i.test(text)) throw invalid();
   let url;
   try {
     url = new URL(text);
@@ -115,10 +124,8 @@ function parseProxyUrl(raw) {
   return { hostname, port, username, password };
 }
 
-// The disconnect signal for a pending CONNECT. Node's agent does
-// not forward a request's `signal` option to createConnection, so
-// player.js also passes it as `proxyConnectSignal`, which the agent
-// does forward; a direct createConnection caller may pass either.
+// The disconnect signal for a pending CONNECT (mechanism:
+// player.js). A direct createConnection caller may pass either name.
 const connectSignalOf = (options) =>
   options.proxyConnectSignal instanceof AbortSignal
     ? options.proxyConnectSignal
@@ -133,18 +140,14 @@ const connectDeadlineMs = (options) =>
 
 // Idle proxy sockets whose CONNECT failed with a small, fully-read
 // error body, ready for the next CONNECT. Sockets are paused and
-// unref'd while idle; an idle socket that errors or closes is
-// dropped from the pool instead of being handed out dead. Bytes
-// arriving while idle are just as fatal: nothing may speak on the
-// socket between CONNECTs, so a readable idle socket (extra bytes,
-// or the proxy half-closing) is dropped and destroyed rather than
-// letting those bytes be parsed as the next CONNECT's answer, and
-// a socket already holding buffered bytes is never handed out.
-// Every pool listener — error, close, timeout and readable alike —
-// is removed when the socket leaves the pool, whichever way it
+// unref'd while idle; one that errors, closes, or becomes readable
+// (extra bytes, or the proxy half-closing — nothing may speak on
+// the socket between CONNECTs) is dropped and destroyed rather
+// than handed out or parsed as the next CONNECT's answer, and a
+// socket holding buffered bytes is never handed out. Every pool
+// listener is removed when the socket leaves, whichever way it
 // leaves: setTimeout's callback is a 'timeout' listener, and
-// leaving it behind would stack one stale closure per reuse cycle
-// on a long-lived socket.
+// leaving it would stack one stale closure per reuse cycle.
 function createProxySocketPool() {
   const idle = [];
   const detachPool = (socket) => {
@@ -206,7 +209,9 @@ function createProxySocketPool() {
 
 // Parse one CONNECT response head (the bytes before the blank
 // line). Returns { statusCode, httpVersion, headers } with
-// lower-cased header names (duplicates joined).
+// lower-cased header names (duplicates joined). Only the four
+// headers the tunnel logic reads are kept: transfer-encoding,
+// content-length, connection and proxy-connection.
 function parseConnectHead(buffer) {
   const lines = buffer.toString('latin1').split('\r\n');
   const status = lines[0].match(/^HTTP\/(1\.[01]) (\d{3})(?:\s|$)/);
@@ -239,13 +244,13 @@ function parseConnectHead(buffer) {
 
 // TLS options a caller (request or agent options) may carry that
 // the tunnelled handshake must honour exactly as a direct
-// connection would: a proxy must not silently drop a pinned CA,
-// a client certificate, a checkServerIdentity, or a
-// rejectUnauthorized the caller set. Only known client-side TLS
-// option names are forwarded — the rest of the agent options
-// (host, headers, ...) are not TLS options, and server-only
-// options (ticketKeys, sessionIdContext, ...) have no client
-// handshake to honour.
+// connection would: a proxy must not silently drop a pinned CA, a
+// client certificate, a checkServerIdentity, or a
+// rejectUnauthorized the caller set. Forwarding is by this
+// allowlist of known client-side names (plus host/servername,
+// handled in tlsOptionsOf): anything else in the options — agent
+// plumbing, server-only options such as ticketKeys, dialling
+// options for a socket that already exists — is not forwarded.
 const TLS_OPTION_NAMES = [
   'ca', 'cert', 'key', 'pfx', 'passphrase', 'rejectUnauthorized',
   'ALPNProtocols', 'minVersion', 'maxVersion', 'ciphers',
@@ -278,11 +283,14 @@ const tlsOptionsOf = (options) => {
   return out;
 };
 
-// The CONNECT target is spelled into the request line and the
-// Host header, so the host must be a plain hostname or IP
-// literal: anything carrying whitespace, controls, or header /
-// path delimiters would inject into the CONNECT request the
-// proxy parses. The port must be a real TCP port.
+// The CONNECT target is spelled into the request line and the Host
+// header, so this is an injection guard, not a hostname-validity
+// check: it refuses whitespace, controls and header/path
+// delimiters, but deliberately passes names hostname.js would
+// reject (underscores, single labels, hyphen-led labels, an IPv6
+// spelling that is only hex groups and colons). Whether the name
+// resolves is the proxy's judgement; the port must be a real TCP
+// port.
 const isValidConnectTarget = (host, port) => {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
   if (typeof host !== 'string' || host === '' || host.length > 253) return false;
@@ -305,7 +313,7 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     try {
       cb(err);
     } catch {
-      // An agent-callback exception never propagates (see pump()).
+      // See pumpQueue(): callback exceptions never propagate.
     }
     return () => {};
   }
@@ -324,9 +332,9 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   // The agent's callback fires exactly once: whichever of CONNECT
   // failure, TLS failure, timeout, abort or success happens first
   // wins, and a late error on an already-handed-over socket is the
-  // socket's own business, not a second callback. A failure whose
-  // error body was fully read hands its socket back to the pool
-  // (reusable) instead of destroying it.
+  // socket's own business, not a second callback. Only a failure
+  // the parser marked reusable (see the error-body cap) hands its
+  // socket back to the pool instead of destroying it.
   const done = (err, sock, reusable = false) => {
     if (settled) {
       if (sock) sock.destroy();
@@ -347,11 +355,13 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
       cb(null, sock);
     }
   };
-  const onError = (err) => done(err);
-  // A failure inside the TLS handshake — as opposed to the
-  // CONNECT stage, which says nothing about the session — is
-  // marked so the agent can drop a session ticket the peer may
-  // have rejected instead of offering it forever.
+  // A failure inside the TLS handshake — as opposed to the CONNECT
+  // stage, which says nothing about the session — is marked so the
+  // agent can drop a session ticket the peer may have rejected
+  // instead of offering it forever. A disconnect abort carries no
+  // such mark even mid-handshake: it says nothing about the
+  // session, so the offered ticket stays cached. (The deadline
+  // below does mark, when the handshake is what timed out.)
   const onTlsError = (err) => {
     try {
       err.tlsHandshakeFailed = true;
@@ -378,14 +388,15 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   let reused = false;
   let sawBytes = false;
   // Incremental response-parser state. Received chunks are kept in
-  // an array and each byte is searched or counted once, however
-  // finely the proxy dribbles the answer out: re-concatenating and
-  // re-scanning the whole buffer per chunk would make a fragmented
-  // response cost quadratic time. headTail/lineTail remember the
-  // last bytes already searched, so a delimiter split across
-  // chunks is still found without re-searching what came before;
-  // the chunked state (size/data/trailer, bytes still to skip)
-  // likewise resumes where the previous chunk stopped.
+  // an array and each byte is counted once, however finely the
+  // proxy dribbles the answer out: re-concatenating and re-scanning
+  // the whole buffer per chunk would make a fragmented response
+  // cost quadratic time. Only the remembered tail overlap
+  // (headTail/lineTail: the last bytes that could still begin a
+  // delimiter the next chunk completes) is searched again with
+  // each new chunk; the chunked state (size/data/trailer, bytes
+  // still to skip) likewise resumes where the previous chunk
+  // stopped.
   let phase = 'head'; // 'head' | 'body'
   let headChunks = [];
   let headBytes = 0;
@@ -519,8 +530,8 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
       }
       // Only the last three bytes can still begin a delimiter that
       // the next chunk completes; remember them (copied, so a
-      // large chunk is not retained by the view) and never search
-      // the earlier bytes again.
+      // large chunk is not retained by the view). Earlier bytes
+      // are not searched again.
       headTail = Buffer.from(search.subarray(Math.max(0, search.length - 3)));
       return EMPTY;
     }
@@ -563,8 +574,9 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
       tlsSocket.once('error', onTlsError);
       return EMPTY;
     }
-    // Non-2xx: read the error body to its end, capped, so the
-    // socket can go back to the pool (see the cap constant).
+    // Non-2xx: read the error body to its end, capped; whether the
+    // socket may then be reused is decided per framing below (see
+    // the error-body cap).
     // A 304 carries no body by definition, whatever its
     // headers claim.
     if (head.statusCode === 304) {
@@ -633,8 +645,8 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
         if (chunkDataRemaining === 0) chunkState = 'size';
         continue;
       }
-      // A size or trailer line: search only the new bytes (plus a
-      // remembered trailing CR that this chunk may complete).
+      // A size or trailer line: search the new bytes plus the
+      // remembered trailing CR that this chunk may complete.
       const search = lineTail.length ? Buffer.concat([lineTail, buf]) : buf;
       const idx = search.indexOf('\r\n');
       if (idx === -1) {
@@ -709,7 +721,18 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     sawBytes = false;
     socket = allowReuse ? pool.acquire() : null;
     reused = socket !== null;
-    if (!socket) socket = net.connect({ host: proxy.hostname, port: proxy.port });
+    if (!socket) {
+      socket = net.connect({ host: proxy.hostname, port: proxy.port });
+      // The CONNECT request, the TLS handshake and the player
+      // request are small writes on a latency path: Nagle batching
+      // would hold each behind the previous segment's
+      // acknowledgement. A caller that spelled noDelay: false
+      // keeps Nagle on a fresh socket, as a direct connection
+      // would honour it. A pooled socket is not reconfigured: it
+      // keeps the setting it was created with, whatever this
+      // request spelled.
+      if (options.noDelay !== false) socket.setNoDelay(true);
+    }
     socket.on('data', onData);
     socket.on('error', onSocketError);
     socket.on('close', onSocketClose);
@@ -740,12 +763,10 @@ function createAgent(proxyUrl) {
   if (!proxyUrl) return agent;
   const proxy = parseProxyUrl(proxyUrl);
   const pool = createProxySocketPool();
-  // TLS session resumption, which replacing createConnection
-  // would otherwise bypass: Node's own https.Agent caches the
-  // session per agent key and offers it on the next connection,
-  // so a reconnect after an idle socket died resumes instead of
-  // paying a full handshake. The tunnelled path keeps the same
-  // cache here, keyed the same way, capped like the socket pool.
+  // TLS session resumption, which replacing createConnection would
+  // otherwise bypass: Node's agent caches the session per agent key
+  // and offers it on reconnect instead of a full handshake. The
+  // tunnelled path keeps the same cache, capped like the pool.
   const tlsSessions = new Map(); // agent key -> session buffer
   const TLS_SESSION_CACHE_MAX = 16;
   const destroyAgent = agent.destroy.bind(agent);
@@ -774,7 +795,7 @@ function createAgent(proxyUrl) {
       try {
         answer(new Error('proxy CONNECT failed: agent destroyed'));
       } catch {
-        // An agent-callback exception never propagates.
+        // See pumpQueue().
       }
     }
     queue.length = 0;
@@ -783,23 +804,19 @@ function createAgent(proxyUrl) {
     destroyAgent();
   };
 
-  // Pending CONNECTs are not agent sockets yet, so the agent's own
-  // maxSockets does not bound them: every request that arrives
-  // while a CONNECT stalls would start another one. Bound the
-  // pending count at the same limit and queue the rest; a queued
-  // connection still honours its abort signal and its deadline
-  // (queue wait counts toward the deadline), so it never starts a
-  // CONNECT for a request that is already gone.
+  // Pending CONNECTs are not agent sockets yet, so maxSockets does
+  // not bound them. Bound the pending count at the same limit and
+  // queue the rest; a queued connection still honours its abort
+  // signal and deadline (queue wait counts toward it), so it never
+  // starts a CONNECT for a request that is already gone.
   let pending = 0;
   const queue = []; // entries waiting for a pending slot, oldest first; consumed via head
   let head = 0;
-  // Dropped entries still sitting in the queue (see dropQueued):
-  // pump() skips them when it reaches them, but while every
-  // pending CONNECT stalls, abort churn would otherwise retain
-  // one husk per aborted request until a slot frees. When husks
-  // dominate the queue they are compacted out in place, live
-  // entries keeping their order; the threshold keeps the scan
-  // amortized against the drops that created the husks.
+  // Dropped entries still in the queue (see dropQueued): pump()
+  // skips them, but abort churn during a stall would retain one
+  // husk per aborted request until a slot frees. When husks
+  // dominate they are compacted out in place, live entries keeping
+  // their order; the threshold keeps the scan amortized.
   let husks = 0;
   const compactQueue = () => {
     if (husks <= 1024 || husks * 2 < queue.length - head) return;
@@ -816,8 +833,7 @@ function createAgent(proxyUrl) {
   // queue slots, so destroy() finds them here, not in the queue.
   const startedEntries = new Set();
 
-  const pump = () => {
-    if (destroyed) return;
+  const pumpQueue = () => {
     while (pending < agent.maxSockets && head < queue.length) {
       const entry = queue[head];
       queue[head++] = null; // release the consumed slot at once
@@ -835,6 +851,11 @@ function createAgent(proxyUrl) {
       if (entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
       pending++;
       const remainingMs = Math.max(0, entry.deadlineAt - performance.now());
+      // Node's agent key distinguishes the TLS options a session
+      // was negotiated under. The fallback key (a direct
+      // createConnection caller without one) is only
+      // host:port:servername, so it does not tell such options
+      // apart.
       const sessionKey =
         entry.options._agentKey ||
         `${entry.options.host}:${entry.options.port || 443}:${entry.options.servername || ''}`;
@@ -869,12 +890,12 @@ function createAgent(proxyUrl) {
             });
           }
         }
-        // The pending slot is released whatever the callback does:
-        // a throwing agent callback must not leak the slot and
-        // wedge every later connection behind it. The exception
-        // itself is swallowed — the callback is the agent's own
-        // plumbing, and letting it escape into a socket event
-        // handler would crash the process over one connection.
+        // The one rule for every agent callback in this file: its
+        // exception never propagates. The callback is the agent's
+        // own plumbing; letting it escape into a socket event
+        // handler, abort listener or timer would crash the process
+        // over one connection, and here it must also not leak the
+        // pending slot and wedge every later connection.
         try {
           entry.cb(err, sock);
         } catch {
@@ -894,25 +915,47 @@ function createAgent(proxyUrl) {
       husks = 0;
     }
   };
+  // Re-entrancy guard: a CONNECT can settle synchronously and its
+  // callback queue the next connection, whose pump() would settle
+  // the next — recursion growing with synchronous callbacks. A
+  // nested pump() only marks another pass wanted; the outermost
+  // call loops, so the cost is constant stack.
+  let pumping = false;
+  let pumpAgain = false;
+  const pump = () => {
+    if (destroyed) return;
+    if (pumping) {
+      pumpAgain = true;
+      return;
+    }
+    pumping = true;
+    try {
+      do {
+        pumpAgain = false;
+        pumpQueue();
+      } while (pumpAgain && !destroyed);
+    } finally {
+      pumping = false;
+    }
+  };
 
   agent.createConnection = (options, cb) => {
     if (destroyed) {
       try {
         cb(new Error('proxy CONNECT failed: agent destroyed'));
       } catch {
-        // An agent-callback exception never propagates.
+        // See pumpQueue().
       }
       return;
     }
     const signal = connectSignalOf(options);
     if (signal?.aborted) {
-      // Already aborted before anything started: answer at once,
-      // and swallow a throwing callback the same way pump() does —
-      // it must not escape into the caller's stack.
+      // Already aborted before anything started: answer at once
+      // (callback exceptions: see pumpQueue()).
       try {
         cb(abortError());
       } catch {
-        // See pump(): an agent-callback exception never propagates.
+        // See pumpQueue().
       }
       return;
     }
@@ -929,12 +972,9 @@ function createAgent(proxyUrl) {
     };
     const dropQueued = (err) => {
       if (entry.started || entry.dropped) return; // started: connectViaProxy owns it
-      // Mark, don't splice: removing from the middle of the queue
-      // is a linear scan, and pump() skips dropped entries when it
-      // reaches them. Everything the entry retained is released
-      // here, so a dropped husk costs only its queue slot while
-      // it waits — and compactQueue() reclaims those slots in
-      // bulk when husks come to dominate the queue.
+      // Mark, don't splice (a linear scan); pump() skips dropped
+      // entries and compactQueue() reclaims husk slots in bulk.
+      // Everything retained is released here.
       entry.dropped = true;
       husks++;
       clearTimeout(entry.timer);
@@ -948,9 +988,7 @@ function createAgent(proxyUrl) {
       try {
         answer(err);
       } catch {
-        // Same rule as the pending-slot callback in pump(): an
-        // agent-callback exception must not escape into an abort
-        // listener or timer and crash the process.
+        // See pumpQueue().
       }
     };
     entry.onAbort = () => dropQueued(abortError());
