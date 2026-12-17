@@ -4,20 +4,10 @@
 const { parseProxyUrl } = require('./agent');
 const { parsePotProviderUrl } = require('./pot');
 
-// A malformed numeric env var falls back to the default, never NaN
-// (a NaN cache TTL would make entries immortal). Overflow to
-// Infinity ("1e999") is a huge number, not malformed: it passes
-// through and the caller's ceiling clamps it.
-const numEnv = (name, fallback) => {
-  const raw = process.env[name];
-  if (typeof raw !== 'string' || !/^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/.test(raw)) return fallback;
-  const n = Number(raw);
-  return n > 0 ? n : fallback;
-};
-
-// PORT is the exception: a set-but-invalid value is an operator
-// error, and silently listening on a different port than the one
-// configured is worse than not starting at all.
+// A set-but-invalid env var is an operator error: silently
+// running with a different value than the one configured is
+// worse than not starting at all. Unset, empty and
+// whitespace-only values take the default.
 const parsePort = (raw) => {
   if (raw === undefined || raw.trim() === '') return 8080;
   const text = raw.trim();
@@ -43,15 +33,22 @@ const potProviderUrl = process.env.POT_PROVIDER_URL?.trim() || null; // optional
 if (potProviderUrl) parsePotProviderUrl(potProviderUrl);
 
 // Floored to whole ms; a value that floors below 1 (e.g. 0.5) is
-// invalid like 0, not a way to disable the cache.
-const parseCacheTtlMs = () => {
-  const v = Math.floor(numEnv('CACHE_TTL_MS', CACHE_TTL_DEFAULT_MS));
-  return v >= 1 ? Math.min(v, CACHE_TTL_MAX_MS) : CACHE_TTL_DEFAULT_MS;
+// invalid like 0, not a way to disable the cache. Overflow to
+// Infinity ("1e999") is a huge number, not malformed: the
+// ceiling above clamps it like any other over-long value.
+const parseCacheTtlMs = (raw) => {
+  if (raw === undefined || raw.trim() === '') return CACHE_TTL_DEFAULT_MS;
+  const text = raw.trim();
+  const v = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(text) ? Math.floor(Number(text)) : NaN;
+  if (!(v >= 1)) {
+    throw new Error('CACHE_TTL_MS must be a positive number of milliseconds');
+  }
+  return Math.min(v, CACHE_TTL_MAX_MS);
 };
 
 module.exports = {
   port: parsePort(process.env.PORT),
-  cacheTtlMs: parseCacheTtlMs(),
+  cacheTtlMs: parseCacheTtlMs(process.env.CACHE_TTL_MS),
   cacheMaxEntries: 1_000,
   // Byte budgets beside the entry-count caps: unreachable at normal
   // entry sizes (tens of KB); they bound retained memory when

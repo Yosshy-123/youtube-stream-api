@@ -46,7 +46,6 @@ Rust実装から試し、実際の環境で発行できるか確認してくだ�
 環境変数の値が不正な場合は、黙って別の設定で動くのではなく、起動時にエラーになります。
 
 - `PORT`: 1〜65535の整数でない場合
+- `CACHE_TTL_MS`: 正の数値でない場合（[設定](configuration.md#cache_ttl_ms)）
 - `HTTPS_PROXY`: 形式が不正な場合（[設定](configuration.md#https_proxy)）
 - `POT_PROVIDER_URL`: 形式が不正な場合、または平文 `http://` でループバック以外を指している場合（[設定](configuration.md#pot_provider_url)）
-
-`CACHE_TTL_MS` の不正な数値はエラーにはならず、デフォルトに戻ります。
