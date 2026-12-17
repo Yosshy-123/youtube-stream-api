@@ -3,6 +3,8 @@
 
 const { parseProxyUrl } = require('./agent');
 const { parsePotProviderUrl } = require('./pot');
+const { isNumericText } = require('./numeric');
+const { STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
 
 // A set-but-invalid env var is an operator error: silently
 // running with a different value than the one configured is
@@ -18,11 +20,11 @@ const parsePort = (raw) => {
   return port;
 };
 
-// Stream URLs live about 21540s, so a longer cache TTL only serves
-// dead URLs; the configured value is clamped to that ceiling. The
-// default keeps a cached answer well inside that lifetime.
+// The configured cache TTL is clamped to the stream URL lifetime
+// (url-lifetime.js); the default keeps a cached answer well
+// inside it.
 const CACHE_TTL_DEFAULT_MS = 7_200_000;
-const CACHE_TTL_MAX_MS = 21_540_000;
+const CACHE_TTL_MAX_MS = STREAM_URL_LIFETIME_SECONDS * 1_000;
 
 // The proxy and PO-provider URLs are validated at startup: a
 // malformed value must fail loudly here, not degrade silently into
@@ -39,7 +41,7 @@ if (potProviderUrl) parsePotProviderUrl(potProviderUrl);
 const parseCacheTtlMs = (raw) => {
   if (raw === undefined || raw.trim() === '') return CACHE_TTL_DEFAULT_MS;
   const text = raw.trim();
-  const v = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(text) ? Math.floor(Number(text)) : NaN;
+  const v = isNumericText(text) ? Math.floor(Number(text)) : NaN;
   if (!(v >= 1)) {
     throw new Error('CACHE_TTL_MS must be a positive number of milliseconds');
   }

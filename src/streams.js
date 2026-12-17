@@ -22,9 +22,10 @@
 // refused before any trimming or pattern matching touches it, so
 // an absurd upstream string costs a length check, not a scan.
 const { isWellFormedHostname } = require('./hostname');
+const { isNumericText } = require('./numeric');
+const { STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
 
 const MAX_NUMERIC_LENGTH = 64;
-const NUMERIC_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 const HEX_BYTE_RE = /^[0-9a-fA-F]{2}$/;
 const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
 const CODECS_PARAM_RE = /^\s*codecs\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/i;
@@ -35,7 +36,7 @@ const IPV6_GROUP_RE = /^[0-9a-f]{1,4}$/;
 const numRaw = (v) => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
   if (typeof v !== 'string' || v.length > MAX_NUMERIC_LENGTH) return null;
-  if (!NUMERIC_RE.test(v.trim())) return null;
+  if (!isNumericText(v)) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
@@ -74,9 +75,6 @@ const MAX_TRACK_LABEL_LENGTH = 512;
 // (service.js enforces it), not a set to silently truncate: a real
 // response carries a few dozen.
 const MAX_FORMATS_PER_SOURCE = 2_000;
-// Stream URLs live about 21540s; a source claiming a longer life
-// is capped there, in the payload and in every TTL derived from it.
-const MAX_EXPIRES_IN_SECONDS = 21_540;
 // A stated lifetime under one second is already dead by the time
 // the payload could be used: service.js treats it as an expired
 // (failed) fetch, exactly like a non-positive one.
@@ -664,14 +662,15 @@ const hasVideoAndAudio = (data) => {
 };
 
 // The URL lifetime one source states, in seconds (null when it does
-// not state one), capped at the ~21540s URLs actually live. A
+// not state one), capped at the stream URL lifetime
+// (url-lifetime.js). A
 // stated non-positive value is returned as stated: service.js
 // treats it as a failed fetch, so it must not collapse into the
 // "not stated" null here.
 const expiresInSecondsOf = (data) => {
   const raw = data?.streamingData?.expiresInSeconds;
   const v = numRaw(raw);
-  if (v !== null) return Math.min(v, MAX_EXPIRES_IN_SECONDS);
+  if (v !== null) return Math.min(v, STREAM_URL_LIFETIME_SECONDS);
   // A stated magnitude that overflows to Infinity ("1e999", or a
   // JSON number past the double range) is a stated lifetime, not
   // a missing one: a huge positive value caps at the usual
@@ -679,17 +678,17 @@ const expiresInSecondsOf = (data) => {
   // negative one stays a stated non-positive value for
   // service.js's expired-fetch judgement.
   if (typeof raw === 'number') {
-    if (raw === Infinity) return MAX_EXPIRES_IN_SECONDS;
+    if (raw === Infinity) return STREAM_URL_LIFETIME_SECONDS;
     if (raw === -Infinity) return -1;
     return null;
   }
   if (
     typeof raw === 'string' &&
     raw.length <= MAX_NUMERIC_LENGTH &&
-    NUMERIC_RE.test(raw.trim())
+    isNumericText(raw)
   ) {
     const n = Number(raw);
-    if (n === Infinity) return MAX_EXPIRES_IN_SECONDS;
+    if (n === Infinity) return STREAM_URL_LIFETIME_SECONDS;
     if (n === -Infinity) return -1;
   }
   return null;

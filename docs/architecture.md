@@ -22,6 +22,8 @@
 | `src/drain.js` | 非200上流応答の背景ドレイン（keep-aliveソケット再利用） |
 | `src/errors.js` | HTTPステータス付きエラーと切断abortの判定 |
 | `src/hostname.js` | 解析済みURLホスト名の形式検証 |
+| `src/numeric.js` | 数値テキストの形式検証 |
+| `src/url-lifetime.js` | ストリームURLの有効期間の上限 |
 
 上流への接続先は、player取得・セッション取得（YouTubeホームページ）・POトークン発行の3種類です。
 `HTTPS_PROXY` が設定されている場合は、YouTubeへの接続（player取得とセッション取得）はプロキシへのCONNECTトンネル経由になります
