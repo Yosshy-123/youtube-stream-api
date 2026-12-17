@@ -1,5 +1,7 @@
 'use strict';
-// Config env parsing: malformed numbers fall back, never NaN.
+// Config env parsing and pinned production constants: a malformed
+// CACHE_TTL_MS falls back (never NaN), while an invalid PORT, proxy
+// or PO-provider URL is a startup error.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -35,7 +37,7 @@ test('valid CACHE_TTL_MS / PORT are honored; CACHE_TTL_MS is clamped to a sane r
   const c = loadConfig({ CACHE_TTL_MS: '60000', PORT: '18080' });
   assert.equal(c.cacheTtlMs, 60_000);
   assert.equal(c.port, 18080);
-  // Stream URLs live about 21540s; a TTL beyond that would only
+  // Stream URLs live at most 21540s; a TTL beyond that would only
   // replay dead URLs, so the value is clamped to that ceiling.
   const huge = loadConfig({ CACHE_TTL_MS: '999999999999' });
   assert.equal(huge.cacheTtlMs, 21_540_000);
@@ -50,9 +52,8 @@ test('HTTPS_PROXY is read from the uppercase variable only', () => {
   assert.equal(c.httpsProxy, 'http://proxy.example:3128');
   const lowerOnly = loadConfig({ HTTPS_PROXY: '', https_proxy: 'http://lower.example:3128' });
   assert.equal(lowerOnly.httpsProxy, null);
-  // A malformed POT_PROVIDER_URL is a startup error (wherever it is
-  // validated: config load or provider construction during boot),
-  // never a silently token-less service.
+  // A malformed POT_PROVIDER_URL is a startup error, never a
+  // silently token-less service.
   for (const url of ['not a url', 'ftp://127.0.0.1:4416', 'http://']) {
     const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], {
       env: { ...process.env, PORT: '18766', CACHE_TTL_MS: '', HTTPS_PROXY: '', POT_PROVIDER_URL: url },
@@ -72,6 +73,7 @@ test('production constants are pinned', () => {
   assert.equal(c.cacheTtlMs, 7_200_000); // 2 hours
   assert.equal(c.cacheMaxEntries, 1_000);
   assert.equal(c.cacheMaxBytes, 192 * 1024 * 1024);
+  assert.equal(c.bodyCacheMaxEntries, 1_024);
   assert.equal(c.bodyCacheMaxBytes, 64 * 1024 * 1024);
   assert.equal(c.upstreamTimeoutMs, 3_000);
   assert.equal(c.upstreamConcurrency, 12);

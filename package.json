@@ -1,6 +1,7 @@
 {
   "name": "youtube-stream-api",
-  "version": "1.2.0",
+  "version": "1.3.0",
+  "private": true,
   "description": "Speed-first API: video ID in, googlevideo stream URLs out (JSON)",
   "main": "server.js",
   "type": "commonjs",
@@ -25,13 +26,6 @@
   "engines": {
     "node": ">=22"
   },
-  "files": [
-    "server.js",
-    "src",
-    "README.md",
-    "API.md",
-    "LICENSE"
-  ],
   "scripts": {
     "start": "node server.js",
     "test": "node --test",

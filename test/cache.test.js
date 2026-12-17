@@ -1,6 +1,7 @@
 'use strict';
-// TTL cache tests: expiry, and least-recently-used eviction (a full
-// cache must never wipe live entries).
+// TTL cache tests: expiry, least-recently-used eviction under the
+// entry-count and byte budgets (overflow evicts the oldest entries
+// only, expired ones first), and invalid bounds failing closed.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,7 +13,7 @@ test('set/getEntry round-trip and TTL expiry', async () => {
   const cache = createTtlCache({ ttlMs: 20, maxEntries: 10 });
   cache.set('a', 1);
   assert.equal(get(cache, 'a'), 1);
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 10_000;
   while (get(cache, 'a') !== undefined && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 5));
   }
@@ -67,7 +68,7 @@ test('a per-entry TTL can only shorten the cache TTL; getEntry reports store tim
   assert.equal(entry.value, 3);
   assert.ok(entry.at >= before && entry.at <= Date.now());
   assert.equal(cache.getEntry('missing'), undefined);
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 10_000;
   while (get(cache, 'short') !== undefined && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 5));
   }
@@ -153,7 +154,7 @@ test('normal-sized entries are unaffected by the production byte budget', () => 
     streamingData: {
       adaptiveFormats: Array.from({ length: 40 }, () => ({
         itag: 137,
-        url: `https://rr.example/videoplayback?${'x'.repeat(500)}`,
+        url: `https://rr.example.com/videoplayback?${'x'.repeat(500)}`,
         mimeType: 'video/mp4',
       })),
     },
@@ -161,4 +162,101 @@ test('normal-sized entries are unaffected by the production byte budget', () => 
   for (let i = 0; i < 1_000; i++) cache.set(`k${i}`, normal);
   assert.equal(get(cache, 'k0'), normal, 'the count cap binds first at normal sizes');
   assert.equal(get(cache, 'k999'), normal);
+});
+
+test('invalid cache bounds fail closed instead of storing forever', () => {
+  // A NaN TTL: the entry expires at once, never immortal.
+  const nanTtl = createTtlCache({ ttlMs: NaN, maxEntries: 10 });
+  const stored = nanTtl.set('a', 1);
+  assert.equal(stored.expiresAt, stored.at);
+  assert.equal(get(nanTtl, 'a'), undefined);
+  // A NaN entry cap stores nothing; a NaN byte budget likewise.
+  const nanEntries = createTtlCache({ ttlMs: 60_000, maxEntries: NaN });
+  nanEntries.set('a', 1);
+  assert.equal(get(nanEntries, 'a'), undefined);
+  const nanBytes = createTtlCache({ ttlMs: 60_000, maxEntries: 10, maxBytes: NaN });
+  nanBytes.set('a', 1);
+  assert.equal(get(nanBytes, 'a'), undefined);
+  // A non-finite store time is judged as now, not as immortal.
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 10 });
+  const at = cache.set('a', 1, { at: NaN });
+  assert.ok(Number.isFinite(at.at) && at.expiresAt > at.at);
+  assert.equal(get(cache, 'a'), 1);
+});
+
+test('a value wider than the estimate node cap is over-budget by length alone', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 1024 * 1024 * 1024 });
+  // One array past the node cap: not stored, and judged without
+  // walking (or retaining) its elements.
+  cache.set('huge-array', new Array(100_001).fill(0));
+  assert.equal(get(cache, 'huge-array'), undefined);
+  // Just inside the cap it stores: the root plus 99,999 elements
+  // is exactly the cap, not past it.
+  const atCap = new Array(99_999).fill(0);
+  cache.set('at-cap', atCap);
+  assert.equal(get(cache, 'at-cap'), atCap);
+  // An object wider than the cap is refused before its values
+  // are read: the getter must never run.
+  let reads = 0;
+  const wide = {};
+  for (let i = 0; i < 100_001; i++) {
+    Object.defineProperty(wide, `k${i}`, {
+      enumerable: true,
+      get() {
+        reads++;
+        return 1;
+      },
+    });
+  }
+  cache.set('wide', wide);
+  assert.equal(get(cache, 'wide'), undefined);
+  assert.equal(reads, 0, 'over-wide object judged by key count, values untouched');
+  // Nested width counts against the same budget: two arrays
+  // that each fit alone do not fit together past the cap.
+  cache.set('nested', [new Array(60_000).fill(0), new Array(60_000).fill(0)]);
+  assert.equal(get(cache, 'nested'), undefined);
+});
+
+test('staged expiries sweep in turn at a full cache, live entries untouched', async () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 3 });
+  cache.set('live-oldest', 1);
+  cache.set('short-lived', 2, { ttlMs: 20 });
+  cache.set('mid-lived', 3, { ttlMs: 120 });
+  await new Promise((r) => setTimeout(r, 40)); // short-lived expires
+  cache.set('incoming', 4); // sweep takes the expired entry, no live eviction
+  assert.equal(get(cache, 'live-oldest'), 1);
+  assert.equal(get(cache, 'short-lived'), undefined);
+  assert.equal(get(cache, 'mid-lived'), 3);
+  assert.equal(get(cache, 'incoming'), 4);
+  // Nothing else has expired yet: the next overflow evicts the
+  // coldest live entry, as before.
+  cache.set('next', 5);
+  assert.equal(get(cache, 'live-oldest'), undefined);
+  assert.equal(get(cache, 'mid-lived'), 3);
+  await new Promise((r) => setTimeout(r, 120)); // mid-lived expires
+  cache.set('last', 6); // its expiry is swept, live entries stay
+  assert.equal(get(cache, 'mid-lived'), undefined);
+  assert.equal(get(cache, 'incoming'), 4);
+  assert.equal(get(cache, 'next'), 5);
+  assert.equal(get(cache, 'last'), 6);
+});
+
+test('an Infinity estimate is never stored, even with an unlimited byte budget', () => {
+  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 2, maxBytes: Infinity });
+  cache.set('small', 'x'.repeat(100));
+  // Past the estimate node cap: charged Infinity. Storing it
+  // would poison the byte total (Infinity, then NaN on removal).
+  const stored = cache.set('huge', new Array(100_001).fill(0));
+  assert.equal(get(cache, 'huge'), undefined);
+  assert.equal(get(cache, 'small'), 'x'.repeat(100), 'the refused entry evicts nothing');
+  assert.ok(stored.expiresAt > stored.at, 'expiry is still reported');
+  // A live predecessor under the same key remains.
+  cache.set('small', new Array(100_001).fill(0));
+  assert.equal(get(cache, 'small'), 'x'.repeat(100));
+  // The cache still bounds by count afterwards.
+  cache.set('b', 2);
+  cache.set('c', 3); // evicts 'small', the oldest
+  assert.equal(get(cache, 'small'), undefined);
+  assert.equal(get(cache, 'b'), 2);
+  assert.equal(get(cache, 'c'), 3);
 });

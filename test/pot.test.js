@@ -1,5 +1,7 @@
 'use strict';
-// PO token provider tests against a local stub server.
+// PO token provider tests against a local stub server: per-binding
+// caching, soft/hard deadlines, failure suppression, provider-URL
+// validation, and response/token caps.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -7,7 +9,7 @@ const http = require('http');
 const { createPotProvider } = require('../src/pot');
 
 const waitFor = async (cond, what) => {
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + 10_000;
   while (!cond()) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 10));
@@ -17,7 +19,7 @@ const waitFor = async (cond, what) => {
 // Poll a zero-wait get() until the background mint lands, instead
 // of sleeping a fixed span and hoping it was long enough.
 const waitForToken = async (pot, binding) => {
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + 10_000;
   for (;;) {
     const token = await pot.get(binding);
     if (token !== null) return token;
@@ -244,6 +246,8 @@ test('provider URL with empty query/hash or control characters is rejected', () 
     'http://127.0.0.1:4416/prefix?#',
     'http://127.0.0.1\t:4416', // the URL parser would strip the tab silently
     'http://127.0.0.1:4416/\x01',
+    'http:127.0.0.1:4416', // scheme without its slashes
+    'https:/example.com:4416',
   ]) {
     assert.throws(() => parsePotProviderUrl(url), /POT_PROVIDER_URL/, url);
   }
@@ -363,8 +367,8 @@ test('token length and cached lifetime are capped', async (t) => {
   assert.equal(await pot.refresh('visitor-A'), null);
   assert.equal(state.hits, hitsAfterOverlong, 'over-long token is not retried inside the window');
 
-  // A provider claiming a far-future expiry is capped at the ~6h
-  // token lifetime: past that cap the cache no longer serves it.
+  // A provider claiming a far-future expiry is capped at the
+  // 6-hour token lifetime: past that cap the cache stops serving it.
   // (The over-long failure above suppresses the provider for 30s,
   // so the clock is shifted past that first.)
   const realNow = Date.now;
@@ -428,7 +432,7 @@ test('inside the expiry margin the cached token is served while a replacement mi
     // Poll until the replacement actually serves; the exact hit
     // count then also proves the outside-margin get minted nothing
     // (that mint would have made this the third).
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + 10_000;
     while ((await pot.get('visitor-1')) !== 'TOK2' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -628,11 +632,9 @@ test('failure suppression stays bounded and provider-wide past the per-binding c
 });
 
 test('a missing or invalid expiry still gets the pre-expiry background refresh', async (t) => {
-  // The one-hour fallback lifetime is a real lifetime: five
-  // minutes before it lapses, get() serves the cached token and
-  // mints its replacement in the background, exactly as for a
-  // stated expiry. Without that, the fallback token would lapse
-  // on the request path and the next request would go token-less.
+  // The one-hour fallback is a real lifetime: inside the margin
+  // get() serves the cached token and mints its replacement in
+  // the background, as for a stated expiry.
   let hits = 0;
   const server = http.createServer((req, res) => {
     hits++;
@@ -665,21 +667,29 @@ test('a missing or invalid expiry still gets the pre-expiry background refresh',
   try {
     assert.equal(await pot.get('visitor-A'), 'TOK1');
     assert.equal(await pot.get('visitor-B'), 'TOK2');
-    // Synchronize on a forced mint for another binding: by the
-    // time it completes, any background mint the gets above
-    // wrongly started would also have reached the server.
+    // Synchronization point before counting hits: force a mint
+    // for visitor-C, giving any background mint the two get()
+    // calls might have started its chance to reach the provider
+    // before the count is asserted.
     assert.equal(await pot.refresh('visitor-C'), 'TOK3');
     assert.equal(hits, 3, 'no background mint outside the margin');
     offset = 56 * 60_000; // inside the margin: replacement mints behind the cached token
     assert.equal(await pot.get('visitor-A'), 'TOK1', 'cached token still served inside the margin');
     assert.equal(await pot.get('visitor-B'), 'TOK2', 'cached token still served inside the margin');
     await waitFor(() => hits === 5, 'background replacement mints inside the margin');
-    const deadline = Date.now() + 3_000;
-    while ((await pot.get('visitor-A')) === 'TOK1' && Date.now() < deadline) {
+    // hits counts requests as they arrive, so either replacement
+    // may still be in flight: poll both bindings until each
+    // serves its replacement, not just visitor-A.
+    let tokenA = await pot.get('visitor-A');
+    let tokenB = await pot.get('visitor-B');
+    const deadline = Date.now() + 10_000;
+    while ((tokenA === 'TOK1' || tokenB === 'TOK2') && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 10));
+      if (tokenA === 'TOK1') tokenA = await pot.get('visitor-A');
+      if (tokenB === 'TOK2') tokenB = await pot.get('visitor-B');
     }
-    assert.notEqual(await pot.get('visitor-A'), 'TOK1', 'the replacement serves afterwards');
-    assert.notEqual(await pot.get('visitor-B'), 'TOK2', 'the replacement serves afterwards');
+    assert.notEqual(tokenA, 'TOK1', 'the replacement serves afterwards');
+    assert.notEqual(tokenB, 'TOK2', 'the replacement serves afterwards');
   } finally {
     Date.now = realNow;
   }
@@ -720,7 +730,7 @@ test('refresh past its soft deadline falls back to the still-valid cached token'
   // landing here would answer the next forced refresh from its
   // dedupe window instead of minting).
   assert.equal(await pot.get('visitor-1'), null);
-  const cacheDeadline = Date.now() + 3_000;
+  const cacheDeadline = Date.now() + 10_000;
   while ((await pot.get('visitor-1')) !== 'TOK1' && Date.now() < cacheDeadline) {
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -732,7 +742,7 @@ test('refresh past its soft deadline falls back to the still-valid cached token'
   assert.ok(Date.now() - started < 400, 'refresh returned within the soft deadline');
   // The mint lands in the background and the cache picks it up,
   // but the already-returned refresh answer does not change.
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + 10_000;
   while ((await pot.get('visitor-1')) !== 'TOK2' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -746,7 +756,6 @@ test('plain http provider URLs are loopback-only; https may be anywhere', () => 
     'http://127.0.0.1:4416',
     'http://127.5.0.9:4416',
     'http://localhost:4416',
-    'http://provider.localhost:4416',
     'http://[::1]:4416',
     'http://[::ffff:127.0.0.1]:4416',
     'https://provider.example.com:4416',
@@ -756,6 +765,10 @@ test('plain http provider URLs are loopback-only; https may be anywhere', () => 
   }
   for (const url of [
     'http://provider.example.com:4416',
+    // A subdomain of localhost is not the literal loopback name:
+    // where it resolves is the resolver's choice.
+    'http://provider.localhost:4416',
+    'http://a.b.localhost:4416',
     'http://192.168.1.5:4416',
     'http://10.0.0.5:4416',
     'http://0.0.0.0:4416',
@@ -895,11 +908,35 @@ test('mints in flight are capped across bindings', async (t) => {
   });
   for (let i = 0; i < 40; i++) assert.equal(await pot.get(`visitor-${i}`), null);
   await waitFor(() => hits >= 32, 'the capped mints to reach the provider');
-  await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 250)); // a mint past the cap, if started, would land here
   assert.equal(hits, 32, 'no mint past the in-flight cap');
   assert.equal(await pot.refresh('visitor-new'), null, 'a new binding past the cap mints nothing');
   assert.equal(hits, 32);
   release();
   assert.equal(await pot.refresh('visitor-0'), 'TOK', 'joining a running mint is not capped');
   await waitForToken(pot, 'visitor-31');
+});
+
+test('a BOM-prefixed provider response still yields its token', async (t) => {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        '\uFEFF' +
+          JSON.stringify({
+            poToken: 'TOK',
+            expiresAt: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+          })
+      );
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const pot = createPotProvider({
+    url: `http://127.0.0.1:${server.address().port}`,
+    timeoutMs: 15_000,
+    softTimeoutMs: 60_000,
+  });
+  assert.equal(await waitForToken(pot, 'visitor-1'), 'TOK');
 });

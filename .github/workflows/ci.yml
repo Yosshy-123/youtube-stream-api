@@ -18,8 +18,10 @@ permissions:
 concurrency:
   # The weekly schedule gets its own group: sharing the push
   # group would let it replace a pending push run — the one
-  # carrying a new version's release — and the schedule run
-  # itself never releases.
+  # carrying a new version's release. The schedule run releases
+  # too (see the release job), so the two runs can be in flight
+  # at once; the release job's own concurrency group below is
+  # what serializes their release steps.
   group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -36,8 +38,13 @@ jobs:
             node: 22
           - os: ubuntu-latest
             node: 24
+          # The newest Node leg also runs with the coverage
+          # flags, so a flag that breaks on a new Node fails
+          # here instead of only in the coverage job's older
+          # Node — or worse, nowhere until that job moves.
           - os: ubuntu-latest
             node: 26
+            coverage: true
           - os: windows-latest
             node: 22
           - os: windows-latest
@@ -53,8 +60,14 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-      - run: npm run check
-      - run: npm test
+      # Node runs the gates directly, never through package.json
+      # scripts: a pull request must not be able to redefine
+      # what "check" or "test" means and pass its own gate.
+      - run: node scripts/check-syntax.js
+      - if: matrix.coverage
+        run: node --test --experimental-test-coverage --test-coverage-lines=97 --test-coverage-branches=92 --test-coverage-functions=93
+      - if: "!matrix.coverage"
+        run: node --test
 
   coverage:
     name: coverage
@@ -67,7 +80,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: npm run test:coverage
+      - run: node --test --experimental-test-coverage --test-coverage-lines=97 --test-coverage-branches=92 --test-coverage-functions=93
 
   # One stable check name standing for the whole matrix plus the
   # coverage gate, so branch protection can require all of it
@@ -78,6 +91,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The gate only reads the needs results; it checks nothing
+    # out and calls no API, so it holds no token permissions.
+    permissions: {}
     steps:
       - name: Require the test matrix and coverage to have passed
         env:
@@ -103,25 +119,39 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - name: Compare package.json version with the base branch
+      # Fetching is its own step so the token lives only here:
+      # the checker step below runs without GH_TOKEN in its
+      # environment.
+      - name: Fetch the base branch and the changed-file list
         env:
           BASE_REF: ${{ github.base_ref }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
-          SENDER: ${{ github.event.sender.login }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Authenticate the fetch through an extraheader in
+          # the environment, never on git's command line, so
+          # the fetch does not depend on the repository being
+          # public. printf is a shell builtin, so the token
+          # reaches base64 over stdin, not through argv. The
+          # entry is appended to any GIT_CONFIG_* the runner
+          # already set instead of replacing it.
+          config_index="${GIT_CONFIG_COUNT:-0}"
+          export "GIT_CONFIG_KEY_${config_index}=http.https://github.com/.extraheader"
+          export "GIT_CONFIG_VALUE_${config_index}=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT="$((config_index + 1))"
           git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF"
           git show FETCH_HEAD:package.json > "$RUNNER_TEMP/base-package.json"
-          # Judge with the base branch's copy of the checker when
-          # it has one: a pull request must not be able to weaken
-          # the very check that gates it. The head copy is only
-          # the bootstrap for a base that predates the script.
-          if git show FETCH_HEAD:scripts/check-version-bump.js > "$RUNNER_TEMP/check-version-bump.js" 2>/dev/null; then
-            checker="$RUNNER_TEMP/check-version-bump.js"
-          else
-            checker="scripts/check-version-bump.js"
+          # Judge with the base branch's copy of the checker: a
+          # pull request must not be able to weaken the very
+          # check that gates it. There is no fallback to the
+          # head copy — a base without the checker fails closed
+          # instead of letting the pull request supply its own
+          # judge.
+          if ! git show FETCH_HEAD:scripts/check-version-bump.js > "$RUNNER_TEMP/check-version-bump.js"; then
+            echo "::error::the base branch has no scripts/check-version-bump.js; refusing to judge this pull request with its own copy"
+            exit 1
           fi
           # The changed-file list only decides the Dependabot
           # exemption, so only a Dependabot pull request pays
@@ -140,22 +170,44 @@ jobs:
               echo "changed-file-list-truncated" >> "$RUNNER_TEMP/changed-files.txt"
             fi
           fi
-          node "$checker" "$RUNNER_TEMP/base-package.json" package.json \
+      - name: Compare package.json version with the base branch
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          node "$RUNNER_TEMP/check-version-bump.js" \
+            "$RUNNER_TEMP/base-package.json" package.json \
             "$AUTHOR" "$SENDER" "$RUNNER_TEMP/changed-files.txt"
 
   # Releases are cut from this workflow, after the full matrix
   # and the coverage gate pass on main, so a platform-specific
   # failure stops the release instead of shipping past it. A
   # manual dispatch on main is the recovery path after fixing a
-  # wedge (draft release, stray tag); the script scans the whole
-  # version history, so a superseded or skipped run is recovered
-  # by the next one.
+  # wedge (draft release, stray tag), and the weekly schedule
+  # runs the same job so a wedge nobody noticed — or a run that
+  # was superseded, skipped, or failed after merging — is
+  # recovered without waiting for the next push; the script
+  # scans the whole version history, so any of these runs
+  # creates whatever releases are missing.
   release:
     name: release
     needs: [test, coverage]
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'schedule')
+    # One release step at a time across push, dispatch and
+    # schedule runs, never cancelling one in progress: the
+    # workflow-level groups above deliberately let a schedule
+    # run coexist with a push run, and two release scripts
+    # scanning the same history at once would race to create
+    # the same releases. A queued release job re-scans when it
+    # starts, so whatever the earlier one created is simply
+    # seen as existing.
+    concurrency:
+      group: ${{ github.workflow }}-release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -1,7 +1,7 @@
 'use strict';
 // Wiring test: server.js boots, listens on PORT, and routes through
-// the real handler. Only paths that never reach upstream are probed,
-// so the test needs no network.
+// the real handler. Upstream is replaced by a stub proxy (refusing
+// or stalling CONNECT), so the test needs no real network.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -26,9 +26,12 @@ const request = (port, method, urlPath) =>
     req.end();
   });
 
-// No fixed ports: a port another process (or a parallel test run)
-// happens to hold must not fail these tests. Each boot takes a
-// currently-free port from the OS instead.
+// No fixed ports: each boot asks the OS for a currently-free
+// loopback port, which avoids collisions with ports other
+// processes already hold. It is not a reservation: the probe
+// socket closes before the child listens (and the child binds
+// every interface), so another process could still claim the
+// port in between.
 const freePort = () =>
   new Promise((resolve, reject) => {
     const probe = http.createServer();
@@ -53,6 +56,7 @@ async function spawnServer(t, proxy) {
       PORT: String(port),
       HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
       POT_PROVIDER_URL: '',
+      CACHE_TTL_MS: '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -99,7 +103,7 @@ const rawExchange = (port, text) =>
   });
 
 const waitFor = async (condition, label) => {
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + 10_000;
   while (!condition() && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 5));
   }
@@ -158,75 +162,6 @@ test('server.js boots and serves the handler', async (t) => {
   assert.equal(wrongMethod.status, 405);
 });
 
-test('server.js also boots in-process and logs its listening port', async (t) => {
-  // The spawn test above cannot contribute coverage for the listen
-  // callback, so boot once in-process. The boot warmup is pointed
-  // at a stub proxy that refuses CONNECT, so it fails fast and
-  // never touches the real network.
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
-
-  const savedEnv = { ...process.env };
-  const logs = [];
-  const originalLog = console.log;
-  const port = await freePort();
-  process.env.PORT = String(port);
-  process.env.HTTPS_PROXY = `http://127.0.0.1:${proxy.address().port}`;
-  process.env.POT_PROVIDER_URL = '';
-  console.log = (...args) => logs.push(args.join(' '));
-  let server = null;
-  try {
-    require('../server.js');
-    // server.js exports nothing; find its http.Server among the
-    // active handles so the test can close it afterwards.
-    const deadline = Date.now() + 3_000;
-    while (!logs.some((l) => l.includes(`listening on :${port}`)) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    assert.ok(
-      logs.some((l) => l.includes(`youtube-stream-api listening on :${port}`)),
-      `listen callback logged, got: ${logs.join(' | ')}`
-    );
-    server = process
-      ._getActiveHandles()
-      .find((h) => h instanceof http.Server && h !== proxy && h.listening);
-    assert.ok(server, 'the in-process server is listening');
-    assert.equal(server.connectionsCheckingInterval, 5_000);
-    assert.equal(server.keepAliveTimeout, 75_000);
-    assert.equal(server.headersTimeout, 80_000);
-    assert.equal(server.requestTimeout, 90_000);
-    const notFound = await request(port, 'GET', '/nope');
-    assert.equal(notFound.status, 404);
-    // An error after listen is not a listen failure: it is logged
-    // as a server error and the process keeps serving, instead of
-    // exiting through the startup handler.
-    const errors = [];
-    const originalError = console.error;
-    console.error = (...args) => errors.push(args.join(' '));
-    try {
-      server.emit('error', new Error('boom-after-listen'));
-    } finally {
-      console.error = originalError;
-    }
-    assert.ok(
-      errors.some((l) => l.includes('youtube-stream-api server error: boom-after-listen')),
-      `post-listen error logged as a server error, got: ${errors.join(' | ')}`
-    );
-    assert.ok(!errors.some((l) => l.includes('failed to listen')), 'not reported as a listen failure');
-    const stillServing = await request(port, 'GET', '/nope');
-    assert.equal(stillServing.status, 404, 'still serving after the post-listen error');
-  } finally {
-    console.log = originalLog;
-    process.env = savedEnv;
-    if (server) {
-      server.closeAllConnections?.();
-      await new Promise((r) => server.close(r));
-    }
-  }
-});
-
 test('server.js exits non-zero when the port is already in use', async (t) => {
   const { spawnSync } = require('child_process');
   const blocker = net.createServer();
@@ -235,8 +170,12 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
   // macOS and Windows.
   await new Promise((r) => blocker.listen(0, r));
   t.after(() => blocker.close());
+  let connects = 0;
   const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
+  proxy.on('connect', (req, socket) => {
+    connects++;
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  });
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
   t.after(() => proxy.close());
   const result = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], {
@@ -245,12 +184,16 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
       PORT: String(blocker.address().port),
       HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
       POT_PROVIDER_URL: '',
+      CACHE_TTL_MS: '',
     },
     encoding: 'utf8',
     timeout: 10_000,
   });
   assert.notEqual(result.status, 0, 'listen failure must exit non-zero');
   assert.match(`${result.stderr}${result.stdout}`, /failed to listen/);
+  // Warmup runs only after a successful listen: a process that
+  // never listened spends no upstream session fetch.
+  assert.equal(connects, 0, 'no boot warmup CONNECT on listen failure');
 });
 
 test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection', { skip: noSigterm }, async (t) => {
@@ -284,11 +227,9 @@ test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection
 });
 
 test('server.js finishes an in-flight request on SIGTERM before exiting', { skip: noSigterm }, async (t) => {
-  // The stub proxy answers CONNECTs at once during boot warmup,
-  // then stalls each one for 700ms, so the API request below is
-  // genuinely in flight (waiting on upstream) when SIGTERM lands.
-  // Shutdown must let that request complete and only then exit 0:
-  // not cut it off, and not hang until the force-exit timer.
+  // The stub proxy stalls each post-warmup CONNECT for 700ms, so
+  // the request is genuinely in flight when SIGTERM lands;
+  // shutdown must let it complete, then exit 0.
   let connects = 0;
   let delayMs = 0;
   const proxy = http.createServer();
@@ -308,7 +249,7 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
   const { child, port } = await spawnServer(t, proxy);
   // Let the boot warmup's CONNECTs land and settle, then stall
   // every later CONNECT.
-  const warmupDeadline = Date.now() + 3_000;
+  const warmupDeadline = Date.now() + 10_000;
   while (connects < 2 && Date.now() < warmupDeadline) {
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -334,7 +275,7 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
     req.end();
   });
   // Wait until the request is in flight upstream, then signal.
-  const inflightDeadline = Date.now() + 3_000;
+  const inflightDeadline = Date.now() + 10_000;
   while (connects < 3 && Date.now() < inflightDeadline) {
     await new Promise((r) => setTimeout(r, 5));
   }

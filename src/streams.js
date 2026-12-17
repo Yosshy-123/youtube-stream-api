@@ -1,7 +1,7 @@
 'use strict';
-// Pure shaping: one or more adaptive-source responses in, the API
-// payload out. No I/O here — this module is unit-tested
-// (test/streams.test.js).
+// Shaping: one or more adaptive-source responses in, the API
+// payload out. No I/O here; the only state is a per-format-object
+// classification memo (see classifyFormat).
 //
 // Adaptive formats are merged across sources (service.js passes them
 // in priority order): the track-complete source first (VISIONOS, or
@@ -43,13 +43,12 @@ const str = (v, maxLength = Infinity) =>
   typeof v === 'string' && v !== '' && v.length <= maxLength ? v : null;
 
 // Loose sanity caps on upstream values, far above anything a real
-// response carries: a title longer than this is treated as missing
-// (the next source's title, or null, answers instead — never a
-// truncated title), and a format whose URL is longer, or not an
-// https URL at all, is not a usable format. No host allowlist
-// beyond rejecting non-public destinations (isNonPublicHost
-// below): the producer client's URLs redirect, and pinning hosts
-// would break legitimate redirect targets.
+// response carries: an over-long title is treated as missing
+// (never truncated), and a format whose URL is over-long or not a
+// usable https URL (isUsableUrl below) is not a usable format.
+// There is no host allowlist beyond rejecting non-public
+// destinations: the producer client's URLs redirect, and pinning
+// hosts would break legitimate redirect targets.
 const MAX_TITLE_LENGTH = 1_000;
 const MAX_URL_LENGTH = 8_192;
 // Length caps for the short label fields, far above real values. An
@@ -83,8 +82,9 @@ const MIN_EXPIRES_IN_SECONDS = 1;
 // the format is usable at all. Parameters are split on semicolons
 // outside quoted values, so a ";codecs=" spelled inside another
 // parameter's quoted value is part of that value, not a codecs
-// parameter. An empty codecs value (codecs="") states no codec:
-// null, like a missing one.
+// parameter. Whitespace around the codecs parameter's '=' is
+// accepted, as MIME parameter syntax allows. An empty codecs
+// value (codecs="") states no codec: null, like a missing one.
 function parseMime(mimeType) {
   const m = mimeType.match(/^[^/;\s]+\/([^/;\s]+)/);
   const parameters = [];
@@ -110,14 +110,14 @@ function parseMime(mimeType) {
   parameters.push(mimeType.slice(start));
   let codecs = null;
   for (const parameter of parameters.slice(1)) {
-    const c = parameter.match(/^\s*codecs=(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/i);
+    const c = parameter.match(/^\s*codecs\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/i);
     if (!c) continue;
     codecs = c[1] !== undefined ? c[1] : c[2];
     break;
   }
   return {
     container: m[1].toLowerCase(),
-    codecs: codecs || null,
+    codecs: codecs && codecs.trim() ? codecs : null,
   };
 }
 
@@ -128,10 +128,12 @@ const trackOf = (f) =>
 
 // A track id is normally a string ("en.4"). A numeric id is kept,
 // stringified for the payload, but its identity stays typed: the
-// number 7 and the string "7" are different tracks, and two
-// different numbers never collapse into one id-less track. The
-// returned key is the identity/grouping form; id is the payload
-// form (null when the source gave no usable id).
+// number 7 and the string "7" are different tracks. The boundary is
+// the double itself: ids past 2^53 have already collapsed into one
+// number before they arrive, -0 and 0 are one identity, and a
+// non-finite number is no id at all. The returned key is the
+// identity/grouping form; id is the payload form (null when the
+// source gave no usable id).
 function trackIdOf(track) {
   const raw = track?.id;
   if (typeof raw === 'string' && raw !== '' && raw.length <= MAX_TRACK_ID_LENGTH) {
@@ -141,14 +143,19 @@ function trackIdOf(track) {
   return { id: null, key: null };
 }
 
-// Every field is always present; a value the source did not provide
-// is null, never a missing key. Formats are never dropped for a
-// missing field — if upstream stops sending one, the URLs stay
-// usable and only that field goes null.
+// Every entry field is always present; a value the source did not
+// provide is null, never a missing key. A format is not dropped for
+// a missing entry field (itag, dimensions, bitrate, size, quality,
+// track): only that field goes null. The usability gates are
+// separate — a missing or unusable URL or MIME type does drop the
+// format (see classifyFormat).
 function videoEntry(f, mime) {
+  const quality = str(f.qualityLabel, MAX_QUALITY_LENGTH);
   return {
     itag: num(f.itag),
-    quality: str(f.qualityLabel, MAX_QUALITY_LENGTH),
+    // A whitespace-only label states no quality, like a missing
+    // one; a kept label is returned as stated.
+    quality: quality !== null && quality.trim() !== '' ? quality : null,
     ...mime,
     width: num(f.width),
     height: num(f.height),
@@ -179,10 +186,19 @@ function audioEntry(f, mime) {
   };
 }
 
-// A DRC copy is the same track with dynamic-range compression baked
-// in; upstream flags it in the URL's xtags parameter ("drc=1", alone
-// or inside "acont=original:drc=1:lang=en").
+// A DRC copy is the same track with dynamic-range compression
+// baked in; upstream flags it in the URL's xtags parameter
+// ("drc=1", alone or inside "acont=original:drc=1:lang=en").
+// Fast negative: a flag needs a name spelling "xtags" and a segment
+// spelling "drc=1", each character plain or percent-encoded, exact
+// about case apart from the hex digits of "%3d". When either
+// spelling is absent the detailed scan cannot find a flag, so most
+// URLs are refused by two native scans; a spelling found only in
+// the path or fragment falls through to the detailed scan.
+const XTAGS_SPELLING_RE = /(?:x|%78)(?:t|%74)(?:a|%61)(?:g|%67)(?:s|%73)/;
+const DRC_SPELLING_RE = /(?:d|%64)(?:r|%72)(?:c|%63)(?:=|%3[dD])(?:1|%31)/;
 function isDrc(url) {
+  if (!XTAGS_SPELLING_RE.test(url) || !DRC_SPELLING_RE.test(url)) return false;
   // The fragment is not part of the query: an xtags spelled there
   // flags nothing, and a fragment after a real xtags value is not
   // part of that value.
@@ -190,12 +206,10 @@ function isDrc(url) {
   const beforeFragment = hash === -1 ? url : url.slice(0, hash);
   const question = beforeFragment.indexOf('?');
   if (question === -1) return false;
-  // Match a literal word at a position, each character spelled
-  // plainly or as its percent encoding, without allocating:
-  // returns the position just past the word, or -1. Candidate
-  // positions are found by native regex scan, and a value flooded
-  // with separators produces candidates that each fail this match
-  // within a few character comparisons — no string per segment.
+  // Match a literal word at a position, each character plain or
+  // percent-encoded, without allocating: returns the position just
+  // past the word, or -1. Candidates come from a native regex scan
+  // and each fails within a few comparisons — no string per segment.
   const matchWord = (text, start, word) => {
     let i = start;
     for (const ch of word) {
@@ -251,12 +265,26 @@ function isDrc(url) {
     // The value's first segment has no separator before it; it is
     // a candidate alongside the separator-led ones.
     if (flagsAt(valueStart)) return true;
-    const segmentRe = /(?::|%3a)(?=d|%64)/gi;
-    segmentRe.lastIndex = valueStart;
-    let segmentMatch;
-    while ((segmentMatch = segmentRe.exec(query)) !== null) {
-      if (segmentMatch.index >= valueEnd) break;
-      if (flagsAt(segmentMatch.index + segmentMatch[0].length)) return true;
+    // Separator-led segments, scanned only inside this value (a
+    // whole-query regex would walk later parameters' separators
+    // too). A separator is a plain or percent-spelled colon.
+    for (let i = valueStart; i < valueEnd; i++) {
+      let segmentStart = -1;
+      if (query[i] === ':') {
+        segmentStart = i + 1;
+      } else if (
+        query[i] === '%' &&
+        i + 2 < valueEnd &&
+        query[i + 1] === '3' &&
+        (query[i + 2] === 'a' || query[i + 2] === 'A')
+      ) {
+        segmentStart = i + 3;
+      }
+      if (segmentStart === -1 || segmentStart > valueEnd) continue;
+      const first = query[segmentStart];
+      const flagStart =
+        first === 'd' || first === 'D' || (first === '%' && query.slice(segmentStart + 1, segmentStart + 3) === '64');
+      if (flagStart && flagsAt(segmentStart)) return true;
     }
   }
   return false;
@@ -280,16 +308,18 @@ function shapeVideo(formats) {
   return kept.map((e) => videoEntry(e.f, e.mime));
 }
 
-// Audio identity is (itag, track): one itag exists once per language
-// track, and the payload keeps every track. DRC copies are dropped
-// when the plain copy of the same identity is present — same track,
-// same quality tier, just loudness processing. Order: the primary
-// track first (the default track, plus untracked entries such as
-// surround, which belong to it), then the other tracks by their best
-// bitrate; bitrate desc inside each track. The first audio entry is
-// therefore the highest-bitrate primary entry, which may be a
-// surround entry (track: null) rather than the best default-track
-// stereo entry — pick by track, not by position alone.
+// Audio identity is (itag, track): one itag exists once per
+// language track, and the payload keeps every track. DRC copies are
+// dropped when the plain copy of the same identity is present.
+// Order, stated once here: the primary group first — the default
+// track plus untracked entries such as surround, as one group
+// ordered by bitrate alone — then the other tracks grouped per
+// track by their best bitrate, bitrate desc inside each track.
+// When a primary entry exists the first audio entry is its
+// highest-bitrate one, which may be surround (track: null) rather
+// than the best default-track stereo entry; with no primary entry
+// the first is the best-bitrate other track's best. Pick by track,
+// not by position alone.
 function shapeAudio(formats) {
   // One representative per identity, in first-seen (priority) order;
   // a plain copy always wins over a DRC copy of the same identity,
@@ -376,11 +406,10 @@ function shapeAudio(formats) {
   const trackBest = new Map();
   const trackOrder = new Map();
   for (const e of kept) {
-    // Primary is the default track plus untracked entries. A tracked
-    // entry whose id is missing is primary only when it is itself
-    // flagged default, or a dropped copy of its own identity was —
-    // a non-default id-less track must not join the primary group
-    // just because its id is null or its label matches.
+    // Primary membership (order: see shapeAudio header). An id-less
+    // tracked entry is primary only when it, or a dropped copy of
+    // its own identity, is flagged default — never merely because
+    // its id is null or its label matches.
     e.primary =
       !e.hasTrack ||
       e.isDefault ||
@@ -393,11 +422,7 @@ function shapeAudio(formats) {
   }
   kept.sort((a, b) => {
     if (a.primary !== b.primary) return a.primary ? -1 : 1;
-    // The primary group (default track plus untracked entries such
-    // as surround) is one group ordered by bitrate alone, so its
-    // first entry is its best — surround included. Only the other
-    // tracks stay grouped per track.
-    if (!a.primary) {
+    if (!a.primary) { // other tracks stay grouped; primary is bitrate alone
       const byTrack =
         (trackBest.get(b.groupKey) ?? 0) - (trackBest.get(a.groupKey) ?? 0) ||
         trackOrder.get(a.groupKey) - trackOrder.get(b.groupKey);
@@ -408,32 +433,24 @@ function shapeAudio(formats) {
   return kept.map((e) => audioEntry(e.f, e.mime));
 }
 
-// A format is usable when it carries a URL and is a video or audio
-// track — exactly the formats groupStreams keeps. service.js uses
-// this to treat an OK playability with zero usable formats as a
-// failed fetch instead of a successful empty answer.
+// A format is usable when it carries a usable URL and is a video
+// or audio track. Usable means a pre-grouping candidate:
+// groupStreams may still drop it as a duplicate identity or a DRC
+// copy. service.js uses this to treat an OK playability with zero
+// usable formats as a failed fetch instead of a successful empty
+// answer.
 //
-// The URL must parse as an https URL with a non-empty authority and
-// hostname, no credentials, no whitespace or control characters
-// and no backslash (the URL parser silently strips some control
-// characters and treats a backslash as a path delimiter, so the
-// raw text is checked too: a URL spelled with either is not the
-// URL it parses as), and its host must be a public destination
-// (see isNonPublicHost). There is deliberately no host allowlist
-// beyond that: the producer client's URLs redirect, and pinning
-// hosts would break legitimate redirect targets. The MIME type
-// must name a non-empty subtype inside the length caps (see
-// MAX_MIME_LENGTH).
-// A stream URL must never point at a private, loopback,
-// link-local or otherwise non-public destination: the payload is
-// handed to clients (and downloaders) that fetch it, and an
-// upstream answer naming such a host is not a stream URL, it is
-// an attempt to aim those clients at internal addresses (cloud
-// metadata endpoints included). Public hostnames — googlevideo
-// and legitimate redirect targets — are unaffected. The URL
-// parser has already normalized exotic IPv4 spellings
-// ("0x7f.1", "2130706433") to dotted decimal by the time the
-// hostname is judged here.
+// The URL conditions in full are the contract in docs/api.md
+// (形式URLの条件); the reason for them is that the payload is
+// handed to clients that fetch these URLs, so an upstream answer
+// naming a non-public destination — private, loopback, link-local,
+// metadata, reserved names — would aim those clients at internal
+// addresses. The raw text is checked as well as the parsed URL:
+// the parser silently strips some control characters and treats a
+// backslash as a path delimiter, so a URL spelled with either is
+// not the URL it parses as. The parser has already normalized
+// exotic IPv4 spellings to dotted decimal by the time the hostname
+// is judged here.
 const isNonPublicIpv4 = (a, b, c) =>
   a === 0 || // "this host on this network" 0.0.0.0/8
   a === 10 || // private
@@ -468,6 +485,31 @@ const ipv6Groups = (host) => {
   return groups.length === 8 && groups.every((g) => Number.isInteger(g)) ? groups : null;
 };
 
+// Reserved / special-use suffixes that never name a public
+// stream host: mDNS and local-network names, internal
+// namespaces, and overlay-network names (Tor / I2P) a client
+// must never be aimed at.
+const NON_PUBLIC_SUFFIXES = [
+  'localhost',
+  'local',
+  'internal',
+  'localdomain',
+  'home.arpa',
+  'lan',
+  'home',
+  'corp',
+  'intranet',
+  'private',
+  'onion',
+  'i2p',
+  // Reserved special-use names (RFC 2606 / RFC 9476): test,
+  // invalid, example and alt never name a public host either.
+  'test',
+  'invalid',
+  'example',
+  'alt',
+];
+
 const isNonPublicHost = (hostname) => {
   let host = hostname.toLowerCase();
   if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
@@ -476,18 +518,9 @@ const isNonPublicHost = (hostname) => {
   // it, or the dot walks straight past every suffix rule below.
   // A public name keeps its verdict ("example.com." stays usable).
   host = host.replace(/\.+$/, '');
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host === 'local' ||
-    host.endsWith('.local') ||
-    host === 'internal' ||
-    host.endsWith('.internal') ||
-    host === 'localdomain' ||
-    host.endsWith('.localdomain') ||
-    host === 'home.arpa' ||
-    host.endsWith('.home.arpa')
-  ) {
+  // The bare suffix itself is refused too, like the
+  // single-label names it stands for.
+  if (NON_PUBLIC_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) {
     return true;
   }
   const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
@@ -540,7 +573,10 @@ const isUsableUrl = (url) => {
   if (
     parsed.protocol !== 'https:' ||
     parsed.hostname === '' ||
-    parsed.port === '0' ||
+    // Only the default https port: an explicit ":443" parses to
+    // an empty port, so any port still spelled here is another
+    // service on that host, not a stream endpoint.
+    parsed.port !== '' ||
     isNonPublicHost(parsed.hostname) ||
     parsed.username !== '' ||
     parsed.password !== ''
@@ -695,7 +731,9 @@ function buildPayload(id, adaptiveSources) {
     ),
     duration: num(first((d) => d.videoDetails?.lengthSeconds, (v) => num(v) !== null)),
     // The merged set is only as long-lived as its shortest-lived
-    // source, so the expiry is the minimum across sources.
+    // source: the minimum stated lifetime, excluding sources that
+    // state none and sub-second lifetimes (already-dead sources do
+    // not drag the minimum down). Null when none qualify.
     expiresInSeconds: (() => {
       const values = adaptiveSources
         .map((d) => expiresInSecondsOf(d))
@@ -707,17 +745,21 @@ function buildPayload(id, adaptiveSources) {
 }
 
 // The copy of a player response worth keeping in the response
-// cache: only the fields shaping and validation actually read,
-// with values past their sanity caps dropped (an over-long title
-// or URL is already treated as missing/unusable, so dropping it
-// changes no verdict). A player response can carry megabytes of
-// fields this API never reads; caching the whole body per video
-// would let the entry-count cap retain far more memory than the
-// payloads it serves. Field presence is preserved for kept
-// fields, so every later check judges the trimmed copy exactly
-// as it judged the original. The format count is preserved too
-// (an unusable entry trims to an empty object, still counted,
-// still unusable).
+// cache. Retained scope, exactly: playabilityStatus.status;
+// videoDetails videoId/title/lengthSeconds; streamingData
+// expiresInSeconds and adaptiveFormats, each format keeping only
+// FORMAT_FIELDS plus audioTrack id/displayName/audioIsDefault.
+// Everything else — playability reason included — is dropped, so
+// the trimmed copy supports the checks that run on a cached answer
+// (shaping, usability, expiry, video identity, format count), not
+// every judgement the original supported. Within that scope,
+// presence is preserved and values past their sanity caps are
+// dropped only where they already read as missing/unusable, so no
+// verdict changes. The format count is preserved too (an unusable
+// entry trims to an empty object, still counted, still unusable).
+// A player response can carry megabytes of fields this API never
+// reads; caching the whole body per video would let the
+// entry-count cap retain far more memory than the payloads serve.
 const FORMAT_FIELDS = [
   'itag', 'qualityLabel', 'mimeType', 'width', 'height', 'fps',
   'bitrate', 'contentLength', 'audioSampleRate', 'url',

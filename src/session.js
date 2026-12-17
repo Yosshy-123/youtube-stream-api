@@ -1,16 +1,19 @@
 'use strict';
 // Visitor sessions: a small pool of homepage sessions, each = the
-// homepage's visitorData token PLUS the cookies set alongside it
-// (VISITOR_INFO1_LIVE and friends), kept as one unit so every player
-// request presents the same session a browser would.
+// homepage's visitorData token plus the cookies set alongside it
+// (VISITOR_INFO1_LIVE and friends), kept as one unit so every
+// player request presents the same session a browser would.
 //
-// Why a pool: if one session gets flagged, only the requests carrying
-// it fail — the others keep working, and refresh() replaces just the
-// flagged one. A slot that cannot be filled hands back another
-// slot's session instead of alternating between a session and none;
-// only when no slot holds a session at all does a request go out
-// session-less. Sessions also carry a max age; a browser session
-// does not live forever, and neither should ours.
+// Why a pool: if one session gets flagged, only the requests
+// carrying it fail, and refresh() replaces just that one — unless
+// both slots carry the same visitor id, in which case both are
+// poisoned and both are replaced together. An empty slot hands
+// back another slot's session instead of alternating between a
+// session and none; only when no slot holds a session at all does
+// a request go out session-less. Sessions carry a staggered max
+// age; an expired one keeps being served while its replacement is
+// fetched in the background, and stays in use indefinitely if
+// re-fetching keeps failing.
 //
 // Session identity is a generation number stamped on each minted
 // session, not the visitor id: a replacement homepage fetch can
@@ -20,24 +23,26 @@
 // handing back a session without a generation is matched by
 // visitor id, as a fallback.
 //
-// The homepage is ~1MB, but the token sits near the top: the download
-// is aborted as soon as it has been scanned out of the stream (the
-// cookies arrive with the response headers, so they are already in
-// hand by then). One fetch gets a 15s total cap, headers and body
-// together, and a slot whose fetch just failed is not retried for
-// 30s — a homepage that is refusing or unreachable must not be
-// re-asked by every request that lands on that slot.
+// The token is scanned out of the homepage stream and the
+// download is aborted as soon as it has been found, instead of
+// reading the whole page (the cookies arrive with the response
+// headers). One fetch gets a 15s total cap, and a slot whose
+// fetch just failed is not retried for 30s.
 
 const https = require('https');
 const { decodeResponse } = require('./decode');
 const { drainErrorBody } = require('./drain');
 
-const VISITOR_PREFIX = '"VISITOR_DATA":"';
+const VISITOR_KEY = '"VISITOR_DATA"';
 // The token is a JSON string: capture it escape-aware (an escaped
-// quote does not end it) and decode the escapes before judging
-// or using it — a token spelled with \uXXXX or \/ sequences is
-// the decoded value, not the raw spelling.
-const VISITOR_RE = /"VISITOR_DATA":"((?:\\.|[^"\\])+)"/g;
+// quote does not end it) and decode the escapes before judging or
+// using it — a token spelled with \uXXXX or \/ sequences is the
+// decoded value, not the raw spelling. The \s around the colon is
+// JavaScript's whitespace class, broader than JSON whitespace (it
+// also matches form feed, vertical tab and Unicode spaces): the
+// homepage's spelling of the pair is not ours to dictate, and the
+// keep-overlap scan below accepts the same class.
+const VISITOR_RE = /"VISITOR_DATA"\s*:\s*"((?:\\.|[^"\\])+)"/g;
 const decodeVisitorToken = (raw) => {
   try {
     const decoded = JSON.parse(`"${raw}"`);
@@ -54,9 +59,10 @@ const SESSION_FAILURE_COOLDOWN_MS = 30_000;
 // accepting it would only put an unbounded value into request
 // headers.
 const MAX_VISITOR_ID_LENGTH = 512;
-// How many replaced-session mappings refresh() remembers (see the
-// provider below); a handful of recent replacements is all a racing
-// retry can still be asking about.
+// Cap on replaced-session mapping keys refresh() remembers (see
+// the provider below). One replacement stores up to two keys
+// (generation and visitor id), so this holds roughly eight recent
+// replacements — all a racing retry can still be asking about.
 const REPLACEMENT_MEMORY = 16;
 
 const isUsableVisitorId = (v) =>
@@ -65,15 +71,40 @@ const isUsableVisitorId = (v) =>
 function fetchSession(agent) {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (visitorId, cookie) => {
+    // Held here, not inside the response callback, so every exit
+    // path below can clean them up: a scan timer left armed after
+    // the fetch settled would fire into a dead fetch, and decoder
+    // stages left undestroyed would linger on a body nobody reads.
+    let scanTimer = null;
+    let decodedStages = null;
+    const destroyDecodedStages = () => {
+      for (const stage of decodedStages ?? []) {
+        try {
+          stage.destroy();
+        } catch {
+          // Already gone; settling is what matters here.
+        }
+      }
+      decodedStages = null;
+    };
+    // destroyDecoded is set on every exit that abandons the body
+    // (token found early, cap exceeded, decode error, timeout,
+    // request error, upgrade). On the upgrade path no decoder
+    // stages exist yet, so it destroys nothing; it is set so every
+    // abandoning exit reads the same. A body read to its end is
+    // not destroyed: its socket returns to the keep-alive pool.
+    const done = (visitorId, cookie, { destroyDecoded = false } = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (scanTimer !== null) clearTimeout(scanTimer);
+      scanTimer = null;
+      if (destroyDecoded) destroyDecodedStages();
       resolve(isUsableVisitorId(visitorId) ? { visitorId, cookie } : null);
     };
     const timer = setTimeout(() => {
       req.destroy();
-      done(null);
+      done(null, null, { destroyDecoded: true });
     }, SESSION_FETCH_TIMEOUT_MS);
     timer.unref();
 
@@ -84,15 +115,12 @@ function fetchSession(agent) {
         method: 'GET',
         agent,
         timeout: 10_000,
+        maxHeaderSize: 16_384, // pinned default; see player.js
         headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip' },
       },
       (res) => {
         if (res.statusCode !== 200) {
-          // Drain the error body behind the failure, bounded
-          // (drain.js), so a small fully-read body returns the
-          // socket to the keep-alive pool instead of destroying
-          // it; past the cap or grace the request is destroyed.
-          drainErrorBody(res, req);
+          drainErrorBody(res, req); // bounded background drain; see drain.js
           done(null);
           return;
         }
@@ -105,13 +133,13 @@ function fetchSession(agent) {
           cookieByName.set(pair.slice(0, pair.indexOf('=')), pair);
         }
         const cookie = [...cookieByName.values()].join('; ') || null;
-        // Same decoding as the player fetch (decode.js): gzip,
-        // x-gzip and deflate, several codings in sequence, with
-        // stage errors forwarded to the stream read below. More
+        // Decoding: decode.js, with a smaller stage cap. More
         // decoder stages than the cap is a failed fetch.
         let decoded;
         try {
-          decoded = decodeResponse(res, res.headers['content-encoding'], 512_000).stream;
+          const decodedResponse = decodeResponse(res, res.headers['content-encoding'], 512_000);
+          decoded = decodedResponse.stream;
+          decodedStages = decodedResponse.stages;
         } catch {
           res.on('error', () => {});
           req.destroy();
@@ -120,12 +148,10 @@ function fetchSession(agent) {
         }
         let text = '';
         let scanned = 0;
-        // Incremental scan state: scanFrom is the earliest index in
-        // text a match could still start at. Everything before it
-        // has been ruled out and is dropped, so each chunk is
-        // searched once — the new bytes plus the small overlap a
-        // match spanning the boundary could still need — however
-        // finely the page arrives.
+        // Incremental scan: scanFrom is the earliest index a match
+        // could still start at; everything before it is dropped, so
+        // each chunk is searched once plus the small overlap a
+        // boundary-spanning match could still need.
         let scanFrom = 0;
         // The page can carry several VISITOR_DATA values; matches
         // are verified in order and the first usable one wins. An
@@ -150,28 +176,34 @@ function fetchSession(agent) {
               continue;
             }
             // No complete match in hand. A future match can only
-            // start at the last prefix occurrence whose token is
-            // still unterminated and still short enough to be
-            // usable (an earlier prefix is already terminated by
-            // that occurrence's quotes), or inside the last
-            // prefix-length-minus-one characters, where a prefix
-            // split across chunks could still complete. Everything
-            // before that is dropped; scanFrom restarts at the
-            // kept overlap.
-            let keepFrom = Math.max(scanFrom, text.length - (VISITOR_PREFIX.length - 1));
-            const lastPrefix = text.lastIndexOf(VISITOR_PREFIX);
-            if (lastPrefix >= scanFrom) {
-              const tokenStart = lastPrefix + VISITOR_PREFIX.length;
-              const tokenSoFar = text.length - tokenStart;
-              // The raw spelling can run to six characters per
-              // decoded character (\uXXXX), so the still-usable
-              // bound is on the raw length at that ratio. An
-              // escaped quote does not terminate the token: only
-              // an unescaped one does.
-              const rest = text.slice(tokenStart);
-              const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(rest);
-              if (tokenSoFar <= MAX_VISITOR_ID_LENGTH * 6 && !terminated) {
-                keepFrom = Math.min(keepFrom, lastPrefix);
+            // start at the last key occurrence whose value is still
+            // arriving and could still complete into a usable token,
+            // or inside the last key-length-minus-one characters,
+            // where a split key could still complete. Drop the rest.
+            let keepFrom = Math.max(scanFrom, text.length - (VISITOR_KEY.length - 1));
+            const lastKey = text.lastIndexOf(VISITOR_KEY);
+            if (lastKey >= scanFrom) {
+              // What follows the key may still be arriving: the
+              // whitespace and colon before the value, or the
+              // token itself. Either way the key is kept while
+              // what has arrived could still complete into a
+              // match whose token is short enough to be usable.
+              const rest = text.slice(lastKey + VISITOR_KEY.length);
+              const valueStart = /^\s*:\s*"/.exec(rest); // same \s class as VISITOR_RE
+              if (!valueStart) {
+                if (/^\s*(?::\s*)?$/.test(rest)) {
+                  keepFrom = Math.min(keepFrom, lastKey);
+                }
+              } else {
+                const tokenRest = rest.slice(valueStart[0].length);
+                // Raw spelling runs to six characters per decoded
+                // character (\uXXXX), so the still-usable bound is
+                // on raw length at that ratio. Only an unescaped
+                // quote terminates the token.
+                const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(tokenRest);
+                if (tokenRest.length <= MAX_VISITOR_ID_LENGTH * 6 && !terminated) {
+                  keepFrom = Math.min(keepFrom, lastKey);
+                }
               }
             }
             text = text.slice(keepFrom);
@@ -180,7 +212,6 @@ function fetchSession(agent) {
           }
         };
         let unscanned = 0;
-        let scanTimer = null;
         const scanNow = () => {
           if (scanTimer !== null) clearTimeout(scanTimer);
           scanTimer = null;
@@ -188,7 +219,7 @@ function fetchSession(agent) {
           const found = scan();
           if (found) {
             req.destroy();
-            done(found, cookie);
+            done(found, cookie, { destroyDecoded: true });
           }
           return found;
         };
@@ -205,7 +236,7 @@ function fetchSession(agent) {
           if (scanned > 512_000) {
             if (!scanNow()) {
               req.destroy();
-              done(null);
+              done(null, null, { destroyDecoded: true });
             }
             return;
           }
@@ -222,21 +253,31 @@ function fetchSession(agent) {
           scanNow();
         });
         decoded.on('end', () => {
-          if (scanTimer !== null) clearTimeout(scanTimer);
           done(scan(), cookie);
         });
         // A corrupt body errors here while the socket may still be
         // open and streaming; destroy the request instead of
-        // leaving it to drain a body nobody reads.
+        // leaving it to drain a body nobody reads. Whatever
+        // arrived before the error is scanned first: the token
+        // sits near the top of the page, and a body that corrupts
+        // after delivering it (a truncated gzip tail, say) has
+        // still delivered the session — the cookies arrived with
+        // the headers either way.
         decoded.on('error', () => {
-          if (scanTimer !== null) clearTimeout(scanTimer);
+          const found = settled ? null : scan();
           req.destroy();
-          done(null);
+          done(found, cookie, { destroyDecoded: true });
         });
       }
     );
     req.on('timeout', () => req.destroy());
-    req.on('error', () => done(null));
+    req.on('error', () => done(null, null, { destroyDecoded: true }));
+    // A 101 answer arrives as 'upgrade' (see player.js); it is not
+    // a homepage, so fail now instead of sitting out the cap.
+    req.on('upgrade', (upgradeRes, socket) => {
+      socket.destroy();
+      done(null, null, { destroyDecoded: true });
+    });
     req.end();
   });
 }
@@ -250,18 +291,20 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
     inflight: null,
     failedUntil: 0,
     backgroundRefreshAt: 0,
+    // The in-flight fill whose first background joiner stamped
+    // backgroundRefreshAt, while that join is still landing:
+    // later joiners of the same fill must not overwrite the
+    // stamp (see refresh()).
+    backgroundJoin: null,
     maxAgeMs: maxAgeMs * (1 - i / (poolSize * 2)),
   }));
   let cursor = 0;
   let nextGeneration = 0;
-  // Replaced session -> the session that replaced it, keyed by
-  // generation (and by visitor id as a fallback for callers holding
-  // a generation-less session). A refresh that arrives after
-  // another request already replaced the refused session must hand
-  // back that replacement (or whatever replaced it in turn), never
-  // a different slot's session: the other slot may itself be the
-  // refused one in a concurrent round, and retrying on it would
-  // spend the retry on a known-bad session.
+  // Replaced session -> its replacement, keyed by generation and by
+  // visitor id (the fallback for generation-less callers). A late
+  // refresh hands back that replacement chain, never a different
+  // slot's session: the other slot may itself be the refused one
+  // in a concurrent round.
   const replacements = new Map();
 
   const generationOf = (sess) =>
@@ -315,12 +358,10 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
 
   const isFresh = (slot) => slot.value && Date.now() - slot.bornAt < slot.maxAgeMs;
 
-  // One fetch per slot at a time, whoever asks: concurrent refreshes
-  // of a refused session share the replacement instead of each
-  // fetching the homepage. A failed fetch arms the slot's cooldown:
-  // inside it, fill() hands back whatever the slot already holds
-  // (a stale session, or null) without touching the homepage. An
-  // expired session whose re-fetch fails therefore stays in use.
+  // One fetch per slot at a time, whoever asks. A failed fetch arms
+  // the slot's cooldown: inside it, fill() hands back whatever the
+  // slot already holds (an expired session, or null) without
+  // touching the homepage.
   function fill(slot) {
     if (slot.inflight) return slot.inflight;
     if (Date.now() < slot.failedUntil) return Promise.resolve(slot.value);
@@ -355,17 +396,17 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
     return slot.inflight;
   }
 
-  // Next session in round-robin order. A stale session is served
+  // Next session in round-robin order. An expired session is served
   // while its replacement is fetched in the background, so expiry
-  // never lands on the request path. An empty slot hands back
-  // another slot's session at once when one exists, filling
-  // itself in the background: waiting for the empty slot's
-  // homepage fetch (up to its 15s cap) while a working session
-  // sits in the pool would stall the request for nothing, and
-  // alternating between a working session and null would send
-  // half the traffic out session-less. Only when no slot holds a
-  // session at all does get() wait for the fill, and when that
-  // fails null is the answer and the fetch goes out session-less.
+  // never lands on the request path; if re-fetching keeps failing
+  // it stays in use indefinitely. An empty slot hands back another
+  // slot's session at once when one exists — even if that
+  // substitute is itself expired, and without triggering its
+  // refresh; its own slot refreshes it when picked — filling
+  // itself in the background rather than stalling on its homepage
+  // fetch or alternating session-less. Only when no slot holds a
+  // session at all does get() wait for a fill; when that fails,
+  // null is the answer and the fetch goes out session-less.
   function get() {
     const slot = slots[cursor++ % slots.length];
     if (isFresh(slot)) return Promise.resolve(slot.value);
@@ -395,39 +436,33 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
   }
 
   // Replace the refused session (matched by generation, falling
-  // back to visitor id) with a fresh one. Every slot holding that
-  // session is replaced: two slots can carry the same session (an
-  // empty slot's substitute is the other slot's value, and a
-  // homepage fetch can mint the same id twice), and leaving one
-  // copy in the pool would keep handing the refused session out.
-  // One homepage fetch replaces every matching slot, foreground
-  // and background alike: the fresh session — the same visitor
-  // id with fresh cookies counts, a changed generation is the
-  // landing — is installed into every matching slot still
-  // holding its refused copy, so no copy stays in the pool and
-  // the same refusal never spends a fetch per slot. When that
-  // fetch fails or its slot was cooling down, the refused
-  // session itself comes back and the caller knows there is
-  // nowhere better to go.
+  // back to visitor id). While that generation is still in the
+  // pool, every slot carrying the same visitor id is replaced
+  // together — two slots can carry it, and leaving one copy would
+  // keep handing the refused session out. When a fetch actually
+  // runs it is one homepage fetch for all matching slots,
+  // foreground and background alike, and the fresh session (same
+  // visitor id with fresh cookies counts; the changed generation
+  // is the landing) is installed into every matching slot still
+  // holding its refused copy. Throttled, cooling-down, or
+  // already-replaced cases fetch zero times: the refused session
+  // itself, or the recorded replacement, comes back instead.
   //
   // If the refused session is no longer in the pool, another
-  // request already replaced it: the recorded replacement chain
-  // answers (see replacements above), never an unrelated slot. A
-  // background replacement whose target is already gone does
-  // nothing at all — it consumes no throttle and reports no
-  // replacement, so no failure-cache entry is deleted on its
-  // behalf; the replacement that did land already had that chance
-  // in its own round.
+  // request already replaced it: the replacement chain answers,
+  // never an unrelated slot. A background replacement whose target
+  // is already gone does nothing — no throttle consumed, no
+  // replacement reported, no failure-cache entry deleted on its
+  // behalf.
   //
-  // Background replacements (partial-refusal layer) are throttled
-  // per slot, not per visitor id: a successful replacement changes
-  // the session, so an id-keyed throttle would let a persistently
+  // Background replacements (partial refusal) are throttled per
+  // slot, not per visitor id: a successful replacement changes the
+  // session, so an id-keyed throttle would let a persistently
   // refusing egress churn a homepage fetch per video. The
-  // refusal-retry path (no background flag) is never throttled.
-  // A throttled background refresh still joins a replacement
-  // already in flight for the slot, so its caller can act on the
-  // landing (failure-cache deletion) instead of being told
-  // "nothing changed" while a change is under way.
+  // refusal-retry path is never throttled. A throttled background
+  // refresh still joins a replacement already in flight, so its
+  // caller can act on the landing instead of being told "nothing
+  // changed" while a change is under way.
   function refresh(old, { background = false } = {}) {
     if (!old?.visitorId) return Promise.resolve(null);
     // The refused generation must still be in the pool; if it is
@@ -491,8 +526,16 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
     // otherwise lapse first and let the next background
     // replacement run inside the minute this shared one counts
     // for — so the shared replacement counts once per slot for
-    // the minute, from the same moment.
+    // the minute, from the same moment. The one exception is a
+    // slot an earlier joiner of this same in-flight fill already
+    // stamped: that stamp stands, and the earlier joiner alone
+    // owns its refund below. Overwriting it here would leave
+    // the refund restoring the earlier joiner's stamp instead
+    // of the throttle as it was before either join, locking the
+    // next background replacement out for a minute over a fill
+    // neither joiner caused.
     const joined = matching.find((slot) => slot.inflight);
+    const joinedFill = joined ? joined.inflight : null;
     const eligible = matching.filter(
       (slot) => now - slot.backgroundRefreshAt >= 60_000
     );
@@ -510,11 +553,37 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
     // replacement ran at all.
     if (!starter) return Promise.resolve(old);
     const previousThrottles = matching.map((slot) => slot.backgroundRefreshAt);
-    for (const slot of matching) slot.backgroundRefreshAt = now;
+    // Which slots this refresh stamps (and so may refund): all
+    // of them, except a slot already stamped by an earlier
+    // joiner of the fill being joined.
+    const stampOwners = matching.map(
+      (slot) => !(joinedFill && slot.backgroundJoin === joinedFill)
+    );
+    matching.forEach((slot, i) => {
+      if (!stampOwners[i]) return;
+      slot.backgroundRefreshAt = now;
+      // The marker names the fill this stamp belongs to, or
+      // none when this refresh starts (or cannot start) its
+      // own: a stale marker from an earlier join must not
+      // outlive the stamp it belonged to.
+      slot.backgroundJoin = joinedFill;
+    });
     const previousValues = matching.map((slot) => slot.value);
     const starterPrevious = previousValues[matching.indexOf(starter)];
     const landing = joined ? starter.inflight : fill(starter);
     return landing.then((fresh) => {
+      // The join has landed, however it landed: the marker that
+      // kept later joiners from overwriting the stamp has done
+      // its work. Only the slots this refresh stamped are its
+      // to clear — a later joiner may have stamped another slot
+      // against the same fill, and its marker is not this one's.
+      if (joinedFill) {
+        matching.forEach((slot, i) => {
+          if (stampOwners[i] && slot.backgroundJoin === joinedFill) {
+            slot.backgroundJoin = null;
+          }
+        });
+      }
       // A landing is a session the fill actually minted: a new
       // generation over the starter slot's standing value. A
       // failed (or cooling-down) fill hands that standing value
@@ -538,7 +607,7 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
         // meanwhile, and its stamp is not this one's to undo.
         if (joined || coolingStarter) {
           matching.forEach((slot, i) => {
-            if (slot.backgroundRefreshAt === now) {
+            if (stampOwners[i] && slot.backgroundRefreshAt === now) {
               slot.backgroundRefreshAt = previousThrottles[i];
             }
           });

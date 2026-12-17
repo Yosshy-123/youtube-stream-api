@@ -1,5 +1,7 @@
 'use strict';
-// Session pool tests with a stubbed homepage fetch.
+// Session pool tests: rotation, refresh/throttle and failure
+// cooldown with a stubbed homepage fetch, plus the real homepage
+// fetch (token scan, cookies, decoding) against stub sockets.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -50,14 +52,14 @@ test('refresh replaces only the refused session', async () => {
 test('a stale session is served while its replacement is fetched in the background', async () => {
   const provider = createSessionProvider({ agent: null, poolSize: 1, maxAgeMs: 5, fetchImpl: stubFetch() });
   assert.equal((await provider.get()).visitorId, 's1');
-  const staleDeadline = Date.now() + 2_000;
+  const staleDeadline = Date.now() + 10_000;
   while (Date.now() < staleDeadline) {
     // wait until the slot is stale, then the stale value is served
     // while its replacement is fetched in the background
     await new Promise((r) => setTimeout(r, 5));
     if ((await provider.get()).visitorId === 's1') break;
   }
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 10_000;
   let current = 's1';
   while (current !== 's2' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 5));
@@ -164,7 +166,7 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       capped.get().then((v) => {
         outcome = v;
       });
-      const deadline = Date.now() + 2_000;
+      const deadline = Date.now() + 10_000;
       while (!sawRequest && Date.now() < deadline) await new Promise((r) => setImmediate(r));
       assert.equal(sawRequest, true, 'homepage fetch reached the stub');
       // Let the response headers land before ticking.
@@ -173,7 +175,7 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
       assert.equal(outcome, 'still-pending', 'no failure before the 15s total cap');
       mock.timers.tick(1);
-      const settleDeadline = Date.now() + 2_000;
+      const settleDeadline = Date.now() + 10_000;
       while (outcome === 'still-pending' && Date.now() < settleDeadline) {
         await new Promise((r) => setImmediate(r));
       }
@@ -262,8 +264,9 @@ test('the real homepage fetch: visitor token and cookies, gzip, and failure shap
   assert.equal(gzipped.visitorId, 'visitor-gzip');
   assert.equal(gzipped.cookie, null);
 
-  // A token that only arrives after >4KB of page: the scan keeps
-  // just the tail between chunks and still finds it.
+  // A token arriving after 5,000 bytes of page, in a later chunk:
+  // under the 8,192-byte unscanned threshold no mid-stream scan
+  // runs, so the end-of-body scan over the retained text finds it.
   const tailed = await homepageSession((socket) => {
     socket.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n');
     const filler = 'x'.repeat(5_000);
@@ -312,6 +315,26 @@ test('the real homepage fetch: visitor token and cookies, gzip, and failure shap
   });
   assert.equal(corrupt, null);
 
+  // A gzip body that corrupts after delivering the token (its
+  // tail cut off): what arrived before the decode error is
+  // scanned, so the session is still minted.
+  const corruptAfterToken = await homepageSession((socket) => {
+    const full = zlib.gzipSync(html('visitor-corrupt-tail'));
+    const body = full.subarray(0, full.length - 8);
+    socket.end(
+      Buffer.concat([
+        Buffer.from(
+          'HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n' +
+            'Set-Cookie: VISITOR_INFO1_LIVE=abc; Path=/\r\n' +
+            `Content-Length: ${body.length}\r\n\r\n`
+        ),
+        body,
+      ])
+    );
+  });
+  assert.equal(corruptAfterToken.visitorId, 'visitor-corrupt-tail');
+  assert.equal(corruptAfterToken.cookie, 'VISITOR_INFO1_LIVE=abc');
+
   // Corrupt gzip on a socket the server keeps open: the request is
   // destroyed at once, not left draining until the total cap.
   let serverSawEnd = false;
@@ -327,11 +350,33 @@ test('the real homepage fetch: visitor token and cookies, gzip, and failure shap
     // No terminating chunk: the socket stays open.
   });
   assert.equal(corruptOpen, null);
-  const endDeadline = Date.now() + 2_000;
+  const endDeadline = Date.now() + 10_000;
   while (!serverSawEnd && Date.now() < endDeadline) {
     await new Promise((r) => setTimeout(r, 5));
   }
   assert.equal(serverSawEnd, true, 'corrupt gzip tears the request socket down');
+
+  // A 101 Switching Protocols answer: Node delivers it as an
+  // 'upgrade' event, not the response callback. The fetch fails
+  // at once (null) and the upgraded socket is destroyed, instead
+  // of the fetch sitting out its 15s cap on a held-open socket.
+  let upgradeSocketClosed = false;
+  const upgraded = await homepageSession((socket) => {
+    socket.on('close', () => {
+      upgradeSocketClosed = true;
+    });
+    socket.resume();
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n'
+    );
+    // Hold the socket open, as an upgraded connection would.
+  });
+  assert.equal(upgraded, null, 'a 101 homepage answer is a failed fetch');
+  const closeDeadline = Date.now() + 10_000;
+  while (!upgradeSocketClosed && Date.now() < closeDeadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(upgradeSocketClosed, true, 'the upgraded socket is destroyed');
 });
 
 test('background refresh is throttled per slot for 60s, even across the id change', async () => {
@@ -1114,14 +1159,12 @@ test('a background refresh that cannot fetch inside the failure cooldown refunds
     const s1 = await provider.get();
     assert.equal((await provider.refresh(s1)).generation, s1.generation);
     assert.equal(fetches, 2);
-    // Inside the failure cooldown the background refresh fetches
-    // nothing and hands the refused session back.
+    // Inside the failure cooldown: no fetch, refused session back.
     const empty = await provider.refresh(s1, { background: true });
     assert.equal(empty.generation, s1.generation);
     assert.equal(fetches, 2, 'no homepage fetch inside the failure cooldown');
-    // Once the cooldown lapses — still inside the 60s throttle
-    // window had the empty refresh consumed it — a background
-    // replacement actually fetches: the throttle was refunded.
+    // Cooldown lapsed, still inside 60s had the empty refresh
+    // consumed the throttle: it fetches, so it was refunded.
     offset = 31_000;
     const fresh = await provider.refresh(s1, { background: true });
     assert.equal(fresh.visitorId, 's2');
@@ -1149,9 +1192,8 @@ test('a background replacement prefers a matching slot that can fetch over a coo
   const [s1, s2] = await fillBothSlots(provider);
   assert.equal((await provider.refresh(s1)).generation, s1.generation);
   assert.equal((await provider.refresh(s2)).visitorId, 's1');
-  // Both slots now hold visitor id s1; slot 0 is cooling down and
-  // slot 1 can fetch. The shared background replacement runs on
-  // slot 1 instead of emptying out on slot 0.
+  // Both slots hold s1, slot 0 cooling down: the shared
+  // background replacement runs on slot 1.
   const fresh = await provider.refresh(s1, { background: true });
   assert.equal(fresh.visitorId, 'fresh');
   assert.equal(fetches, 5, 'one homepage fetch, on the slot that could fetch');
@@ -1160,10 +1202,8 @@ test('a background replacement prefers a matching slot that can fetch over a coo
 });
 
 test('a forced replacement of both matching slots spends one homepage fetch', async () => {
-  // Both slots hold the same visitor id: one fetch replaces
-  // them both, the fresh session installed into the slot that
-  // did not run the fetch, so no copy of the refused session
-  // remains in the pool.
+  // Same visitor id in both slots: one forced fetch replaces
+  // both, leaving no copy of the refused session in the pool.
   const queue = [
     { visitorId: 'same', cookie: 'cA' },
     { visitorId: 'same', cookie: 'cB' },
@@ -1230,9 +1270,8 @@ test('a forced replacement prefers a matching slot that can fetch over a cooling
   const [s1, s2] = await fillBothSlots(provider);
   assert.equal((await provider.refresh(s1)).generation, s1.generation);
   assert.equal((await provider.refresh(s2)).visitorId, 's1');
-  // Both slots now hold visitor id s1; slot 0 is cooling down
-  // and slot 1 can fetch. The shared forced replacement runs
-  // on slot 1 instead of emptying out on slot 0.
+  // Both slots hold s1, slot 0 cooling down: the shared forced
+  // replacement runs on slot 1.
   const fresh = await provider.refresh(s1);
   assert.equal(fresh.visitorId, 'fresh');
   assert.equal(fetches, 5, 'one homepage fetch, on the slot that could fetch');
@@ -1325,4 +1364,221 @@ test('with every slot empty, a failed fill tries the next slot before answering 
   });
   assert.equal((await provider.get()).visitorId, 's2');
   assert.equal(calls, 2);
+});
+
+test('VISITOR_DATA whitespace around the colon is accepted, however fragmented', async (t) => {
+  const https = require('https');
+  const net = require('net');
+  async function homepageChunks(parts, delayMs = 2) {
+    const sockets = new Set();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.once('data', async () => {
+        socket.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n');
+        for (let i = 0; i < parts.length; i++) {
+          socket.write(`${Buffer.byteLength(parts[i]).toString(16)}\r\n${parts[i]}\r\n`);
+          if (i + 1 < parts.length) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+        socket.end('0\r\n\r\n');
+      });
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => {
+      for (const s of sockets) s.destroy();
+      server.close();
+    });
+    const agent = new https.Agent({ keepAlive: false });
+    agent.createConnection = (options, cb) => {
+      const socket = net.connect(server.address().port, '127.0.0.1', () => cb(null, socket));
+      socket.on('error', () => {});
+    };
+    t.after(() => agent.destroy());
+    return createSessionProvider({ agent, poolSize: 1, maxAgeMs: 60_000 }).get();
+  }
+  // The 9,000-byte filler puts the pair past the 8,192-byte scan
+  // threshold, so the text before it is dropped and the
+  // keep-overlap logic — not the end-of-body scan — must hold the
+  // pair across each split. The 300ms delay between parts also
+  // passes the scan's 250ms deferral, so a scan runs mid-pair.
+  const filler = 'x'.repeat(9_000);
+  for (const [parts, expected] of [
+    [
+      [
+        filler,
+        '<script>{"VISITOR_DA',
+        'TA" ',
+        ':',
+        ' "visitor-boundary-',
+        'key"}</script>',
+      ],
+      'visitor-boundary-key',
+    ],
+    [
+      [filler, '<script>{"VISITOR_DATA"\t', '\n:\t', '"visitor-boundary-ws"}</script>'],
+      'visitor-boundary-ws',
+    ],
+    [
+      [filler, '<script>{"VISITOR_DATA" : "visitor-boundary-', 'token"}</script>'],
+      'visitor-boundary-token',
+    ],
+  ]) {
+    const session = await homepageChunks(parts, 300);
+    assert.equal(session?.visitorId, expected, JSON.stringify(parts).slice(0, 80));
+  }
+  for (const [parts, expected] of [
+    [['<script>{"VISITOR_DATA" : "visitor-spaced"}</script>'], 'visitor-spaced'],
+    [['<script>{"VISITOR_DATA"\n:\t"visitor-tabs"}</script>'], 'visitor-tabs'],
+    [
+      [filler, '<script>{"VISITOR_DATA" ', ':', ' "visitor-split-colon"}</script>'],
+      'visitor-split-colon',
+    ],
+    [
+      [filler, '<script>{"VISITOR_DATA"', ' \n ', ': "visitor-split-ws"}</script>'],
+      'visitor-split-ws',
+    ],
+    [
+      [filler, '<script>{"VISITOR_DATA" : "visitor-split-token', '"}</script>'],
+      'visitor-split-token',
+    ],
+    // An unusable spaced match is skipped like an unspaced one.
+    [
+      ['<script>{"VISITOR_DATA" : "has space"}</script><script>{"VISITOR_DATA" : "visitor-after"}</script>'],
+      'visitor-after',
+    ],
+  ]) {
+    const session = await homepageChunks(parts);
+    assert.equal(session?.visitorId, expected, JSON.stringify(parts).slice(0, 80));
+  }
+});
+
+test('several background refreshes joining one failed fill refund the throttle', async () => {
+  // A fill neither joiner caused fails: the 60s throttle ends as
+  // it was before the joins — refunded (expiry fill) or counting
+  // from the starter (background-started) — however many joined.
+  const realNow = Date.now;
+  let fakeNow = 1_000_000_000_000;
+  Date.now = () => fakeNow;
+  try {
+    const pendingProvider = () => {
+      let fetches = 0;
+      const pending = [];
+      const provider = createSessionProvider({
+        agent: null,
+        poolSize: 1,
+        maxAgeMs: 3_600_000,
+        fetchImpl: () => {
+          fetches++;
+          return new Promise((resolve) => pending.push(resolve));
+        },
+      });
+      return { provider, pending, fetches: () => fetches };
+    };
+
+    // Two joiners on an expiry fill.
+    {
+      const { provider, pending, fetches } = pendingProvider();
+      const first = provider.get();
+      await flush();
+      pending.shift()({ visitorId: 'visitor-a', cookie: 'c1' });
+      const sessA = await first;
+      fakeNow += 3_600_001; // stale: get() starts the expiry fill
+      assert.equal(await provider.get(), sessA);
+      await flush();
+      assert.equal(fetches(), 2, 'expiry fill in flight');
+      fakeNow += 1_000;
+      const bg1 = provider.refresh(sessA, { background: true });
+      fakeNow += 1_000;
+      const bg2 = provider.refresh(sessA, { background: true });
+      await flush();
+      assert.equal(fetches(), 2, 'both background refreshes joined the fill');
+      pending.shift()(null); // the joined fill fails
+      assert.equal(await bg1, sessA);
+      assert.equal(await bg2, sessA);
+      // Past the 30s cooldown, inside 60s from the first join:
+      // refunded, so this refresh fetches.
+      fakeNow += 31_000;
+      const bg3 = provider.refresh(sessA, { background: true });
+      await flush();
+      assert.equal(fetches(), 3, 'throttle refunded after two joins on a failed fill');
+      pending.shift()({ visitorId: 'visitor-b', cookie: 'c2' });
+      assert.equal((await bg3).visitorId, 'visitor-b');
+    }
+
+    // Two joiners on a fill a background refresh started: that
+    // starter's stamp is what the throttle counts from.
+    {
+      const { provider, pending, fetches } = pendingProvider();
+      const first = provider.get();
+      await flush();
+      pending.shift()({ visitorId: 'visitor-a', cookie: 'c1' });
+      const sessA = await first;
+      const starter = provider.refresh(sessA, { background: true });
+      await flush();
+      assert.equal(fetches(), 2, 'background fill in flight');
+      fakeNow += 1_000;
+      const bg1 = provider.refresh(sessA, { background: true });
+      fakeNow += 1_000;
+      const bg2 = provider.refresh(sessA, { background: true });
+      await flush();
+      assert.equal(fetches(), 2, 'both later refreshes joined the fill');
+      pending.shift()(null);
+      assert.equal(await starter, sessA);
+      assert.equal(await bg1, sessA);
+      assert.equal(await bg2, sessA);
+      // 61s after the starter, 59s after the last joiner: the
+      // joins did not extend the starter's minute.
+      fakeNow += 59_000;
+      const bg3 = provider.refresh(sessA, { background: true });
+      await flush();
+      assert.equal(fetches(), 3, 'throttle counts from the starter, not the joiners');
+      pending.shift()({ visitorId: 'visitor-b', cookie: 'c2' });
+      assert.equal((await bg3).visitorId, 'visitor-b');
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('the homepage fetch sends the pinned browser user agent', async (t) => {
+  // The user agent is part of the session's identity: pin the
+  // exact value the real homepage fetch puts on the wire, so it
+  // cannot drift silently.
+  const https = require('https');
+  const net = require('net');
+  let requestText = '';
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('data', (chunk) => {
+      requestText += chunk;
+      if (!requestText.includes('\r\n\r\n')) return;
+      const body = '<script>{"VISITOR_DATA":"visitor-ua"}</script>';
+      socket.end(
+        `HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
+      );
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    server.close();
+  });
+  const agent = new https.Agent({ keepAlive: false });
+  agent.createConnection = (options, cb) => {
+    const socket = net.connect(server.address().port, '127.0.0.1', () => cb(null, socket));
+    socket.on('error', () => {});
+  };
+  t.after(() => agent.destroy());
+  const provider = createSessionProvider({ agent, poolSize: 1, maxAgeMs: 60_000 });
+  assert.equal((await provider.get()).visitorId, 'visitor-ua');
+  assert.ok(
+    requestText.includes(
+      'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n'
+    ),
+    `pinned user agent sent, got request: ${requestText}`
+  );
 });

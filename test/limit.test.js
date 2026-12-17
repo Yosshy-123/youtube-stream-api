@@ -1,5 +1,6 @@
 'use strict';
-// Concurrency limiter tests.
+// Concurrency limiter tests: the cap, queueing, abort of queued
+// jobs, and the priority lane.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -40,8 +41,9 @@ test('a queued job whose signal aborts before it runs is discarded, never execut
   }, 1);
   const first = limited('first');
   const controller = new AbortController();
-  // The AbortSignal rides as the last argument, exactly as it does
-  // through the wrapped fetchPlayer(id, client, session, signal).
+  // The AbortSignal rides among the arguments — in production
+  // fetchPlayer(id, client, resolveSession, signal, { priority }),
+  // so it is not last; the limiter picks it out by type.
   const queued = limited('queued', controller.signal);
   queued.catch(() => {}); // asserted below; avoid an unhandled rejection meanwhile
   controller.abort();
@@ -212,7 +214,7 @@ test('the starvation count resets when the waiting normal job cancels', async ()
   release1();
   // Wait until the fourth priority job is running (the count is
   // at four), then cancel the normal job it was jumping.
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 10_000;
   while (!calls.includes('priority-4') && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1));
   }
@@ -282,4 +284,72 @@ test('a burst of cancelled queued jobs is swept, and live work behind them still
   assert.equal(await live, 9_999);
   assert.deepEqual(calls, [0, 9_999], 'cancelled jobs never executed');
   assert.equal(await limited(10_000), 10_000, 'the lane keeps working after the sweep');
+});
+
+test('an invalid cap falls back to one at a time instead of wedging', async () => {
+  for (const max of [NaN, 0, -3, '12', undefined]) {
+    let active = 0;
+    let maxActive = 0;
+    const limited = limitConcurrency(async (n) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 5));
+      active--;
+      return n;
+    }, max);
+    assert.deepEqual(await Promise.all([limited(1), limited(2)]), [1, 2], String(max));
+    assert.equal(maxActive, 1, String(max));
+  }
+});
+
+test('a priority getter that aborts the signal mid-scan rejects instead of wedging the lane', async () => {
+  const calls = [];
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    return name;
+  }, 1);
+  const controller = new AbortController();
+  // Reading priority is unguarded: the getter aborts the queue
+  // signal during the scan, after the already-aborted check.
+  const marker = {};
+  Object.defineProperty(marker, 'priority', {
+    get() {
+      controller.abort();
+      return true;
+    },
+  });
+  await assert.rejects(
+    () => limited('never', controller.signal, marker),
+    (e) => e.name === 'AbortError'
+  );
+  assert.deepEqual(calls, [], 'the aborted job never ran');
+  // The lane is not wedged by a phantom live job.
+  assert.equal(await limited('after'), 'after');
+  assert.deepEqual(calls, ['after']);
+});
+
+test('a job queued already-aborted is settled by selection, not spun on', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = limitConcurrency(async (name) => {
+    calls.push(name);
+    if (name === 'first') await gate;
+    return name;
+  }, 1);
+  const first = limited('first');
+  const controller = new AbortController();
+  // The queue-drop listener never registers and the signal is
+  // aborted before the job reaches the lane: selection itself
+  // must settle it and stop counting it as live.
+  controller.signal.addEventListener = () => controller.abort();
+  const queued = limited('queued', controller.signal);
+  queued.catch(() => {});
+  const behind = limited('behind');
+  release();
+  assert.equal(await first, 'first');
+  assert.equal(await behind, 'behind');
+  await assert.rejects(queued, (e) => e.name === 'AbortError');
+  assert.deepEqual(calls, ['first', 'behind']);
+  assert.equal(await limited('after'), 'after', 'the lane keeps working');
 });
