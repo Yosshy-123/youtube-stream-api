@@ -10,7 +10,7 @@ const { EventEmitter } = require('events');
 const net = require('net');
 const tls = require('tls');
 
-const { sleep } = require('../test-helpers/common');
+const { sleep, listen } = require('../test-helpers/common');
 const { rawProxy, connectOnce } = require('../test-helpers/agent');
 
 test('CONNECT Connection header decides proxy socket reuse', async (t) => {
@@ -165,7 +165,7 @@ test('a reused proxy socket that dies before any response byte is retried on a f
       }
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     for (const s of sockets) s.destroy();
     server.close();
@@ -309,7 +309,7 @@ test('extra bytes on an idle pooled proxy socket destroy it instead of answering
   assert.ok(first.e.message.includes('proxy CONNECT failed: 502'));
   assert.equal(state.connections, 1);
   serverSocket.write('junk-that-is-not-a-connect-answer');
-  await sleep(250); // let the junk reach the pooled socket
+  await sleep(500); // let the junk reach the pooled socket
   const second = await connectOnce(agent);
   assert.ok(second.e.message.includes('proxy CONNECT failed: 502'), 'the fresh socket answers');
   assert.equal(state.requests, 2);
@@ -474,7 +474,7 @@ test('TLS options from the caller are forwarded to the tunnelled handshake', asy
     socket.on('error', () => {});
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const sock of proxySockets) sock.destroy();
     proxy.close();

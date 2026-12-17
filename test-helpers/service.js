@@ -46,7 +46,7 @@ const makeService = (fetchPlayer, extra = {}) =>
     session: makeSession(),
     retryDelaysMs: [0, 0], // no real backoff in tests
     refusalCooldownMs: 0,
-    negativeCacheMs: 15_000,
+    failureCacheMs: 15_000,
     goneCacheMs: 60_000,
     bodyCacheTtlMs: 60_000, // matches the harness source cache (production: cacheTtlMs)
     ...extra,
@@ -69,7 +69,7 @@ const okBothData = (clientName, expiresInSeconds = 21540) => ({
   },
 });
 
-// Seed a video whose IOS copy stays cached while the VR and
+// Seed a video whose IOS copy stays cached while the ANDROID_VR and
 // VISIONOS failure records lapse, so a later round can arm the
 // cooldown provisionally (both primaries refuse fresh) and then
 // succeed from the cached IOS copy alone.
@@ -97,7 +97,7 @@ const makeCooldownFreshnessService = ({ retryDelaysMs = [0, 0], refreshTo = 'v1'
         if (name === 'VISIONOS') {
           return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
         }
-        return okBothData(name, 0.05); // sub-second lifetime: a failed fetch, failure-recorded (50ms), no success cached
+        return okBothData(name, 0.15); // sub-second lifetime: a failed fetch, failure-recorded (150ms), no success cached
       }
       if (sess?.visitorId === 'v2') return okBothData(name);
       state.refusePrimaries++;
@@ -107,7 +107,7 @@ const makeCooldownFreshnessService = ({ retryDelaysMs = [0, 0], refreshTo = 'v1'
       session,
       retryDelaysMs,
       refusalCooldownMs: 60_000,
-      negativeCacheMs: 50,
+      failureCacheMs: 150,
     }
   );
   return { svc, state };

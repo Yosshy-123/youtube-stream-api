@@ -5,7 +5,7 @@
 //
 // Adaptive formats are merged across sources (service.js passes them
 // in priority order): the track-complete source first (VISIONOS, or
-// IOS when VISIONOS failed), ANDROID_VR last. VR is the only source
+// IOS when VISIONOS failed), ANDROID_VR last. ANDROID_VR is the only source
 // of surround audio (itag 256/258), so the union — not any single
 // response — is the full format set. When sources carry the same
 // format identity, the higher-priority source's copy wins.
@@ -13,7 +13,6 @@
 const { isWellFormedHostname } = require('./hostname');
 const { isNumericText } = require('./numeric');
 const { MAX_STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
-
 
 // Numeric fields arrive as strings; "0" is a real value and stays 0,
 // only a missing or unparseable value becomes null. Every numeric
@@ -57,7 +56,7 @@ const str = (v, maxLength = Infinity) =>
 // (never truncated), and a format whose URL is over-long or not a
 // usable https URL (isUsableUrl below) is not a usable format.
 // There is no host allowlist beyond rejecting non-public
-// destinations: the producer client's URLs redirect, and pinning
+// destinations: the IOS_PRODUCER client's URLs redirect, and pinning
 // hosts would break legitimate redirect targets.
 const MAX_TITLE_LENGTH = 1_000;
 const MAX_URL_LENGTH = 8_192;
@@ -646,7 +645,7 @@ const adaptiveFormats = (data) =>
 const hasUsableStreams = (data) => adaptiveFormats(data).some(isUsableFormat);
 
 // One source carries both groups. service.js requires this of the
-// track-complete source and of VR separately before a payload counts
+// track-complete source and of ANDROID_VR separately before a payload counts
 // as complete: a video-only source merged with an audio-only source
 // fills both payload groups without either source being whole.
 const hasVideoAndAudio = (data) => {

@@ -3,6 +3,11 @@
 // requirement and its Dependabot exemption, and log sanitizing.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { childEnv } = require('../test-helpers/common');
 const {
   parseSemver,
   compareSemver,
@@ -127,11 +132,7 @@ test('unverified strings cannot inject a workflow command into the log', () => {
   assert.equal(sanitizeForLog('plain\ttext'), 'plain text');
   // End to end: the CLI prints the hostile head version escaped,
   // on one line, and still fails the check.
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-hostile-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-hostile-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -140,6 +141,8 @@ test('unverified strings cannot inject a workflow command into the log', () => {
     const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
     const result = spawnSync(process.execPath, [script, base, head, 'someone'], {
       encoding: 'utf8',
+      env: childEnv(),
+      timeout: 10_000,
     });
     assert.equal(result.status, 1);
     assert.ok(!/^::/m.test(result.stdout + result.stderr), result.stdout + result.stderr);
@@ -181,11 +184,7 @@ test('Dependabot exemption survives a maintainer branch update only for workflow
 });
 
 test('the CLI fails closed with a readable message on malformed input', () => {
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -194,6 +193,8 @@ test('the CLI fails closed with a readable message on malformed input', () => {
     const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
     const bad = spawnSync(process.execPath, [script, base, head, 'someone'], {
       encoding: 'utf8',
+      env: childEnv(),
+      timeout: 10_000,
     });
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /version check failed/);
@@ -202,6 +203,8 @@ test('the CLI fails closed with a readable message on malformed input', () => {
     fs.writeFileSync(head, '{"version":"1.2.0"}');
     const good = spawnSync(process.execPath, [script, base, head, 'someone'], {
       encoding: 'utf8',
+      env: childEnv(),
+      timeout: 10_000,
     });
     assert.equal(good.status, 0);
     assert.match(good.stdout, /version raised/);
@@ -247,11 +250,7 @@ test('changed paths are normalized before the .github/ exemption is judged', () 
 });
 
 test('the CLI tolerates a UTF-8 BOM in package.json and the changed-file list', () => {
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-bom-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-bom-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -263,7 +262,7 @@ test('the CLI tolerates a UTF-8 BOM in package.json and the changed-file list', 
     const result = spawnSync(
       process.execPath,
       [script, base, head, 'dependabot[bot]', 'maintainer', changed],
-      { encoding: 'utf8' }
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
     );
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Dependabot/);
@@ -284,11 +283,7 @@ test('an empty changed-files argument is not an absent one', () => {
   // an empty string (an unset shell variable, say): it names no
   // file, and the CLI fails closed instead of taking the
   // sender fallback the caller did not ask for.
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-empty-arg-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-empty-arg-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -298,13 +293,13 @@ test('an empty changed-files argument is not an absent one', () => {
     const absent = spawnSync(
       process.execPath,
       [script, base, head, 'dependabot[bot]', 'dependabot[bot]'],
-      { encoding: 'utf8' }
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
     );
     assert.equal(absent.status, 0, absent.stderr);
     const empty = spawnSync(
       process.execPath,
       [script, base, head, 'dependabot[bot]', 'dependabot[bot]', ''],
-      { encoding: 'utf8' }
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
     );
     assert.equal(empty.status, 1);
     assert.match(empty.stderr, /version check failed/);

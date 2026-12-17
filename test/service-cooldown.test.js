@@ -25,7 +25,7 @@ test('failure cache window is measured from the failure moment, not the round en
       if (name === 'ANDROID_VR') await sleep(300); // round ends ~300ms after VISIONOS failed
       return okBothData(name);
     },
-    { negativeCacheMs: 400, goneCacheMs: 400 }
+    { failureCacheMs: 400, goneCacheMs: 400 }
   );
   await svc.getStreams('ABCDEFGHIJK');
   assert.equal(counts.VISIONOS, 1);
@@ -59,7 +59,7 @@ test('the Retry-After floor stands even when an adaptive success clears the plai
       if (sess?.visitorId === 'v1') return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
       return okBothData(name);
     },
-    { session, refusalCooldownMs: 100, negativeCacheMs: 10_000, goneCacheMs: 10_000 }
+    { session, refusalCooldownMs: 100, failureCacheMs: 10_000, goneCacheMs: 10_000 }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
   assert.equal(first.payload.streams.video[0].itag, 137, 'IOS answered');
@@ -84,7 +84,7 @@ test('cooldown boundary: retries suppressed inside the window, restored after it
       }
       return okBothData(client.context.clientName);
     },
-    { session, refusalCooldownMs: 250, negativeCacheMs: 10_000, goneCacheMs: 10_000 }
+    { session, refusalCooldownMs: 250, failureCacheMs: 10_000, goneCacheMs: 10_000 }
   );
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   const afterArm = refreshes;
@@ -115,7 +115,7 @@ test('a round that started before a success does not re-arm the cooldown', async
       if (sess?.visitorId === 'v1') return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
       return okBothData(name);
     },
-    { session, refusalCooldownMs: 10_000, negativeCacheMs: 10_000, goneCacheMs: 10_000 }
+    { session, refusalCooldownMs: 10_000, failureCacheMs: 10_000, goneCacheMs: 10_000 }
   );
   const roundA = svc.getStreams('ABCDEFGHIJK');
   roundA.catch(() => {});
@@ -153,7 +153,7 @@ test('a success in the same millisecond the round started still makes its tally 
       if (sess?.visitorId === 'v1') return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
       return okBothData(name);
     },
-    { session, refusalCooldownMs: 10_000, negativeCacheMs: 10_000, goneCacheMs: 10_000 }
+    { session, refusalCooldownMs: 10_000, failureCacheMs: 10_000, goneCacheMs: 10_000 }
   );
   const realNow = Date.now;
   const frozen = realNow();
@@ -357,16 +357,65 @@ test('a partial-cache token never revives after its generation record is evicted
   const first = await svc.getStreams(idOf(0));
   assert.equal(first.complete, false);
   assert.equal(svc.isPartialCacheCurrent(first.partialToken), true);
-  // 1000 more partial videos push the first video's generation
-  // record out of the capped map.
+  // 1000 more stored partial bodies push the first video's
+  // generation record out of the capped map. Reading each
+  // token is the store-time issuance app.js performs.
   let last = null;
-  for (let i = 1; i <= 1_000; i++) last = await svc.getStreams(idOf(i));
+  for (let i = 1; i <= 1_000; i++) {
+    last = await svc.getStreams(idOf(i));
+    void last.partialToken;
+  }
   assert.equal(
     svc.isPartialCacheCurrent(first.partialToken),
     false,
     'evicted generation does not match again'
   );
   assert.equal(svc.isPartialCacheCurrent(last.partialToken), true, 'newest token still current');
+});
+
+test('an unstored partial body issues no token and evicts no generation record', async () => {
+  const session = {
+    get: async () => sessionOf('v1'),
+    refresh: async () => sessionOf('v1'),
+  };
+  const svc = makeService(
+    async (id, client) => {
+      const name = client.context.clientName;
+      if (name === 'ANDROID_VR') return okData(name);
+      return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
+    },
+    { session }
+  );
+  const idOf = (i) => String(i).padStart(11, '0');
+  // Fill the generation map to its cap with stored bodies.
+  const first = await svc.getStreams(idOf(0));
+  void first.partialToken;
+  let second = null;
+  for (let i = 1; i < 1_000; i++) {
+    const result = await svc.getStreams(idOf(i));
+    void result.partialToken;
+    if (i === 1) second = result;
+  }
+  // A partial payload whose token is never read (its body is
+  // never stored) creates no record and evicts nothing.
+  const unstored = await svc.getStreams(idOf(1_000));
+  assert.equal(unstored.complete, false);
+  assert.equal(
+    svc.isPartialCacheCurrent(first.partialToken),
+    true,
+    'unstored body evicted no generation record'
+  );
+  // Reading the token is the issuance: only now does the new
+  // record push the oldest untouched record out. (The currency
+  // check above touched the first record, so the second is
+  // the one evicted.)
+  void unstored.partialToken;
+  assert.equal(svc.isPartialCacheCurrent(unstored.partialToken), true);
+  assert.equal(
+    svc.isPartialCacheCurrent(second.partialToken),
+    false,
+    'issuance at store time evicts the oldest record'
+  );
 });
 
 test('a session exception during the refusal retry ends the round, no fallback spent', async () => {
@@ -388,7 +437,7 @@ test('a session exception during the refusal retry ends the round, no fallback s
   assert.deepEqual(
     called.sort(),
     ['ANDROID_VR', 'VISIONOS'],
-    'neither IOS nor the producer is fetched after the retry session fails'
+    'neither IOS nor the IOS_PRODUCER is fetched after the retry session fails'
   );
 });
 
@@ -565,7 +614,7 @@ test('a partial set mixing a recorded failure with an unrecorded one gets no bod
         iosFetches++;
         // IOS's copy lives 1s (the shortest stated lifetime that
         // is not already expired), so a later round must re-ask
-        // it while VR's copy and the VISIONOS failure record are
+        // it while ANDROID_VR's copy and the VISIONOS failure record are
         // still live.
         return okBothData(name, 1);
       }
@@ -574,9 +623,9 @@ test('a partial set mixing a recorded failure with an unrecorded one gets no bod
     { session }
   );
   const seed = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(seed.complete, true, 'seed round completes via IOS + VR');
+  assert.equal(seed.complete, true, 'seed round completes via IOS + ANDROID_VR');
   sessionDown = true;
-  // Two seconds on, the IOS source cache has lapsed; VR's cache
+  // Two seconds on, the IOS source cache has lapsed; ANDROID_VR's cache
   // and the VISIONOS failure record live on.
   const realNow = Date.now;
   Date.now = () => realNow() + 2_000;
@@ -589,13 +638,13 @@ test('a partial set mixing a recorded failure with an unrecorded one gets no bod
   assert.equal(partial.complete, false);
   assert.equal(partial.bodyCacheUntil, null, 'no body-cache deadline for the mixed partial set');
   assert.equal(iosFetches, 1, 'IOS failed at session resolution, before any fetch');
-  assert.ok(partial.payload.streams.video.length > 0, 'VR still answers');
+  assert.ok(partial.payload.streams.video.length > 0, 'ANDROID_VR still answers');
 });
 
 test('a cache-only success does not clear the refusal cooldown', async () => {
   const { svc, state } = makeCooldownFreshnessService();
   await svc.getStreams('ABCDEFGHIJK'); // seed the IOS copy
-  await sleep(80); // VR/VISIONOS failure records lapse; IOS copy lives on
+  await sleep(250); // ANDROID_VR/VISIONOS failure records lapse; IOS copy lives on
   state.mode = 'refuse';
   const iosFetchesBefore = state.iosFetches;
   // Both primaries refuse fresh (provisional cooldown, this round
@@ -614,7 +663,7 @@ test('a cache-only success does not clear the refusal cooldown', async () => {
 test('another round fresh success during an exempt cache-only round clears the cooldown', async () => {
   const { svc, state } = makeCooldownFreshnessService({ retryDelaysMs: [250, 250] });
   await svc.getStreams('ABCDEFGHIJK');
-  await sleep(80);
+  await sleep(250); // failure records lapse; IOS copy lives on
   state.mode = 'refuse';
   const round = svc.getStreams('ABCDEFGHIJK');
   await waitFor(() => state.refusePrimaries === 2, 'primaries to refuse and arm the cooldown');
@@ -633,7 +682,7 @@ test('another round fresh success during an exempt cache-only round clears the c
 test('an exempt round own fresh success clears the cooldown', async () => {
   const { svc, state } = makeCooldownFreshnessService({ refreshTo: 'v2' });
   await svc.getStreams('ABCDEFGHIJK');
-  await sleep(80);
+  await sleep(250); // failure records lapse; IOS copy lives on
   state.mode = 'refuse';
   // Primaries refuse on v1, the session-refresh retry succeeds
   // fresh on v2: the exempt round itself proves recovery.
@@ -687,7 +736,7 @@ test('abort landing before the retry backoff sleep starts stops the round withou
 });
 
 test('re-inserting an already-expired failure evicts no live failure entry', async () => {
-  // A round whose VISIONOS failure window lapses while VR is
+  // A round whose VISIONOS failure window lapses while ANDROID_VR is
   // still fetching, and whose failure entry is evicted meanwhile
   // by a full failure cache: the round-end re-insertion carries
   // an already-expired window and must be swept, not push the
@@ -712,10 +761,10 @@ test('re-inserting an already-expired failure evicts no live failure entry', asy
       }
       return { playabilityStatus: { status: 'ERROR', reason: 'gone' } };
     },
-    { negativeCacheMs: 50, goneCacheMs: 60_000, retryDelaysMs: [] }
+    { failureCacheMs: 50, goneCacheMs: 60_000, retryDelaysMs: [] }
   );
   const target = svc.getStreams('ABCDEFGHIJK');
-  await waitFor(() => vrEntered, 'target VR fetch to be in flight');
+  await waitFor(() => vrEntered, 'target ANDROID_VR fetch to be in flight');
   // 500 gone videos fill the 1000-entry failure cache with live
   // 60s entries, evicting the target's 50ms failure entry.
   const idOf = (i) => String(i).padStart(11, '0');
@@ -724,7 +773,7 @@ test('re-inserting an already-expired failure evicts no live failure entry', asy
   }
   await sleep(80); // the target failure window has lapsed
   releaseVr();
-  const result = await target; // IOS + VR answer; VISIONOS failure re-recorded, already expired
+  const result = await target; // IOS + ANDROID_VR answer; VISIONOS failure re-recorded, already expired
   assert.equal(result.complete, true);
   await sleep(10); // let the background session replacement settle
   const fillerFetches = fetchesById.get(idOf(0));

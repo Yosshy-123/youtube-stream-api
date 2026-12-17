@@ -8,14 +8,29 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { childEnv } = require('../test-helpers/common');
 const {
   collect,
   collectYaml,
   checkFile,
+  checkFiles,
   checkTestFloor,
+  checkTreeGuards,
   validateYaml,
   sanitizeForLog,
 } = require('../scripts/check-syntax');
+
+const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
+
+// Run the CLI as CI does, bounded and with a listed
+// environment, so a hung or environment-sensitive run fails
+// as itself.
+const runCli = (dir) =>
+  spawnSync(process.execPath, [script, dir], {
+    encoding: 'utf8',
+    env: childEnv(),
+    timeout: 10_000,
+  });
 
 function tempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -77,8 +92,7 @@ test('an unreadable or missing directory is a readable error, not a stack trace'
   const missing = path.join(dir, 'no-such-dir');
   assert.throws(() => collect(missing), /cannot read directory/);
 
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const result = spawnSync(process.execPath, [script, missing], { encoding: 'utf8' });
+  const result = runCli(missing);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /cannot read directory/);
   assert.doesNotMatch(result.stderr, /at Object|node:internal/);
@@ -144,13 +158,12 @@ test('the CLI checks YAML under .github/ and reports both counts', (t) => {
   write(dir, 'elsewhere.yml', 'not: [valid\n');
   assert.equal(collectYaml(dir).length, 2);
 
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const good = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const good = runCli(dir);
   assert.equal(good.status, 0, good.stderr);
   assert.match(good.stdout, /1 JavaScript files and 2 YAML files OK/);
 
   write(dir, '.github/workflows/ci.yml', 'name: CI\non:\n\tpush:\njobs:\n');
-  const bad = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const bad = runCli(dir);
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /tab character/);
   assert.doesNotMatch(bad.stderr, /at Object|node:internal/);
@@ -184,8 +197,7 @@ test('the CLI enforces the test floor on a tree carrying package.json', (t) => {
   const dir = tempDir(t, 'check-syntax-floor-cli-');
   write(dir, 'package.json', '{"name":"x","version":"1.0.0"}');
   write(dir, 'a.js', 'const x = 1;\n');
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const result = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const result = runCli(dir);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /test suite below its floor/);
 });
@@ -201,8 +213,7 @@ test('unverified strings cannot inject a workflow command into the syntax-check 
     '.github/workflows/ci.yml',
     'name: CI\non:\n  push:\njobs:\n"::error::pwned":\n"::error::pwned":\n'
   );
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const result = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const result = runCli(dir);
   assert.equal(result.status, 1);
   assert.ok(!/^::error::pwned/m.test(result.stderr), result.stderr);
 });
@@ -344,13 +355,12 @@ test('a tree aliased as workflows is judged by the workflow required keys', (t) 
     .sort();
   assert.deepEqual(found, ['.github/shared/ci.yml', '.github/workflows/ci.yml']);
 
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const good = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const good = runCli(dir);
   assert.equal(good.status, 0, good.stderr);
   // Without jobs: the shared spelling alone requires nothing,
   // so only the workflows alias can catch this.
   write(dir, '.github/shared/ci.yml', 'name: CI\non:\n  push:\n');
-  const bad = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const bad = runCli(dir);
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /missing top-level key "jobs:"/);
 });
@@ -370,12 +380,11 @@ test('a UTF-8 BOM is tolerated in package.json type lookup and YAML files', (t) 
   write(yamlDir, 'a.js', 'const x = 1;\n');
   write(yamlDir, '.github/workflows/ci.yml', '\uFEFFname: CI\non:\n  push:\njobs:\n  test:\n');
   write(yamlDir, '.github/dependabot.yml', '\uFEFFversion: 2\nupdates: []\n');
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const good = spawnSync(process.execPath, [script, yamlDir], { encoding: 'utf8' });
+  const good = runCli(yamlDir);
   assert.equal(good.status, 0, good.stderr);
   assert.match(good.stdout, /1 JavaScript files and 2 YAML files OK/);
   write(yamlDir, '.github/workflows/ci.yml', '\uFEFF\uFEFFname: CI\non:\n  push:\njobs:\n  test:\n');
-  const bad = spawnSync(process.execPath, [script, yamlDir], { encoding: 'utf8' });
+  const bad = runCli(yamlDir);
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /missing top-level key "name:"/);
 });
@@ -712,8 +721,7 @@ test('a .github resolving outside the root fails closed, not as zero YAML files'
   // The workflows exist but are not tree content; passing with
   // "0 YAML files OK" would leave them unchecked.
   assert.throws(() => collectYaml(dir), /resolves outside the checked root/);
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const result = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const result = runCli(dir);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /resolves outside the checked root/);
 
@@ -768,12 +776,11 @@ test('YAML classification is relative to .github/, not the root spelling', (t) =
     '.github/shared/ci.yml',
     '.github/workflows/ci.yml',
   ]);
-  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
-  const good = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const good = runCli(dir);
   assert.equal(good.status, 0, good.stderr);
   // The workflows alias still requires the workflow keys.
   write(dir, '.github/shared/ci.yml', 'name: CI\non:\n  push:\n');
-  const bad = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  const bad = runCli(dir);
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /missing top-level key "jobs:"/);
 });
@@ -819,4 +826,100 @@ test('quoted YAML keys decode escapes before duplicate and required-key checks',
   // A required key spelled with an escape still counts.
   validateYaml('"\\u006eame": CI\non:\n  push:\njobs:\n  test:\n', workflow);
   validateYaml("'name': CI\non:\n  push:\njobs:\n  test:\n", workflow);
+});
+
+test('a package tree carrying node_modules, .gitmodules or a symlink is refused', (t) => {
+  const packageTree = (prefix) => {
+    const dir = tempDir(t, prefix);
+    write(dir, 'package.json', '{"version":"1.0.0"}');
+    write(dir, 'a.js', 'const x = 1;\n');
+    // Enough test files and tests to clear the floor, so the
+    // guard under test is the only thing that can fail the run.
+    for (let i = 0; i < 20; i++) {
+      write(dir, `test/t${i}.test.js`, "test('x', () => {});\n".repeat(23));
+    }
+    return dir;
+  };
+
+  for (const [prefix, plant, pattern] of [
+    [
+      'check-syntax-guard-nm-',
+      (dir) => write(dir, 'node_modules/evil.js', 'const = ;\n'),
+      /node_modules is present/,
+    ],
+    [
+      'check-syntax-guard-nested-nm-',
+      (dir) => write(dir, 'sub/node_modules/evil.js', 'const = ;\n'),
+      /sub\/node_modules is present/,
+    ],
+    [
+      'check-syntax-guard-gitmodules-',
+      (dir) => write(dir, '.gitmodules', '[submodule "x"]\n'),
+      /\.gitmodules is present/,
+    ],
+  ]) {
+    const dir = packageTree(prefix);
+    plant(dir);
+    assert.throws(() => checkTreeGuards(dir), pattern);
+    const result = runCli(dir);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, pattern);
+  }
+
+  // A symlink anywhere in the tree is refused, even one
+  // pointing at a file inside the tree.
+  const linked = packageTree('check-syntax-guard-link-');
+  if (trySymlink(t, path.join(linked, 'a.js'), path.join(linked, 'link.js'), 'file')) {
+    assert.throws(() => checkTreeGuards(linked), /link\.js is a symlink/);
+    const result = runCli(linked);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /link\.js is a symlink/);
+  }
+
+  // A .git directory is git's own and is not entered: hooks
+  // and links inside it are not repository content.
+  const withGit = packageTree('check-syntax-guard-git-');
+  write(withGit, '.git/hooks/pre-commit', '#!/bin/sh\n');
+  checkTreeGuards(withGit);
+  const ok = runCli(withGit);
+  assert.equal(ok.status, 0, ok.stderr);
+});
+
+test('a broken-symlink or directory package.json does not switch the floor off', (t) => {
+
+  const broken = tempDir(t, 'check-syntax-broken-pkg-');
+  write(broken, 'a.js', 'const x = 1;\n');
+  if (trySymlink(t, path.join(broken, 'missing.json'), path.join(broken, 'package.json'), 'file')) {
+    const result = runCli(broken);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /package\.json is a symlink/);
+  }
+
+  const asDir = tempDir(t, 'check-syntax-dir-pkg-');
+  write(asDir, 'a.js', 'const x = 1;\n');
+  fs.mkdirSync(path.join(asDir, 'package.json'));
+  const result = runCli(asDir);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /test suite below its floor/);
+
+  // The type lookup for an upper-case .JS fails loudly on the
+  // same shapes instead of reading them as "no package.json".
+  const upper = tempDir(t, 'check-syntax-upper-pkg-');
+  fs.mkdirSync(path.join(upper, 'package.json'));
+  const file = write(upper, 'a.JS', 'const x = 1;\n');
+  assert.throws(() => checkFile(file), /cannot parse .*package\.json/);
+});
+
+test('checkFiles checks in parallel and reports the first failure in file order', async (t) => {
+  const dir = tempDir(t, 'check-syntax-parallel-');
+  const good = write(dir, 'good.js', 'const x = 1;\n');
+  const alsoGood = write(dir, 'also-good.js', 'const y = 2;\n');
+  await checkFiles([good, alsoGood]);
+  await checkFiles([]);
+  const badFirst = write(dir, 'bad-first.js', 'const = ;\n');
+  const badSecond = write(dir, 'bad-second.js', 'const = ;\n');
+  await assert.rejects(
+    () => checkFiles([good, badFirst, badSecond]),
+    /syntax check failed: .*bad-first\.js/
+  );
 });

@@ -8,13 +8,12 @@ const zlib = require('zlib');
 const { createHandler } = require('../src/app');
 const { httpError } = require('../src/errors');
 const { EventEmitter } = require('events');
-const http = require('http');
 
-const { sleep } = require('../test-helpers/common');
-const { mockRes, bodyCacheFields, okService } = require('../test-helpers/app');
+const { sleep, waitFor, waitForImmediate, raceTimeout } = require('../test-helpers/common');
+const { mockRes, bodyCacheFields, payloadService } = require('../test-helpers/app');
 
 test('unknown path -> 404 JSON error', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res = mockRes();
   await handle({ method: 'GET', url: '/nope?id=ABCDEFGHIJK', headers: {} }, res);
   assert.equal(res.code, 404);
@@ -22,7 +21,7 @@ test('unknown path -> 404 JSON error', async () => {
 });
 
 test('missing id -> 400, malformed id -> 400', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res1 = mockRes();
   await handle({ method: 'GET', url: '/api/stream', headers: {} }, res1);
   assert.equal(res1.code, 400);
@@ -32,7 +31,7 @@ test('missing id -> 400, malformed id -> 400', async () => {
 });
 
 test('happy path -> 200 with X-Cache and content type', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res);
   assert.equal(res.code, 200);
@@ -81,7 +80,7 @@ test('service errors propagate their status code', async () => {
 });
 
 test('non-GET method -> 405', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res = mockRes();
   await handle({ method: 'POST', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res);
   assert.equal(res.code, 405);
@@ -224,18 +223,16 @@ test('client disconnect aborts the signal handed to the service', async () => {
   res.end = () => {};
   const pending = handle(req, res);
   pending.catch(() => {});
-  const deadline = Date.now() + 10_000;
-  while (!seenSignal && Date.now() < deadline) await sleep(5);
+  await waitFor(() => seenSignal, 'the service to receive an AbortSignal');
   assert.ok(seenSignal instanceof AbortSignal, 'service receives an AbortSignal');
   assert.equal(seenSignal.aborted, false);
   req.emit('aborted');
   req.emit('close');
   req.socket.emit('close');
   res.emit('close');
-  const abortDeadline = Date.now() + 10_000;
-  while (!seenSignal.aborted && Date.now() < abortDeadline) await sleep(5);
+  await waitFor(() => seenSignal.aborted, 'the disconnect to propagate to the upstream round');
   assert.equal(seenSignal.aborted, true, 'disconnect propagates to the upstream round');
-  await Promise.race([pending, new Promise((r) => setTimeout(r, 1_000))]);
+  await raceTimeout(pending, 1_000, undefined);
 });
 
 test('gzip q-value with spaces is honored and internal errors are generic', async () => {
@@ -367,10 +364,7 @@ test('a gzipped form landing after a plain-first store joins the byte charge', a
         headers: { 'accept-encoding': 'gzip' },
       };
       const waitForGzipStart = async () => {
-        const deadline = Date.now() + 10_000;
-        while (!releaseGzip && Date.now() < deadline) {
-          await new Promise((r) => setImmediate(r));
-        }
+        await waitForImmediate(() => releaseGzip, 'the gzip to start and be held');
         assert.ok(releaseGzip, 'compression started');
       };
       const first = gzipFirst ? handle(gzipReq, gzipRes) : handle(plainReq, plainRes);

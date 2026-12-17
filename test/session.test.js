@@ -4,6 +4,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { listen, waitFor, waitForImmediate } = require('../test-helpers/common');
 const { createSessionProvider } = require('../src/session');
 const https = require('https');
 const net = require('net');
@@ -36,19 +37,14 @@ test('refresh replaces only the refused session', async () => {
 test('a stale session is served while its replacement is fetched in the background', async () => {
   const provider = createSessionProvider({ agent: null, poolSize: 1, maxAgeMs: 5, fetchImpl: stubFetch() });
   assert.equal((await provider.get()).visitorId, 's1');
-  const staleDeadline = Date.now() + 10_000;
-  while (Date.now() < staleDeadline) {
-    // wait until the slot is stale, then the stale value is served
-    // while its replacement is fetched in the background
-    await new Promise((r) => setTimeout(r, 5));
-    if ((await provider.get()).visitorId === 's1') break;
-  }
-  const deadline = Date.now() + 10_000;
+  // Poll: once the slot is stale, get() serves the stale
+  // value while its replacement is fetched in the background,
+  // and a later get() serves the replacement.
   let current = 's1';
-  while (current !== 's2' && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
+  await waitFor(async () => {
     current = (await provider.get()).visitorId;
-  }
+    return current === 's2';
+  }, 'the replacement session to land');
   assert.equal(current, 's2'); // replacement landed
 });
 
@@ -155,7 +151,7 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       );
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   try {
     const agent = new https.Agent({ keepAlive: false });
     agent.createConnection = (options, cb) => {
@@ -169,8 +165,7 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       capped.get().then((v) => {
         outcome = v;
       });
-      const deadline = Date.now() + 10_000;
-      while (!sawRequest && Date.now() < deadline) await new Promise((r) => setImmediate(r));
+      await waitForImmediate(() => sawRequest, 'the homepage fetch to reach the stub');
       assert.equal(sawRequest, true, 'homepage fetch reached the stub');
       // Let the response headers land before ticking.
       for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
@@ -178,10 +173,7 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
       assert.equal(outcome, 'still-pending', 'no failure before the 15s total cap');
       mock.timers.tick(1);
-      const settleDeadline = Date.now() + 10_000;
-      while (outcome === 'still-pending' && Date.now() < settleDeadline) {
-        await new Promise((r) => setImmediate(r));
-      }
+      await waitForImmediate(() => outcome !== 'still-pending', 'the capped fetch to settle');
       assert.equal(outcome, null, 'stalled homepage fetch yields null at the 15s cap');
     } finally {
       mock.timers.reset();
@@ -205,7 +197,7 @@ test('the real homepage fetch: visitor token and cookies, gzip, and failure shap
       socket.on('error', () => {});
       socket.once('data', () => respond(socket));
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const s of sockets) s.destroy();
       server.close();
@@ -350,10 +342,7 @@ test('the real homepage fetch: visitor token and cookies, gzip, and failure shap
     // No terminating chunk: the socket stays open.
   });
   assert.equal(corruptOpen, null);
-  const endDeadline = Date.now() + 10_000;
-  while (!serverSawEnd && Date.now() < endDeadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  await waitFor(() => serverSawEnd, 'the stub server to see the socket end');
   assert.equal(serverSawEnd, true, 'corrupt gzip tears the request socket down');
 
   // A 101 Switching Protocols answer: Node delivers it as an
@@ -372,10 +361,7 @@ test('the real homepage fetch: visitor token and cookies, gzip, and failure shap
     // Hold the socket open, as an upgraded connection would.
   });
   assert.equal(upgraded, null, 'a 101 homepage answer is a failed fetch');
-  const closeDeadline = Date.now() + 10_000;
-  while (!upgradeSocketClosed && Date.now() < closeDeadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  await waitFor(() => upgradeSocketClosed, 'the upgrade socket to close');
   assert.equal(upgradeSocketClosed, true, 'the upgraded socket is destroyed');
 });
 
@@ -544,7 +530,7 @@ test('an over-long visitor id is a failed fetch; a token split across chunks is 
       socket.on('error', () => {});
       socket.once('data', () => respond(socket));
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const s of sockets) s.destroy();
       server.close();

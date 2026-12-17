@@ -10,20 +10,24 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
-const { request, freePort } = require('../test-helpers/common');
+const { request, freePort, waitFor } = require('../test-helpers/common');
+const { refusingProxy } = require('../test-helpers/agent');
 
 test('server.js also boots in-process and logs its listening port', async (t) => {
   // The spawned boots in server.test.js cannot contribute coverage
   // for the listen callback, so boot once in-process. The test
   // points the boot warmup at a stub proxy that refuses CONNECT,
   // so it fails fast and never touches the real network; it also
-  // owns the process.env/console changes below, restored after.
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  // owns the process.env/console/signal-listener changes below,
+  // restored after -- including on failure, so a broken boot
+  // cannot leak a listening server or handlers into the runner.
+  const { proxy } = await refusingProxy(t);
 
-  const savedEnv = { ...process.env };
+  const envKeys = ['PORT', 'HTTPS_PROXY', 'POT_PROVIDER_URL', 'CACHE_TTL_MS'];
+  const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
+  const savedSignalListeners = new Map(
+    ['SIGTERM', 'SIGINT'].map((signal) => [signal, process.listeners(signal)])
+  );
   const logs = [];
   const originalLog = console.log;
   const port = await freePort();
@@ -37,10 +41,10 @@ test('server.js also boots in-process and logs its listening port', async (t) =>
     require('../server.js');
     // server.js exports nothing; find its http.Server among the
     // active handles so the test can close it afterwards.
-    const deadline = Date.now() + 10_000;
-    while (!logs.some((l) => l.includes(`listening on :${port}`)) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await waitFor(
+      () => logs.some((l) => l.includes(`listening on :${port}`)),
+      'the listening log line'
+    );
     assert.ok(
       logs.some((l) => l.includes(`youtube-stream-api listening on :${port}`)),
       `listen callback logged, got: ${logs.join(' | ')}`
@@ -75,10 +79,30 @@ test('server.js also boots in-process and logs its listening port', async (t) =>
     assert.equal(stillServing.status, 404, 'still serving after the post-listen error');
   } finally {
     console.log = originalLog;
-    process.env = savedEnv;
-    if (server) {
-      server.closeAllConnections?.();
-      await new Promise((r) => server.close(r));
+    // Restore only the keys this test set, deleting ones that
+    // were absent: replacing process.env wholesale would drop
+    // anything the runner set in between and break identity
+    // for code holding the original object.
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    for (const [signal, before] of savedSignalListeners) {
+      for (const listener of process.listeners(signal)) {
+        if (!before.includes(listener)) process.removeListener(signal, listener);
+      }
+    }
+    // Close the booted server even when an assertion above
+    // failed before it was captured: any other HTTP server
+    // among the handles is the boot's, listening or not yet.
+    const booted =
+      server ??
+      process
+        ._getActiveHandles()
+        .find((h) => h instanceof http.Server && h !== proxy);
+    if (booted) {
+      booted.closeAllConnections?.();
+      await new Promise((r) => booted.close(r));
     }
   }
 });

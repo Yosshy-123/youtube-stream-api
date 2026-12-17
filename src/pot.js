@@ -2,8 +2,9 @@
 // Optional PO (Proof-of-Origin) token provider. When POT_PROVIDER_URL
 // points at a bgutil-ytdlp-pot-provider server (the yt-dlp ecosystem's
 // BotGuard token minter), tokens bound to the current visitor session
-// are minted, cached per binding until shortly before expiry, and
-// attached to player requests.
+// are minted, cached per binding until their stated expiry (a
+// background replacement mint starts shortly before it, while the
+// cached token keeps being served), and attached to player requests.
 //
 // Two failure-proofing rules, detailed at the functions below:
 //   - Any provider failure degrades to "no token" (or a still-valid
@@ -284,10 +285,10 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
       if (until > now) {
         cache.delete(binding); // re-insert as the newest entry
         cache.set(binding, { token: poToken, until, refreshAt });
-        if (mint.foregroundForce) {
-          forcedMintAt.delete(binding);
-          forcedMintAt.set(binding, now);
-        }
+        // The dedupe stamp itself is written by request()'s
+        // settle handler, not here (see there); this only
+        // records that a fresh token landed, and when.
+        mint.landedAt = now;
         clearSuppressionForSuccess(startedAt);
         prune(); // enforce the cap after the insert
         return poToken;
@@ -353,13 +354,27 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
       // joining a mint already running is never capped.
       return Promise.resolve(hit ? hit.token : null);
     }
-    const mint = { foregroundForce };
+    const mint = { foregroundForce, landedAt: null };
     entry = { mint, promise: null };
-    entry.promise = fetchToken(binding, mint)
-      .then((token) => token ?? validCached(binding))
-      .finally(() => {
-        if (inflight.get(binding) === entry) inflight.delete(binding);
-      });
+    entry.promise = fetchToken(binding, mint).then((token) => {
+      // Settle handling, in one place and in this order: the
+      // in-flight entry goes first, then the dedupe stamp is
+      // written. A forced refresh that joined this mint at
+      // any moment before this handler ran -- including the
+      // microtask window after fetchToken returned, when a
+      // stamp written inside fetchToken would already have
+      // been decided without it -- has marked the mint by
+      // now, so its landing stamps the window. A refresh
+      // arriving after this handler finds no in-flight entry
+      // and answers from the stamp instead of minting again.
+      if (inflight.get(binding) === entry) inflight.delete(binding);
+      if (mint.foregroundForce && mint.landedAt !== null) {
+        forcedMintAt.delete(binding);
+        forcedMintAt.set(binding, mint.landedAt);
+        prune(); // enforce the cap after the insert
+      }
+      return token ?? validCached(binding);
+    });
     inflight.set(binding, entry);
     return entry.promise;
   }

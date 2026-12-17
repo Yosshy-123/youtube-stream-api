@@ -72,7 +72,7 @@ module.exports = {
   // window. Exceptions: Retry-After (capped at one hour) holds it
   // longer; the session-refresh retry bypasses its own entry; a
   // landed background replacement deletes it; LRU can drop it.
-  negativeCacheMs: 15_000,
+  failureCacheMs: 15_000,
   // Both primaries 404: gone, not re-asked inside this window (a
   // hit on one side aligns to the other's fresh 404; service.js).
   goneCacheMs: 60_000,
@@ -94,6 +94,5 @@ module.exports = {
   // Only the refusal-retry path waits for a token, and only this
   // long; the mint still lands in cache for next time.
   potSoftTimeoutMs: 800,
-  videoIdRe: /^[A-Za-z0-9_-]{11}$/,
   apiKey: 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', // public Innertube key
 };

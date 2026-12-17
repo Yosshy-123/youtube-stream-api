@@ -4,7 +4,13 @@
 
 const zlib = require('zlib');
 const { httpError } = require('./errors');
-const { videoIdRe } = require('./config');
+
+// The video id shape this endpoint accepts. It lives here, with
+// the routing that judges it, not in config.js: reading the
+// whole configuration (and validating the environment with it)
+// for one regular expression would couple the handler to
+// startup state it never uses.
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
 const GZIP_MIN_BYTES = 1_024; // payloads are tens of KB of URLs; gzip cuts them to a fraction
 
@@ -65,6 +71,33 @@ const requestHasBody = (req) => {
   return Number.isFinite(length) && length > 0;
 };
 
+// The headers every JSON response this server generates
+// carries, in one place: the handler's send path and server.js's
+// raw CONNECT answer (written to the socket itself, where no
+// ServerResponse exists to writeHead on) must not drift apart.
+function jsonResponseHeaders(
+  startedAt,
+  bodyLength,
+  { cached = false, gzipped = false, closeConnection = false, extraHeaders } = {}
+) {
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    // Expiring, network-bound URLs: no intermediary or browser
+    // may store and replay this payload.
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Cache': cached ? 'HIT' : 'MISS',
+    'Content-Length': bodyLength,
+    ...extraHeaders,
+  };
+  headers['Vary'] = 'Accept-Encoding';
+  if (gzipped) headers['Content-Encoding'] = 'gzip';
+  if (closeConnection) headers['Connection'] = 'close';
+  const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
+  headers['X-Response-Time'] = `${ms.toFixed(1)}ms`;
+  return headers;
+}
+
 // Body-cache bounds come from config.js via server.js; the
 // defaults serve direct callers (tests) only.
 function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes = 64 * 1024 * 1024 } = {}) {
@@ -76,9 +109,11 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   // partial body whose token stops matching is dropped so the
   // set can complete. The gzipped form is made lazily by the
   // first hit that accepts gzip, through one shared promise; a
-  // failed compression resolves to null once, unretried per hit.
-  // A hit that waited for gzip re-checks deadline and token.
-  const bodies = new Map(); // id -> { plain, gzipped, gzippedPromise, until, partialToken, seq, bytes }
+  // failed compression is recorded on the entry (gzipFailed),
+  // unretried per hit, and later hits serve the plain body
+  // without re-entering the async path. A hit that waited for
+  // gzip re-checks deadline and token.
+  const bodies = new Map(); // id -> { plain, gzipped, gzipFailed, gzippedPromise, until, partialToken, seq, bytes }
   // Bounded by count and by charged bytes: both stored forms
   // plus a fixed allowance. A lazily made gzipped form joins
   // the charge when it lands, with any eviction it triggers.
@@ -138,23 +173,14 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   // on every send path.
   function send(res, startedAt, code, plain, gzipped, cached, extraHeaders, { gzipAccepted = false, closeConnection = false } = {}) {
     if (res.destroyed || res.writableEnded) return;
-    const useGzip = gzipped && gzipAccepted;
+    const useGzip = Boolean(gzipped && gzipAccepted);
     const body = useGzip ? gzipped : plain;
-    const headers = {
-      'Content-Type': 'application/json; charset=utf-8',
-      // Expiring, network-bound URLs: no intermediary or browser
-      // may store and replay this payload.
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Cache': cached ? 'HIT' : 'MISS',
-      'Content-Length': body.length,
-      ...extraHeaders,
-    };
-    headers['Vary'] = 'Accept-Encoding';
-    if (useGzip) headers['Content-Encoding'] = 'gzip';
-    if (closeConnection) headers['Connection'] = 'close';
-    const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
-    headers['X-Response-Time'] = `${ms.toFixed(1)}ms`;
+    const headers = jsonResponseHeaders(startedAt, body.length, {
+      cached,
+      gzipped: useGzip,
+      closeConnection,
+      extraHeaders,
+    });
     res.writeHead(code, headers);
     res.end(body);
   }
@@ -164,6 +190,11 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   // callers share one compression, and async gzip keeps the
   // event loop free under bursts. A gzip error falls back to
   // the plain body: compression is never a failure mode.
+  // Synchronous on purpose: the plain body exists the moment
+  // this returns, so the handler stores it before any gzip
+  // wait -- a repeat request arriving during that wait hits
+  // the stored body instead of starting a second round for
+  // the same video.
   const serialized = new WeakMap(); // payload -> { plain, gzippedPromise, onGzipStart }
   function serializePayload(payload, wantGzip) {
     let entry = serialized.get(payload);
@@ -171,31 +202,77 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       entry = {
         plain: jsonBuffer(payload),
         gzippedPromise: null,
-        // Set when a plain-first caller stores the body before any
-        // gzip caller compresses: the stored entry adopts that later
+        // Set when a caller stores the body before any gzip
+        // caller compresses: the stored entry adopts that later
         // compression instead of paying for a second one.
         onGzipStart: null,
       };
       serialized.set(payload, entry);
     }
-    if (!wantGzip || entry.plain.length < GZIP_MIN_BYTES) {
-      return Promise.resolve({
-        plain: entry.plain,
-        gzipped: null,
-        gzippedPromise: entry.gzippedPromise,
-        serializedEntry: entry,
-      });
-    }
-    if (!entry.gzippedPromise) {
+    if (wantGzip && entry.plain.length >= GZIP_MIN_BYTES && !entry.gzippedPromise) {
       entry.gzippedPromise = gzipOrNull(entry.plain);
       entry.onGzipStart?.(entry.gzippedPromise);
     }
-    return entry.gzippedPromise.then((gzipped) => ({
-      plain: entry.plain,
-      gzipped,
-      gzippedPromise: entry.gzippedPromise,
-      serializedEntry: entry,
-    }));
+    return entry;
+  }
+
+  // Store a round's plain body under the service's deadline
+  // and sequence, exactly as given. Only a strictly newer
+  // round sequence replaces a stored body, so an older round
+  // returning late never overwrites a newer round's body. A
+  // body larger than the whole budget is served, not stored.
+  // issuePartialToken is null for a complete set; for a
+  // partial set it is called only here, once every guard has
+  // passed and the body is about to be stored, so a body that
+  // is never stored spends no generation record in service.js
+  // (and evicts no other video's). A token that is missing or
+  // already stale stores nothing.
+  function storeBody(id, serializedEntry, until, seq, issuePartialToken) {
+    if (until <= Date.now() || bodyCacheMaxEntries <= 0) return;
+    pruneBodies();
+    const existing = bodies.get(id);
+    if (existing && existing.seq >= seq) return;
+    const entry = {
+      plain: serializedEntry.plain,
+      gzipped: null,
+      gzipFailed: false,
+      gzippedPromise: null,
+      until,
+      partialToken: null,
+      seq,
+      bytes: 0,
+    };
+    entry.bytes = bodyBytes(entry);
+    if (entry.bytes > bodyCacheMaxBytes) return;
+    if (issuePartialToken) {
+      const token = issuePartialToken();
+      if (token == null || service.isPartialCacheCurrent?.(token) !== true) return;
+      entry.partialToken = token;
+    }
+    deleteBody(id);
+    bodies.set(id, entry);
+    totalBodyBytes += entry.bytes;
+    nextBodyExpiry = Math.min(nextBodyExpiry, until);
+    enforceBodyBudget();
+    // A gzipped form landing after the store is adopted into
+    // the entry and its charge; the same adoption arms for a
+    // compression not yet started. Until adoption the buffer
+    // is uncharged, not unretained: the shared promise holds
+    // it. A failed compression is recorded, not retried.
+    const adopt = (promise) => {
+      entry.gzippedPromise = promise;
+      promise.then((landed) => {
+        if (entry.gzipped || entry.gzipFailed) return;
+        if (!landed) {
+          entry.gzipFailed = true;
+          return;
+        }
+        entry.gzipped = landed;
+        rechargeBody(id, entry);
+      });
+    };
+    if (serializedEntry.gzippedPromise) adopt(serializedEntry.gzippedPromise);
+    else if (entry.plain.length >= GZIP_MIN_BYTES) serializedEntry.onGzipStart = adopt;
   }
 
   async function sendJson(res, startedAt, code, obj, cached, extraHeaders, sendOptions) {
@@ -285,7 +362,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
 
       const id = query ? new URLSearchParams(query).get('id') : null;
       if (!id) throw httpError(400, 'usage: GET /api/stream?id=VIDEO_ID');
-      if (!videoIdRe.test(id)) throw httpError(400, 'invalid video id');
+      if (!VIDEO_ID_RE.test(id)) throw httpError(400, 'invalid video id');
       gzipAccepted = acceptsGzip(req.headers?.['accept-encoding']);
       sendOptions.gzipAccepted = gzipAccepted;
 
@@ -302,14 +379,20 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
           touchBody(id, stored);
           if (
             !stored.gzipped &&
+            !stored.gzipFailed &&
             stored.plain.length >= GZIP_MIN_BYTES &&
             gzipAccepted
           ) {
-            // One shared compression; failure resolves to null, unretried.
+            // One shared compression; a failure is recorded on
+            // the entry, so later hits take the plain branch
+            // below at once instead of awaiting a settled
+            // promise on every hit.
             if (!stored.gzippedPromise) {
               stored.gzippedPromise = gzipOrNull(stored.plain);
             }
-            stored.gzipped = await stored.gzippedPromise;
+            const landed = await stored.gzippedPromise;
+            if (landed) stored.gzipped = landed;
+            else stored.gzipFailed = true;
             // The wait may have outlived the body or its token: re-check
             // both and fall through to the service if either went stale.
             if (Date.now() >= stored.until || !tokenCurrent()) {
@@ -328,14 +411,17 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
         deleteBody(id); // expired: do not leave it behind
       }
 
-      const { payload, cached, complete, bodyCacheUntil, roundSeq, partialToken } =
-        await service.getStreams(id, { signal: controller.signal });
+      const result = await service.getStreams(id, { signal: controller.signal });
+      const { payload, cached, complete, bodyCacheUntil, roundSeq } = result;
       // Deadline and sequence are stored exactly as service.js
-      // fixed them. A body stores only with a finite deadline and
-      // sequence and, for a partial set, a token the service can
-      // judge; fresh and cached sources store alike.
+      // fixed them. A body stores only with a finite deadline
+      // and sequence and, for a partial set, a token the
+      // service can judge; fresh and cached sources store
+      // alike. The token itself is read only inside storeBody,
+      // at the moment of storing (see there): reading it here
+      // would issue it for bodies that are never stored.
       let bodyUntil = 0;
-      let storedPartialToken = null;
+      let issuePartialToken = null;
       if (
         typeof bodyCacheUntil === 'number' &&
         Number.isFinite(bodyCacheUntil) &&
@@ -344,61 +430,25 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       ) {
         if (complete) {
           bodyUntil = bodyCacheUntil;
-        } else if (
-          partialToken != null &&
-          typeof service.isPartialCacheCurrent === 'function'
-        ) {
+        } else if (typeof service.isPartialCacheCurrent === 'function') {
           bodyUntil = bodyCacheUntil;
-          storedPartialToken = partialToken;
+          issuePartialToken = () => result.partialToken;
         }
       }
-      const { plain, gzipped, gzippedPromise, serializedEntry } =
-        await serializePayload(payload, gzipAccepted);
-      send(res, startedAt, 200, plain, gzipped, cached, undefined, sendOptions);
-      if (bodyUntil > Date.now()) {
-        pruneBodies();
-        // Store-order guard: only a strictly newer round sequence
-        // replaces a stored body, so an older round finishing its
-        // gzip late never overwrites a newer round's body.
-        const existing = bodies.get(id);
-        if (!existing || existing.seq < roundSeq) {
-          const entry = {
-            plain,
-            gzipped,
-            gzippedPromise,
-            until: bodyUntil,
-            partialToken: storedPartialToken,
-            seq: roundSeq,
-            bytes: 0,
-          };
-          entry.bytes = bodyBytes(entry);
-          // Larger than the whole budget: served, not stored.
-          if (entry.bytes <= bodyCacheMaxBytes) {
-            deleteBody(id);
-            bodies.set(id, entry);
-            totalBodyBytes += entry.bytes;
-            nextBodyExpiry = Math.min(nextBodyExpiry, bodyUntil);
-            enforceBodyBudget();
-            // A gzipped form landing after the store is adopted into the
-            // charge if this entry is the stored one and has none yet;
-            // the same adoption arms for a compression not yet started.
-            // Until adoption the buffer is uncharged, not unretained: the
-            // shared promise holds it.
-            if (!gzipped) {
-              const adopt = (promise) => {
-                entry.gzippedPromise = promise;
-                promise.then((landed) => {
-                  if (!landed || entry.gzipped || bodies.get(id) !== entry) return;
-                  entry.gzipped = landed;
-                  rechargeBody(id, entry);
-                });
-              };
-              if (gzippedPromise) adopt(gzippedPromise);
-              else serializedEntry.onGzipStart = adopt;
-            }
-          }
-        }
+      const serializedEntry = serializePayload(payload, gzipAccepted);
+      // The plain body is stored before the gzip wait below,
+      // so a repeat request during that wait is a body-cache
+      // hit, not a second round. The deadline is not extended
+      // by the wait: a body whose deadline passes during gzip
+      // is already expired when the next request reads it.
+      if (bodyUntil) {
+        storeBody(id, serializedEntry, bodyUntil, roundSeq, issuePartialToken);
       }
+      const gzipped =
+        gzipAccepted && serializedEntry.gzippedPromise
+          ? await serializedEntry.gzippedPromise
+          : null;
+      send(res, startedAt, 200, serializedEntry.plain, gzipped, cached, undefined, sendOptions);
     } catch (e) {
       // A disconnected client gets no answer; nobody reads one.
       if (controller.signal.aborted) return;
@@ -428,4 +478,4 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   };
 }
 
-module.exports = { createHandler };
+module.exports = { createHandler, jsonResponseHeaders };

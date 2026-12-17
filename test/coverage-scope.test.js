@@ -1,7 +1,8 @@
 'use strict';
 // Node's coverage only counts loaded files, so an unreached source
 // file would silently leave the denominator. Statically, every
-// file under src/ and scripts/, plus server.js, must be reachable
+// file under src/, scripts/ and test-helpers/, plus server.js,
+// must be reachable
 // from the tests or server.js via a literal relative require().
 // Reachability is not coverage (a comment/string require() counts,
 // dynamic require()/import() are invisible); the thresholds remain
@@ -56,6 +57,7 @@ test('every source file is reachable from the tests or server.js', () => {
     path.join(root, 'server.js'),
     ...jsFiles(path.join(root, 'src')),
     ...jsFiles(path.join(root, 'scripts')),
+    ...jsFiles(path.join(root, 'test-helpers')),
   ];
   const reachable = new Set();
   const queue = [...jsFiles(path.join(root, 'test')), path.join(root, 'server.js')];

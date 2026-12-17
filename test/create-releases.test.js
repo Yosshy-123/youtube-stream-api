@@ -8,6 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { childEnv } = require('../test-helpers/common');
 const {
   collectVersions,
   createReleases,
@@ -373,6 +374,10 @@ test('a malformed line in the tag listing stops the scan instead of reading as a
     `${sha}\trefs/tags/\n`,
     `${sha}\trefs/tags/^{}\n`,
     `xyz\trefs/tags/v1.0.0\n`,
+    // Hex of an in-between length is neither a SHA-1 nor a
+    // SHA-256 object name.
+    `${'a'.repeat(41)}\trefs/tags/v1.0.0\n`,
+    `${'a'.repeat(63)}\trefs/tags/v1.0.0\n`,
     `${sha}\trefs/tags/v0.9.0\ngarbage\n`,
   ]) {
     const { run, calls } = fakeRun({ history: [['c1', '1.0.0']], tagsStdout });
@@ -383,7 +388,9 @@ test('a malformed line in the tag listing stops the scan instead of reading as a
   // blank line included, still parse.
   const { run, calls } = fakeRun({
     history: [['c1', '1.0.0']],
-    tagsStdout: `${sha}\trefs/tags/v0.9.0\n${sha}\trefs/tags/v0.9.0^{}\n\n`,
+    tagsStdout:
+      `${sha}\trefs/tags/v0.9.0\n${sha}\trefs/tags/v0.9.0^{}\n` +
+      `${'c'.repeat(64)}\trefs/tags/v0.8.0\n\n`,
   });
   await createReleases({ run, ...quiet });
   assert.equal(creates(calls).length, 1);
@@ -634,9 +641,11 @@ test('subprocess environment overrides: GH_REPO for gh, no token for git', async
     assert.equal(bare.envs[i].GIT_CONFIG_COUNT, undefined, call.join(' '));
   });
 
-  // GITHUB_TOKEN is the fallback token, an existing
-  // GIT_CONFIG_* set is appended to rather than replaced, and
-  // the extraheader follows the server URL.
+  // GITHUB_TOKEN is the fallback token and the extraheader
+  // follows the server URL. Ambient GIT_CONFIG_*/GH_HOST values
+  // in the given environment are not inherited: the extraheader
+  // is the sole config entry, and gh sees no GH_HOST that could
+  // redirect it (and its token) to another host.
   const ghe = fakeRun({ history: [['c1', '1.0.0']] });
   await createReleases({
     run: ghe.run,
@@ -644,46 +653,53 @@ test('subprocess environment overrides: GH_REPO for gh, no token for git', async
       GITHUB_TOKEN: 'fallback-token',
       GITHUB_SERVER_URL: 'https://ghe.example.com/',
       GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'core.fsmonitor',
+      GH_HOST: 'evil.example.com',
+      GH_CONFIG_DIR: '/tmp/evil',
     },
     ...quiet,
   });
   const lsRemoteAt = ghe.calls.findIndex((c) => c[1] === 'ls-remote');
-  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_COUNT, '3');
+  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_COUNT, '1');
   assert.equal(
-    ghe.envs[lsRemoteAt].GIT_CONFIG_KEY_2,
+    ghe.envs[lsRemoteAt].GIT_CONFIG_KEY_0,
     'http.https://ghe.example.com/.extraheader'
   );
   assert.equal(
-    ghe.envs[lsRemoteAt].GIT_CONFIG_VALUE_2,
+    ghe.envs[lsRemoteAt].GIT_CONFIG_VALUE_0,
     `AUTHORIZATION: basic ${Buffer.from('x-access-token:fallback-token').toString('base64')}`
   );
-
-  // A malformed GIT_CONFIG_COUNT does not shift the entry.
-  const malformed = fakeRun({ history: [['c1', '1.0.0']] });
-  await createReleases({
-    run: malformed.run,
-    env: { GH_TOKEN: token, GIT_CONFIG_COUNT: 'bogus' },
-    ...quiet,
+  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_NOSYSTEM, '1');
+  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_GLOBAL, os.devNull);
+  ghe.calls.forEach((call, i) => {
+    if (call[0] === 'gh') {
+      assert.equal(ghe.envs[i].GH_HOST, undefined, call.join(' '));
+      assert.equal(ghe.envs[i].GH_CONFIG_DIR, undefined, call.join(' '));
+      assert.equal(ghe.envs[i].GITHUB_TOKEN, 'fallback-token', call.join(' '));
+    }
   });
-  const malformedAt = malformed.calls.findIndex((c) => c[1] === 'ls-remote');
-  assert.equal(malformed.envs[malformedAt].GIT_CONFIG_COUNT, '1');
-  assert.ok(malformed.envs[malformedAt].GIT_CONFIG_KEY_0);
 });
 
-test('the default runner applies environment overrides, removals included', async () => {
+test('the default runner starts from an allowlisted environment', async () => {
   process.env.CREATE_RELEASES_TEST_GONE = 'present';
   try {
     const result = await defaultRun(
       process.execPath,
       [
         '-e',
-        'console.log(process.env.CREATE_RELEASES_TEST_SET + "|" + process.env.CREATE_RELEASES_TEST_GONE)',
+        'console.log(' +
+          'process.env.CREATE_RELEASES_TEST_SET + "|" +' +
+          'process.env.CREATE_RELEASES_TEST_GONE + "|" +' +
+          'Boolean(process.env.PATH))',
       ],
-      { CREATE_RELEASES_TEST_SET: 'set', CREATE_RELEASES_TEST_GONE: undefined },
+      { CREATE_RELEASES_TEST_SET: 'set' },
       { timeoutMs: 10000 }
     );
     assert.equal(result.code, 0, result.stderr);
-    assert.equal(result.stdout.trim(), 'set|undefined');
+    // The override lands, PATH is inherited from the allowlist,
+    // and an arbitrary ambient variable is not inherited at all
+    // (no removal entry needed to keep it out).
+    assert.equal(result.stdout.trim(), 'set|undefined|true');
   } finally {
     delete process.env.CREATE_RELEASES_TEST_GONE;
   }
@@ -699,7 +715,16 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'create-releases-cli-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const git = (args) => {
-    const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    const result = spawnSync('git', args, {
+      cwd: dir,
+      encoding: 'utf8',
+      env: childEnv({
+        HOME: dir,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: os.devNull,
+      }),
+      timeout: 10_000,
+    });
     assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
     return result.stdout.trim();
   };
@@ -721,7 +746,7 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
     path.join(bin, 'gh'),
     [
       '#!/bin/sh',
-      'echo "GH_REPO=$GH_REPO $*" >> "$GH_CALLS"',
+      `echo "GH_REPO=$GH_REPO $*" >> "${callsFile}"`,
       'case "$*" in',
       '  *"/git/ref/heads/main"*) git rev-parse HEAD ;;',
       '  *"/releases/latest"*) echo v1.0.0 ;;',
@@ -738,13 +763,12 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
   const result = spawnSync(process.execPath, [script], {
     cwd: dir,
     encoding: 'utf8',
-    env: {
-      ...process.env,
+    env: childEnv({
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-      GH_CALLS: callsFile,
       GH_TOKEN: 'cli-test-token',
       GITHUB_REPOSITORY: 'owner/repo',
-    },
+    }),
+    timeout: 30_000,
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /created release v1\.0\.0/);
@@ -759,7 +783,8 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
   const failed = spawnSync(process.execPath, [script], {
     cwd: empty,
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
+    env: childEnv({ PATH: `${bin}${path.delimiter}${process.env.PATH}` }),
+    timeout: 30_000,
   });
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /could not check whether the repository is shallow/);

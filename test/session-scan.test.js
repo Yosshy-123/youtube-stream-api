@@ -4,10 +4,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { listen } = require('../test-helpers/common');
 const { createSessionProvider, sameSession } = require('../src/session');
 const https = require('https');
 const net = require('net');
-const zlib = require('zlib');
 
 const { flush, fillBothSlots } = require('../test-helpers/session');
 
@@ -216,7 +216,7 @@ test('VISITOR_DATA JSON escapes are decoded before the token is used', async (t)
         );
       });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const sock of sockets) sock.destroy();
       server.close();
@@ -279,7 +279,7 @@ test('VISITOR_DATA whitespace around the colon is accepted, however fragmented',
         socket.end('0\r\n\r\n');
       });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const s of sockets) s.destroy();
       server.close();
@@ -454,7 +454,7 @@ test('the homepage fetch sends the pinned browser user agent', async (t) => {
       );
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     for (const s of sockets) s.destroy();
     server.close();

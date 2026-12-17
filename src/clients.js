@@ -51,7 +51,7 @@ module.exports = {
       osVersion: '18.3.2.22D82',
     }),
   },
-  producer: {
+  ios_producer: {
     clientIdHeader: '92', // IOS_PRODUCER
     context: withLocale({
       clientName: 'IOS_PRODUCER',
@@ -63,7 +63,7 @@ module.exports = {
       osVersion: '18.3.2.22D82',
     }),
   },
-  vr: {
+  android_vr: {
     clientIdHeader: '28', // ANDROID_VR
     context: withLocale({
       clientName: 'ANDROID_VR',

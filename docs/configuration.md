@@ -82,7 +82,10 @@ echo "<SHA256>  bgutil-pot-linux-x86_64" | sha256sum -c -
 chmod +x bgutil-pot-linux-x86_64
 
 # 3. 発行サーバーを起動（デフォルトはポート4416）
-./bgutil-pot-linux-x86_64 server
+#    --host は必ず指定してください。省略すると全インターフェースで
+#    待ち受けますが、発行サーバーには認証がないため、外部から
+#    自由にトークンを発行できる状態になります。
+./bgutil-pot-linux-x86_64 server --host 127.0.0.1
 
 # 4. 疎通確認
 curl http://127.0.0.1:4416/ping

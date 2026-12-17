@@ -65,9 +65,9 @@ jobs:
       # what "check" or "test" means and pass its own gate.
       - run: node scripts/check-syntax.js
       - if: matrix.coverage
-        run: node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
+        run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
       - if: "!matrix.coverage"
-        run: node --test
+        run: node --test --test-timeout=60000
 
   coverage:
     name: coverage
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
+      - run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
 
   # One stable check name standing for the whole matrix plus the
   # coverage gate, so branch protection can require all of it
@@ -189,6 +189,13 @@ jobs:
   # recovered without waiting for the next push; the script
   # scans the whole version history, so any of these runs
   # creates whatever releases are missing.
+  #
+  # This job deliberately does not wait for CodeQL: that is a
+  # separate workflow, and the merge itself is already gated
+  # by the pull request's required checks (CodeQL included),
+  # so code reaching main has passed it. Waiting here would
+  # only couple release recovery (dispatch/schedule) to a
+  # workflow whose verdict cannot change what merged.
   release:
     name: release
     needs: [test, coverage]

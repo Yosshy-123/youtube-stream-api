@@ -5,10 +5,19 @@
 ```bash
 npm test               # テスト
 npm run test:coverage  # カバレッジゲート（行98.5% / 分岐94% / 関数94.5%）
-npm run check          # 全JavaScriptファイルの構文チェック＋.github/配下YAMLの簡易検証（重複キーとリリースノート分類の構造を含む）＋テスト件数の下限チェック
+npm run check          # 構文チェック等（下記）
 ```
 
 依存パッケージはないため、インストール作業は不要です（Node.js 22以降）。
+
+`npm run check` は次を行います。
+
+- テスト・テストヘルパー・スクリプトを含む全JavaScriptファイルの構文チェック
+- `.github/` 配下YAMLの簡易検証（タブ文字・重複キー・必須のトップレベルキー・リリースノート分類の構造）
+- テスト件数とテストファイル数の下限チェック（スイートの丸ごと削除で素通りしないため）
+- `node_modules`・`.gitmodules`・シンボリックリンクを含むツリーの拒否（依存もサブモジュールもないため、それらはチェックを迂回する経路にしかなりません）
+
+テストは1件あたり60秒で打ち切られます（`--test-timeout=60000`）。CIではnpmスクリプトではなくnodeを直接実行します。
 
 ## CI
 
@@ -22,9 +31,9 @@ CIワークフローは、mainへのpush、Pull Request（base付け替えを含
 | `version bump` | Pull Request時のみ。versionが上がっているか検証する（下記） |
 | `release` | mainで `test` と `coverage` が成功した後にリリースを作成する（下記） |
 
-CodeQLは別ワークフローで走ります。その成否はリリース作成の条件には含まれません。
+CodeQLは別ワークフローで走ります。その成否はリリース作成の条件には含まれません（マージ自体はPRの必須チェックで担保されます）。
 
-DependabotはGitHub Actionsの更新だけを週次で監視します（npm依存はありません）。バージョン更新では、codeql-actionはmajorを含めて1つのPRにまとまり、その他のActionはminor/patchがまとまってmajorは個別PRになります（セキュリティ更新はこのグループ化の対象外で個別PRになります）。
+DependabotはGitHub Actionsの更新だけを週次で監視します（npm依存はありません）。バージョン更新では、codeql-actionはmajorを含めて1つのPRにまとまり、その他のActionはminor/patchがまとまってmajorは個別PRになります。セキュリティ更新でもcodeql-actionはinit/analyzeのペアで1つのPRにまとまり、その他のActionは個別PRになります。
 
 ### 週次スケジュールの自動無効化
 

@@ -1,10 +1,12 @@
 'use strict';
 // Shared harness for the app tests.
 
-// an EventEmitter and has no close/destroyed/writableEnded/
-// shouldKeepAlive, so disconnect and socket behavior are judged
-// with EventEmitter or real-HTTP responses in their own tests,
-// never through this mock.
+// A minimal response double: it records the status, headers
+// and body the handler sends, and nothing else. It is not an
+// EventEmitter and has no close/destroyed/writableEnded/
+// shouldKeepAlive, so disconnect and socket behavior are
+// judged with EventEmitter or real-HTTP responses in their
+// own tests, never through this mock.
 function mockRes() {
   return {
     code: null,
@@ -29,8 +31,8 @@ const bodyCacheFields = (spanMs = 60_000) => ({
   roundSeq: ++nextMockRoundSeq,
 });
 
-const okService = {
+const payloadService = {
   getStreams: async () => ({ payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } }, cached: false }),
 };
 
-module.exports = { mockRes, bodyCacheFields, okService };
+module.exports = { mockRes, bodyCacheFields, payloadService };

@@ -8,7 +8,8 @@
 // not tree content, and following it would check (or hang on)
 // whatever it names. The boundary root's own node_modules/.git
 // are never entered, under any alias; the same names deeper in
-// the tree are ordinary content.
+// the tree are ordinary collected content (a package tree
+// refuses a deeper node_modules outright, below).
 //
 // A tree whose root carries a package.json also gets a test
 // floor (see checkTestFloor): node --test with no test files
@@ -19,6 +20,19 @@
 // that matrix, so a below-floor suite cannot merge green. The
 // floor is a wholesale-deletion tripwire, not a freeze of the
 // suite's shape; lowering it is a deliberate edit to this file.
+// The package.json judgement is by lstat, so a broken symlink
+// or a directory spelled package.json cannot switch the floor
+// off by not existing as a readable file. Such a tree is also
+// refused outright when it carries a node_modules entry, a
+// .gitmodules file, or any symlink (see checkTreeGuards):
+// this repository has no dependencies and no submodules, and
+// each of those is a way to smuggle code past the syntax
+// check, the coverage gate, or both -- node_modules at the
+// root is never entered above, a submodule's tree is not this
+// tree's content, and a symlink can point at either. In a CI
+// checkout their presence is exactly their being tracked; a
+// local tree carrying them fails the same way, with the
+// offending path named.
 //
 // YAML is checked only under .github/, and only minimally: no
 // tab characters, no duplicate keys at any nesting level
@@ -35,8 +49,9 @@
 // anchors, tags, timestamps) are read as scalars, so duplicates
 // among those are not caught.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 // The shared helpers live in check-version-bump.js (see its
 // header for why) and are imported here and by
 // create-releases.js, so the scripts cannot drift.
@@ -48,6 +63,12 @@ const MIN_TESTS = 450;
 // One syntax check is a local Node invocation; a minute bounds
 // it so a pathological file cannot hang the whole check.
 const CHECK_FILE_TIMEOUT_MS = 60 * 1000;
+// Syntax checks are independent Node invocations; run a bounded
+// number at once instead of paying each spawn serially. The
+// bound keeps a many-core machine from forking a process per
+// file, and the first failure in file order is the one
+// reported, so parallelism changes no verdict.
+const CHECK_CONCURRENCY = Math.max(1, Math.min(8, os.availableParallelism()));
 
 const JS_EXTENSIONS = ['.js', '.mjs', '.cjs'];
 const YAML_EXTENSIONS = ['.yml', '.yaml'];
@@ -326,66 +347,73 @@ function checkTestFloor(
   return { files: files.length, tests };
 }
 
-const packageTypeCache = new Map();
-
 // The module type Node would apply to a .js file: the nearest
 // package.json's "type", walking up from the file. Anything
 // other than "module" (including no package.json at all) is
-// CommonJS, matching Node.
+// CommonJS, matching Node. Presence is judged by lstat: a
+// broken symlink or a directory spelled package.json is a
+// package.json Node would trip over, not an absence to walk
+// past, so reading it fails loudly here too. No cache: this
+// runs only for upper-case .JS files, and a cached answer
+// would go stale in a process that checks a tree, edits its
+// package.json, and checks again.
 function packageTypeFor(file) {
   let dir = path.resolve(path.dirname(file));
-  const chain = [];
   for (;;) {
-    if (packageTypeCache.has(dir)) {
-      const type = packageTypeCache.get(dir);
-      for (const seen of chain) packageTypeCache.set(seen, type);
-      return type;
-    }
-    chain.push(dir);
     const pkgPath = path.join(dir, 'package.json');
-    if (fs.existsSync(pkgPath)) {
-      let type = 'commonjs';
+    let present = true;
+    try {
+      fs.lstatSync(pkgPath);
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw new Error(`cannot parse ${pkgPath}: ${err.message}`);
+      }
+      present = false;
+    }
+    if (present) {
       try {
         const pkg = JSON.parse(stripBom(fs.readFileSync(pkgPath, 'utf8')));
-        if (pkg && pkg.type === 'module') type = 'module';
+        return pkg && pkg.type === 'module' ? 'module' : 'commonjs';
       } catch (err) {
         throw new Error(`cannot parse ${pkgPath}: ${err.message}`);
       }
-      for (const seen of chain) packageTypeCache.set(seen, type);
-      return type;
     }
     const parent = path.dirname(dir);
-    if (parent === dir) {
-      for (const seen of chain) packageTypeCache.set(seen, 'commonjs');
-      return 'commonjs';
-    }
+    if (parent === dir) return 'commonjs';
     dir = parent;
   }
 }
 
-function checkFile(file) {
-  let args;
-  let input;
+// The node invocation that syntax-checks one file: --check on
+// the file itself for the exact-case extensions, the same
+// check over stdin for an upper-case spelling node --check
+// refuses. .MJS/.CJS name their type outright; .JS follows
+// the nearest package.json, exactly as a lower-case .js would.
+function checkFileCommand(file) {
   if (hasExtension(file, JS_EXTENSIONS, true)) {
-    args = ['--check', file];
-  } else {
-    // An upper-case extension is collected so it cannot slip
-    // past, but node --check refuses the spelling itself; the
-    // same syntax check runs over stdin. .MJS/.CJS name their
-    // type outright; .JS follows the nearest package.json,
-    // exactly as a lower-case .js would.
-    const inputType = hasExtension(file, ['.mjs'])
-      ? 'module'
-      : hasExtension(file, ['.cjs'])
-        ? 'commonjs'
-        : packageTypeFor(file);
-    try {
-      input = fs.readFileSync(file);
-    } catch (err) {
-      throw new Error(`cannot read file ${file}: ${err.message}`);
-    }
-    args = [`--input-type=${inputType}`, '--check', '-'];
+    return { args: ['--check', file], input: undefined };
   }
+  const inputType = hasExtension(file, ['.mjs'])
+    ? 'module'
+    : hasExtension(file, ['.cjs'])
+      ? 'commonjs'
+      : packageTypeFor(file);
+  let input;
+  try {
+    input = fs.readFileSync(file);
+  } catch (err) {
+    throw new Error(`cannot read file ${file}: ${err.message}`);
+  }
+  return { args: [`--input-type=${inputType}`, '--check', '-'], input };
+}
+
+const syntaxCheckError = (file, err) => {
+  const detail = err.stderr ? err.stderr.toString('utf8').trim() : err.message;
+  return new Error(`syntax check failed: ${file}${detail ? `\n${detail}` : ''}`);
+};
+
+function checkFile(file) {
+  const { args, input } = checkFileCommand(file);
   try {
     execFileSync(process.execPath, args, {
       input,
@@ -394,9 +422,99 @@ function checkFile(file) {
       timeout: CHECK_FILE_TIMEOUT_MS,
     });
   } catch (err) {
-    const detail = err.stderr ? err.stderr.toString('utf8').trim() : err.message;
-    throw new Error(`syntax check failed: ${file}${detail ? `\n${detail}` : ''}`);
+    throw syntaxCheckError(file, err);
   }
+}
+
+const checkFileAsync = (file) =>
+  new Promise((resolve, reject) => {
+    let command;
+    try {
+      command = checkFileCommand(file);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    execFile(
+      process.execPath,
+      command.args,
+      {
+        input: command.input,
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: CHECK_FILE_TIMEOUT_MS,
+      },
+      (err) => (err ? reject(syntaxCheckError(file, err)) : resolve())
+    );
+  });
+
+// Check every file, CHECK_CONCURRENCY at a time. Every file is
+// checked even when one fails, and the first failure in the
+// given order is thrown, so the reported error is the same
+// one a serial run would report.
+async function checkFiles(files) {
+  const errors = new Array(files.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const index = next++;
+      try {
+        await checkFileAsync(files[index]);
+      } catch (err) {
+        errors[index] = err;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(CHECK_CONCURRENCY, files.length) }, worker)
+  );
+  const first = errors.find(Boolean);
+  if (first) throw first;
+}
+
+// Refuse a package tree carrying a node_modules entry, a
+// .gitmodules file, or any symlink, at any depth (rationale
+// in the header). The walk is by lstat and never follows a
+// link; a .git directory is the one tree not entered, since
+// its contents are git's own (hooks, worktree links) and not
+// repository content a checkout materializes. Entries are
+// visited in name order so the named offender is stable.
+function checkTreeGuards(root) {
+  const visit = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      throw cannotReadDirectory(dir, err);
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const shown = path.relative(root, full).split(path.sep).join('/');
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch (err) {
+        throw new Error(`cannot read file ${full}: ${err.message}`);
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(
+          `${shown} is a symlink; this tree carries no symlinks, so nothing it names can bypass the checks`
+        );
+      }
+      if (entry.name === 'node_modules') {
+        throw new Error(
+          `${shown} is present; this tree has no dependencies, and node_modules content is never syntax-checked`
+        );
+      }
+      if (entry.name === '.gitmodules') {
+        throw new Error(
+          `${shown} is present; this tree has no submodules, whose content would bypass the checks`
+        );
+      }
+      if (stat.isDirectory() && entry.name !== '.git') visit(full);
+    }
+  };
+  visit(root);
 }
 
 // Classification is by the path relative to the root's
@@ -676,28 +794,47 @@ function checkYamlFile(file, githubDir) {
 }
 
 if (require.main === module) {
-  try {
+  (async () => {
     const root = process.argv[2] || '.';
+    // The floor and the tree guards bind any tree whose root
+    // carries a package.json, judged by lstat (see the
+    // header); a tree without one is syntax/YAML-checked
+    // only.
+    let hasPackageJson = true;
+    try {
+      fs.lstatSync(path.join(root, 'package.json'));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw cannotReadDirectory(root, err);
+      hasPackageJson = false;
+    }
+    if (hasPackageJson) checkTreeGuards(root);
     const files = collect(root).sort();
     const yamlFiles = collectYaml(root).sort();
-    for (const file of files) checkFile(file);
+    await checkFiles(files);
     for (const file of yamlFiles) checkYamlFile(file, path.join(root, '.github'));
-    // The floor binds any tree whose root has a package.json;
-    // a tree without one is syntax/YAML-checked only.
     let floorNote = '';
-    if (fs.existsSync(path.join(root, 'package.json'))) {
+    if (hasPackageJson) {
       const floor = checkTestFloor(root);
       floorNote = `, ${floor.tests} tests in ${floor.files} test files at or above the floor`;
     }
     console.log(
       `${files.length} JavaScript files and ${yamlFiles.length} YAML files OK${floorNote}`
     );
-  } catch (err) {
+  })().catch((err) => {
     // One readable reason and a failing exit, never a stack
     // trace for what is usually a typo in the checked tree.
     console.error(sanitizeForLog(err.message));
     process.exit(1);
-  }
+  });
 }
 
-module.exports = { collect, collectYaml, checkFile, checkTestFloor, validateYaml, sanitizeForLog };
+module.exports = {
+  collect,
+  collectYaml,
+  checkFile,
+  checkFiles,
+  checkTestFloor,
+  checkTreeGuards,
+  validateYaml,
+  sanitizeForLog,
+};

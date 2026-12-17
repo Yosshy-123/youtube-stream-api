@@ -748,6 +748,16 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   };
 
   function start(allowReuse) {
+    // Re-check the abort signal at the moment of starting,
+    // not only when the connection was queued: the signal can
+    // have fired while this entry waited for a pending slot
+    // (its queue listener is removed before selection) or
+    // while a reused socket's retry was being decided, and a
+    // CONNECT must never be sent for a request already gone.
+    if (signal?.aborted) {
+      done(abortError());
+      return;
+    }
     resetParser();
     sawBytes = false;
     socket = allowReuse ? pool.acquire() : null;
@@ -879,6 +889,13 @@ function createAgent(proxyUrl) {
       }
       clearTimeout(entry.timer);
       if (entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
+      if (entry.signal?.aborted) {
+        // Aborted while queued, after its queue listener was
+        // removed above: answer the abort without starting a
+        // CONNECT (connectViaProxy re-checks at start too).
+        answerSafely(releaseEntry(entry), abortError());
+        continue;
+      }
       const remainingMs = entry.deadlineAt - performance.now();
       if (remainingMs <= 0) {
         // The deadline passed while queued (its timer and this

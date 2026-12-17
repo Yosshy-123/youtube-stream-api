@@ -6,9 +6,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('child_process');
-const net = require('net');
 const path = require('path');
-const { childEnv } = require('../test-helpers/common');
+const { childEnv, freePort } = require('../test-helpers/common');
 
 const configPath = path.join(__dirname, '..', 'src', 'config.js');
 
@@ -23,7 +22,11 @@ const configEnv = (overrides = {}) =>
 // prints one JSON line; loadConfig parses it and insists the
 // load succeeded, raw callers judge the failure themselves.
 const runConfig = (env, script = 'console.log(JSON.stringify(require(process.argv[1])))') =>
-  spawnSync(process.execPath, ['-e', script, configPath], { env: configEnv(env), encoding: 'utf8' });
+  spawnSync(process.execPath, ['-e', script, configPath], {
+    env: configEnv(env),
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
 
 const loadConfig = (env) => {
   const r = runConfig(env);
@@ -74,13 +77,10 @@ test('HTTPS_PROXY is read from the uppercase variable only', async () => {
   // A currently-free ephemeral port, never a fixed one: the
   // startup error must be the POT_PROVIDER_URL, not a port some
   // other process already holds.
-  const probe = net.createServer();
-  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
-  const freePort = probe.address().port;
-  await new Promise((r) => probe.close(r));
+  const port = await freePort();
   for (const url of ['not a url', 'ftp://127.0.0.1:4416', 'http://']) {
     const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-      env: childEnv({ PORT: String(freePort), POT_PROVIDER_URL: url }),
+      env: childEnv({ PORT: String(port), POT_PROVIDER_URL: url }),
       encoding: 'utf8',
       timeout: 3_000,
     });
@@ -101,7 +101,7 @@ test('production constants are pinned', () => {
   assert.equal(c.bodyCacheMaxBytes, 64 * 1024 * 1024);
   assert.equal(c.upstreamTimeoutMs, 3_000);
   assert.equal(c.upstreamConcurrency, 12);
-  assert.equal(c.negativeCacheMs, 15_000);
+  assert.equal(c.failureCacheMs, 15_000);
   assert.equal(c.goneCacheMs, 60_000);
   assert.equal(c.sessionPoolSize, 2);
   assert.equal(c.sessionMaxAgeMs, 6 * 3_600_000);
@@ -113,19 +113,16 @@ test('production constants are pinned', () => {
   assert.equal(c.potProviderUrl, null);
 });
 
-test('videoIdRe and apiKey are pinned to their exact values', () => {
-  // These two do not survive JSON.stringify of the whole config
-  // (a RegExp serializes to {}), so they are read out explicitly
-  // and pinned: the id shape and the Innertube key are part of
-  // the contract, not values to drift silently.
+test('apiKey is pinned to its exact value', () => {
+  // The Innertube key is part of the contract, not a value to
+  // drift silently. (The video id shape is pinned by the app
+  // tests' invalid-id cases; it lives in src/app.js.)
   const values = JSON.parse(
     runConfig(
       {},
       'const c = require(process.argv[1]);' +
-        'console.log(JSON.stringify({ source: c.videoIdRe.source, flags: c.videoIdRe.flags, apiKey: c.apiKey }))'
+        'console.log(JSON.stringify({ apiKey: c.apiKey }))'
     ).stdout
   );
-  assert.equal(values.source, "^[A-Za-z0-9_-]{11}$");
-  assert.equal(values.flags, "");
-  assert.equal(values.apiKey, "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8");
+  assert.equal(values.apiKey, 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8');
 });

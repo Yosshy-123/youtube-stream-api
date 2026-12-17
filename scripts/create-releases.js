@@ -47,23 +47,30 @@
 // schedule retries a wedge nobody notices. Operational failures
 // (a git/gh call failing, a create failing) stop the run too.
 //
-// Subprocess environment overrides are explicit deltas on the
-// inherited environment, not an allowlist: a subprocess sees
-// this process's environment plus its overrides. gh additionally
-// gets GH_REPO from GITHUB_REPOSITORY when that is set, so it
-// never has to infer the repository from the git remote (and
-// keeps the inherited token it authenticates with). Git never
-// receives GH_TOKEN or GITHUB_TOKEN — the overrides remove
-// them; the one remote git read (ls-remote) authenticates
-// through a GIT_CONFIG_* extraheader built from the token
-// instead, so it does not depend on the repository being
-// public and the token never appears in argv.
+// A subprocess sees an allowlisted environment, not this
+// process's whole one: only what a child needs to start (PATH
+// and friends, see CHILD_ENV_KEYS) plus the explicit overrides
+// each call states. Inheriting everything would let ambient
+// variables redirect the work -- GIT_DIR/GIT_CONFIG_* pointing
+// git at another repository or injecting configuration
+// (credential helpers, fsmonitor commands), GH_HOST/GH_CONFIG_DIR
+// pointing gh (and its token) at another host. gh gets its
+// token and GH_REPO (from GITHUB_REPOSITORY, so it never has
+// to infer the repository from the git remote) as explicit
+// overrides. Git never receives GH_TOKEN or GITHUB_TOKEN; the
+// one remote git read (ls-remote) authenticates through a
+// GIT_CONFIG_* extraheader built from the token instead, as
+// the sole config entry, so it does not depend on the
+// repository being public and the token never appears in
+// argv. Git's system and global config files are disabled
+// for the same reason: nothing in them may move a read.
 //
 // The runner is injectable so the decision table is unit tested
 // without GitHub: run(command, args, envOverrides) resolves to
 // { code, stdout, stderr } and never rejects for a non-zero
 // exit. An override value of undefined removes the variable.
 const { execFile } = require('child_process');
+const os = require('os');
 // The shared helpers come from the version-bump checker (see
 // its header for why), so a version means the same here as at
 // the pull-request gate.
@@ -76,10 +83,30 @@ const { parseSemver, compareSemver, sanitizeForLog, stripBom } = require('./chec
 // instead of eating the job's whole timeout in silence.
 const SUBPROCESS_TIMEOUT_MS = 60 * 1000;
 const SUBPROCESS_MAX_BUFFER = 16 * 1024 * 1024;
-// A git object name, SHA-1 or SHA-256 spelled in hex.
-const SHA_PATTERN = '[0-9a-f]{40,64}';
+// A git object name, SHA-1 (40 hex) or SHA-256 (64 hex)
+// spelled in hex. Exactly those lengths: an in-between length
+// is no object name either repository format produces, and
+// accepting it would read malformed output as a SHA.
+const SHA_PATTERN = '(?:[0-9a-f]{40}|[0-9a-f]{64})';
 const SHA_RE = new RegExp(`^${SHA_PATTERN}$`);
 const TAG_LINE_RE = new RegExp(`^${SHA_PATTERN}\\trefs/tags/(.+)$`);
+
+// The environment a subprocess starts from, before overrides:
+// only what a child needs to start and find its tools and temp
+// space. Everything else -- GIT_*, GH_*, tokens, proxy and
+// NODE_OPTIONS variables -- reaches a subprocess only as an
+// explicit override a call below states.
+const CHILD_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'SystemRoot',
+  'windir',
+  'LANG',
+  'LC_ALL',
+];
 
 // The injected runner's signature (see the header), with the
 // timeout and output cap as options only the real runner needs.
@@ -89,13 +116,13 @@ function defaultRun(
   envOverrides,
   { timeoutMs = SUBPROCESS_TIMEOUT_MS, maxBuffer = SUBPROCESS_MAX_BUFFER } = {}
 ) {
-  let env;
-  if (envOverrides) {
-    env = { ...process.env };
-    for (const [key, value] of Object.entries(envOverrides)) {
-      if (value === undefined) delete env[key];
-      else env[key] = value;
-    }
+  const env = {};
+  for (const key of CHILD_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  for (const [key, value] of Object.entries(envOverrides ?? {})) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
   }
   return new Promise((resolve) => {
     execFile(command, args, { maxBuffer, timeout: timeoutMs, env }, (err, stdout, stderr) => {
@@ -123,28 +150,37 @@ function defaultRun(
   });
 }
 
-// Environment overrides for a gh subprocess (see the header).
+// Environment overrides for a gh subprocess (see the header):
+// the token it authenticates with and the repository it acts
+// on, both explicit. Nothing else gh-shaped is passed, so an
+// ambient GH_HOST or GH_CONFIG_DIR cannot redirect it.
 function ghEnv(env) {
   const overrides = {};
+  if (env.GH_TOKEN) overrides.GH_TOKEN = env.GH_TOKEN;
+  if (env.GITHUB_TOKEN) overrides.GITHUB_TOKEN = env.GITHUB_TOKEN;
   if (env.GITHUB_REPOSITORY) overrides.GH_REPO = env.GITHUB_REPOSITORY;
   return overrides;
 }
 
-// Environment overrides for a git subprocess: the token
-// variables are always removed, and a remote read additionally
-// gets the extraheader entry, appended to any GIT_CONFIG_*
-// entries the environment already carries.
+// Environment overrides for a git subprocess: no token
+// variables, no system or global config file, and a remote
+// read additionally gets the extraheader entry as the sole
+// GIT_CONFIG_* entry -- an ambient set is never appended to,
+// so nothing inherited rides along with the credential.
 function gitEnv(env, authenticate = false) {
-  const overrides = { GH_TOKEN: undefined, GITHUB_TOKEN: undefined };
+  const overrides = {
+    GH_TOKEN: undefined,
+    GITHUB_TOKEN: undefined,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: os.devNull,
+  };
   const token = env.GH_TOKEN || env.GITHUB_TOKEN;
   if (!authenticate || !token) return overrides;
-  const parsed = Number.parseInt(env.GIT_CONFIG_COUNT, 10);
-  const index = Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
   let server = env.GITHUB_SERVER_URL || 'https://github.com';
   while (server.endsWith('/')) server = server.slice(0, -1);
-  overrides.GIT_CONFIG_COUNT = String(index + 1);
-  overrides[`GIT_CONFIG_KEY_${index}`] = `http.${server}/.extraheader`;
-  overrides[`GIT_CONFIG_VALUE_${index}`] =
+  overrides.GIT_CONFIG_COUNT = '1';
+  overrides.GIT_CONFIG_KEY_0 = `http.${server}/.extraheader`;
+  overrides.GIT_CONFIG_VALUE_0 =
     `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
   return overrides;
 }
@@ -312,6 +348,15 @@ async function collectVersions(run, warn, env = {}) {
   }
   const versions = [];
   const seen = new Set();
+  // One git show per commit that touched package.json, in
+  // order. The count grows with the version history (a commit
+  // per merged version bump), so this is the scan's scaling
+  // term; at the current history size it is a few dozen local
+  // reads inside a job with a ten-minute timeout, and each is
+  // individually time-bounded by the runner. Batching them
+  // (git cat-file --batch) would need stdin plumbing through
+  // the injected runner and a second output grammar to judge,
+  // which the present scale does not justify.
   for (const commit of commits) {
     const show = await run('git', ['show', `${commit}:package.json`], gitEnv(env));
     const version = show.code === 0 ? versionFromPackageJson(show.stdout) : null;

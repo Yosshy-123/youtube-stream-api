@@ -6,6 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { listen, waitFor, raceTimeout } = require('../test-helpers/common');
 const { EventEmitter } = require('events');
 const { Readable } = require('stream');
 const zlib = require('zlib');
@@ -60,7 +61,7 @@ test('200 JSON is parsed; session and PO token ride along', async () => {
 test('no session -> no visitor/cookie/PO fields are sent', async () => {
   const seen = {};
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, '{}')), seen);
-  await fetchPlayer('ABCDEFGHIJK', CLIENTS.vr, null);
+  await fetchPlayer('ABCDEFGHIJK', CLIENTS.android_vr, null);
   assert.equal('X-Goog-Visitor-Id' in seen.options.headers, false);
   assert.equal('Cookie' in seen.options.headers, false);
   assert.equal('serviceIntegrityDimensions' in seen.body, false);
@@ -85,7 +86,7 @@ test('other HTTP statuses -> 502 without the refusal marker', async () => {
 test('gzipped 200 body is decoded', async () => {
   const body = zlib.gzipSync(JSON.stringify({ playabilityStatus: { status: 'OK' } }));
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, body, { 'content-encoding': 'gzip' })));
-  const data = await fetchPlayer('ABCDEFGHIJK', CLIENTS.producer, null);
+  const data = await fetchPlayer('ABCDEFGHIJK', CLIENTS.ios_producer, null);
   assert.equal(data.playabilityStatus.status, 'OK');
 });
 
@@ -132,13 +133,14 @@ test('total deadline cuts a trickling response; bodies over 8MiB are refused', a
     }, {}),
   });
   try {
-    const outcome = await Promise.race([
+    const outcome = await raceTimeout(
       trickle('ABCDEFGHIJK', CLIENTS.visionos, null).then(
         () => 'resolved',
         (e) => e
       ),
-      new Promise((r) => setTimeout(() => r('still-pending'), 1_500)),
-    ]);
+      1_500,
+      'still-pending'
+    );
     assert.ok(outcome instanceof Error, `trickling response must be cut by the total deadline, got ${outcome}`);
     assert.equal(outcome.code, 502);
     assert.match(outcome.message, /timed?\s*out|timeout|deadline/i);
@@ -311,7 +313,7 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
     });
     socket.resume();
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => proxy.close());
   const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
@@ -319,13 +321,11 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
   const controller = new AbortController();
   const pending = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null, controller.signal);
   pending.catch(() => {});
-  const deadline = Date.now() + 10_000;
-  while (!sawConnect && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  await waitFor(() => sawConnect, 'the CONNECT to reach the proxy');
   assert.equal(sawConnect, true, 'CONNECT reached the stub proxy');
   controller.abort();
   await assert.rejects(pending, (e) => e.name === 'AbortError');
-  const endDeadline = Date.now() + 10_000;
-  while (!sawEnd && Date.now() < endDeadline) await new Promise((r) => setTimeout(r, 5));
+  await waitFor(() => sawEnd, 'the pending CONNECT socket to be torn down');
   assert.equal(sawEnd, true, 'pending CONNECT socket torn down on disconnect');
 });
 
@@ -537,10 +537,7 @@ test('a small non-200 body is drained for socket reuse; a large or trickling one
   // the timeout) instead of surfacing the error at once would
   // take far longer than this bound.
   assert.ok(Date.now() - started < 2_000, 'the error never waits for the drain');
-  const deadline = Date.now() + 10_000;
-  while (trickleDestroys === 0 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  await waitFor(() => trickleDestroys !== 0, 'the trickling response to be destroyed');
   assert.ok(trickleDestroys >= 1, 'unfinished error body destroys the socket after the grace');
 });
 
@@ -742,7 +739,7 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   first.catch(() => {});
   // Let the first fetch consume and reserve its chunk.
   await new Promise((r) => setTimeout(r, 20));
-  const second = fetchPlayer('ABCDEFGHIJK', CLIENTS.vr, null);
+  const second = fetchPlayer('ABCDEFGHIJK', CLIENTS.android_vr, null);
   second.catch(() => {});
   await new Promise((r) => setTimeout(r, 20));
   held[0].push(null); // first body completes inside the budget

@@ -272,14 +272,18 @@ test('package.json scripts are pinned exactly, and CI runs node directly', () =>
   // request could otherwise redefine to pass itself.
   assert.deepEqual(pkg.scripts, {
     start: 'node server.js',
-    test: 'node --test',
+    // --test-timeout bounds every test at a minute (supported
+    // since Node 20.11/21.2, so every matrix Node has it): a
+    // hung test fails as itself instead of eating the job's
+    // whole timeout.
+    test: 'node --test --test-timeout=60000',
     'test:coverage':
-      'node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5',
+      'node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5',
     check: 'node scripts/check-syntax.js',
   });
   const ci = read('.github/workflows/ci.yml');
   assert.match(ci, /^ {6}- run: node scripts\/check-syntax\.js$/m);
-  assert.equal(ci.split('run: node --test\n').length - 1, 1);
+  assert.equal(ci.split(`run: ${pkg.scripts.test}\n`).length - 1, 1);
   // The coverage command runs in the coverage job and on the
   // newest-Node matrix leg, spelled identically both times.
   assert.equal(ci.split(`run: ${pkg.scripts['test:coverage']}`).length - 1, 2);
@@ -292,6 +296,10 @@ test('package.json scripts are pinned exactly, and CI runs node directly', () =>
   assert.match(ci, /^ {10}- os: ubuntu-latest\n {12}node: 26\n {12}coverage: true$/m);
   assert.equal(ci.split('coverage: true').length - 1, 1);
   assert.match(ci, /^ {6}- if: matrix\.coverage$/m);
+  // The release job's not waiting for CodeQL is deliberate
+  // (the PR's required checks gate the merge); the comment
+  // stating that intent stays with the job.
+  assert.match(ci, /deliberately does not wait for CodeQL/);
   assert.match(ci, /^ {6}- if: "!matrix\.coverage"$/m);
   // The development docs state the same thresholds the script
   // enforces; a gate raised in one place only would leave the

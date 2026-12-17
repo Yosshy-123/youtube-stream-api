@@ -1,8 +1,10 @@
 'use strict';
-// Shared harness for the agent tests: a raw stub proxy that
-// answers CONNECT however the test scripts it.
+// Shared harness for the agent and server tests: stub proxies
+// that answer CONNECT however the test scripts it.
 
+const http = require('http');
 const net = require('net');
+const { listen } = require('./common');
 
 function rawProxy(t, respond) {
   const state = { connections: 0, requests: 0 };
@@ -21,18 +23,61 @@ function rawProxy(t, respond) {
       }
     });
   });
-  return new Promise((resolve) =>
-    server.listen(0, '127.0.0.1', () => {
-      t.after(() => {
-        for (const s of sockets) s.destroy();
-        server.close();
-      });
-      resolve({ state, url: `http://127.0.0.1:${server.address().port}` });
-    })
-  );
+  return listen(server).then(() => {
+    t.after(() => {
+      for (const s of sockets) s.destroy();
+      server.close();
+    });
+    return { state, url: `http://127.0.0.1:${server.address().port}` };
+  });
 }
 
-const connectOnce = (agent) =>
-  new Promise((resolve) => agent.createConnection({ host: 'www.youtube.com' }, (e, s) => resolve({ e, s })));
+// An HTTP stub proxy that refuses every CONNECT with a bare
+// 502, so a boot warmup or session fetch pointed at it fails
+// fast and never touches the real network. onConnect, when
+// given, replaces the refusal (it answers the socket itself);
+// state.connects counts every CONNECT either way.
+async function refusingProxy(t, onConnect) {
+  const state = { connects: 0 };
+  const sockets = new Set();
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    state.connects++;
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+    if (onConnect) onConnect(req, socket, state);
+    else socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  });
+  await listen(proxy);
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    proxy.close();
+  });
+  return { proxy, state, url: `http://127.0.0.1:${proxy.address().port}` };
+}
 
-module.exports = { rawProxy, connectOnce };
+// One createConnection, bounded: a CONNECT that never settles
+// resolves with a timeout error instead of hanging the test,
+// and a socket arriving after the timeout is destroyed, not
+// leaked into the agent.
+const connectOnce = (agent) =>
+  new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ e: new Error('connectOnce timed out'), s: undefined });
+    }, 10_000);
+    agent.createConnection({ host: 'www.youtube.com' }, (e, s) => {
+      if (settled) {
+        s?.destroy();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve({ e, s });
+    });
+  });
+
+module.exports = { rawProxy, refusingProxy, connectOnce };

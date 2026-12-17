@@ -1,5 +1,5 @@
 'use strict';
-// Service tests: expired sources, producer-only cooldown evidence
+// Service tests: expired sources, IOS_PRODUCER-only cooldown evidence
 // and recorded-failure hygiene.
 
 const test = require('node:test');
@@ -18,7 +18,7 @@ const {
 
 test('gone alignment extends a hit entry that lapses while the fresh 404 is fetching', async () => {
   // Round 2's VISIONOS answer is a failure-cache hit whose
-  // window lapses during VR's slow fresh 404. The alignment
+  // window lapses during ANDROID_VR's slow fresh 404. The alignment
   // must still extend it to the fresh entry's gone window: a
   // sweep ahead of the alignment would delete it and spend a
   // lone VISIONOS re-fetch on the next request.
@@ -41,9 +41,9 @@ test('gone alignment extends a hit entry that lapses while the fresh 404 is fetc
       }
       return okData(name);
     },
-    { negativeCacheMs: 100, goneCacheMs: 5_000, cache: createTtlCache({ ttlMs: 50, maxEntries: 100 }) }
+    { failureCacheMs: 100, goneCacheMs: 5_000, cache: createTtlCache({ ttlMs: 50, maxEntries: 100 }) }
   );
-  await svc.getStreams('ABCDEFGHIJK'); // VISIONOS 404 recorded for 100ms; VR + IOS answer
+  await svc.getStreams('ABCDEFGHIJK'); // VISIONOS 404 recorded for 100ms; ANDROID_VR + IOS answer
   assert.equal(visionosCalls, 1);
   await sleep(70); // source caches lapse; the failure hit is still live
   vrGone = true;
@@ -93,7 +93,7 @@ test('a round queued in the limiter resolves its session at job start, not at qu
     session,
     retryDelaysMs: [0, 0],
     refusalCooldownMs: 0,
-    negativeCacheMs: 15_000,
+    failureCacheMs: 15_000,
     goneCacheMs: 60_000,
     bodyCacheTtlMs: 60_000,
   });
@@ -208,10 +208,10 @@ test('Retry-After holds the failure entry and suppresses the background replacem
     },
     // The plain failure window is 50ms; the Retry-After window
     // is a minute. Past 50ms the entry must still hold.
-    { session, negativeCacheMs: 50 }
+    { session, failureCacheMs: 50 }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(first.complete, true, 'IOS + VR complete the set');
+  assert.equal(first.complete, true, 'IOS + ANDROID_VR complete the set');
   await sleep(20);
   assert.equal(refreshes, 0, 'no background replacement inside the Retry-After window');
   await sleep(80); // plain failure window lapses; Retry-After window stands
@@ -245,7 +245,7 @@ test('an unknown playability status runs the fallbacks and the retry, never the 
   assert.equal(retried.payload.streams.video[0].itag, 137);
 
   // A known unplayable status on both primaries is still the
-  // gone judgement: no IOS, no producer, 404.
+  // gone judgement: no IOS, no IOS_PRODUCER, 404.
   const goneCalled = [];
   const goneSvc = makeService(async (id, client) => {
     goneCalled.push(client.context.clientName);
@@ -259,7 +259,7 @@ test('unknown status mixed with 404: the outward status follows client priority'
   // An unknown status is a 502-class failure and a known
   // unplayable status is a 404; when both appear and no refusal
   // (LOGIN_REQUIRED / HTTP 403/429) outranks them, the first
-  // failure in client-priority order (VISIONOS, IOS, VR,
+  // failure in client-priority order (VISIONOS, IOS, ANDROID_VR,
   // IOS_PRODUCER) is the outward answer — so the same mix can
   // answer 404 or 502 depending on which route said what.
   const byClient = (map) => async (id, client) => ({
@@ -358,7 +358,7 @@ test('tried fallbacks are held until a Retry-After window lapses', async () => {
     },
     // The plain failure window lapses long before the
     // Retry-After window does.
-    { negativeCacheMs: 50 }
+    { failureCacheMs: 50 }
   );
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 502);
   // The fallbacks' first attempts still ran inside the window.
@@ -410,14 +410,14 @@ test('a landed background replacement does not delete a Retry-After-held fallbac
       if (name === 'IOS_PRODUCER') return okData(name);
       return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
     },
-    { negativeCacheMs: 50 }
+    { failureCacheMs: 50 }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(first.payload.streams.video[0].itag, 299, 'producer payload answers');
+  assert.equal(first.payload.streams.video[0].itag, 299, 'IOS_PRODUCER payload answers');
   await sleep(90); // background replacement lands; plain windows lapse
   await svc.getStreams('ABCDEFGHIJK');
   // VISIONOS's entry was deleted by the landed replacement and
-  // is re-asked; IOS, held to VR's Retry-After window, is not.
+  // is re-asked; IOS, held to ANDROID_VR's Retry-After window, is not.
   assert.equal(fetches.VISIONOS, 2);
   assert.equal(fetches.IOS, 1, 'held fallback entry survives the replacement');
   assert.equal(fetches.ANDROID_VR, 1);
@@ -438,7 +438,7 @@ test('a source expired by payload time is dropped from the merge, with no replac
   assert.deepEqual(
     result.payload.streams.video.map((v) => v.itag),
     [248],
-    'only the live VR source is merged'
+    'only the live ANDROID_VR source is merged'
   );
   assert.equal(result.payload.expiresInSeconds, 21_540, 'expiry judged on live sources');
   assert.equal(result.complete, false, 'a dropped source cannot make the set complete');
@@ -449,7 +449,7 @@ test('a source expired by payload time is dropped from the merge, with no replac
 test('every answered source expired by payload time fails 502, and the next request re-fetches', async () => {
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100 });
   cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', 1), { at: Date.now() - 2_000 });
-  cache.set('vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { at: Date.now() - 2_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { at: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     called.push(client.context.clientName);
@@ -534,7 +534,7 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
 
 test('an expired IOS_PRODUCER source fails 502 and is re-fetched on the next request', async () => {
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100 });
-  cache.set('producer:ABCDEFGHIJK', okBothData('IOS_PRODUCER', 1), { at: Date.now() - 2_000 });
+  cache.set('ios_producer:ABCDEFGHIJK', okBothData('IOS_PRODUCER', 1), { at: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;
@@ -546,20 +546,20 @@ test('an expired IOS_PRODUCER source fails 502 and is re-fetched on the next req
     () => svc.getStreams('ABCDEFGHIJK'),
     (e) => e.code === 502 && e.message.includes('already-expired')
   );
-  assert.ok(!called.includes('IOS_PRODUCER'), 'producer answered from cache, then expired out');
-  // The repeat request reaches the producer again and its
+  assert.ok(!called.includes('IOS_PRODUCER'), 'IOS_PRODUCER answered from cache, then expired out');
+  // The repeat request reaches the IOS_PRODUCER again and its
   // fresh answer is served.
   const second = await svc.getStreams('ABCDEFGHIJK');
-  assert.ok(called.includes('IOS_PRODUCER'), 'producer re-fetched on the repeat request');
+  assert.ok(called.includes('IOS_PRODUCER'), 'IOS_PRODUCER re-fetched on the repeat request');
   assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [137]);
 });
 
-test('an expired VR beside a refused VISIONOS still serves the cached IOS set', async () => {
-  // VR answered (then expired) and IOS took VISIONOS's place:
+test('an expired ANDROID_VR beside a refused VISIONOS still serves the cached IOS set', async () => {
+  // ANDROID_VR answered (then expired) and IOS took VISIONOS's place:
   // the cached IOS answer is served instead of a 502, with no
   // IOS_PRODUCER fetch.
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100 });
-  cache.set('vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { at: Date.now() - 2_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { at: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;
@@ -572,7 +572,7 @@ test('an expired VR beside a refused VISIONOS still serves the cached IOS set', 
   assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [137]);
 });
 
-test('a producer-only payload does not clear the cooldown: the next video spends no retry loop', async () => {
+test('a IOS_PRODUCER-only payload does not clear the cooldown: the next video spends no retry loop', async () => {
   let refreshes = 0;
   const fetches = [];
   const session = {
@@ -586,14 +586,14 @@ test('a producer-only payload does not clear the cooldown: the next video spends
     return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
   }, { session, refusalCooldownMs: 60_000 });
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [299], 'producer alone answers');
+  assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [299], 'IOS_PRODUCER alone answers');
   // Two foreground session replacements for the retry loop, one
   // background replacement for the partial refusal.
   assert.equal(refreshes, 3);
   fetches.length = 0;
   const second = await svc.getStreams('LMNOPQRSTUV');
   assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [299]);
-  // Each client once, no retry loop: the producer success did
+  // Each client once, no retry loop: the IOS_PRODUCER success did
   // not clear the window the refusals armed. Only the background
   // replacement is spent again.
   assert.deepEqual(fetches.sort(), [
@@ -605,7 +605,7 @@ test('a producer-only payload does not clear the cooldown: the next video spends
   assert.equal(refreshes, 4, 'background replacement only, no foreground retry');
 });
 
-test('a producer-only payload arms the cooldown on its tally, provisional window or not', async () => {
+test('a IOS_PRODUCER-only payload arms the cooldown on its tally, provisional window or not', async () => {
   let refreshes = 0;
   let mode = 'seed';
   const fetches = [];
@@ -628,20 +628,20 @@ test('a producer-only payload arms the cooldown on its tally, provisional window
   }, {
     session,
     refusalCooldownMs: 60_000,
-    // The seeded VISIONOS success lapses quickly; the VR failure
+    // The seeded VISIONOS success lapses quickly; the ANDROID_VR failure
     // record (15s) stands, so the main round has one primary
     // refusing fresh and one refusing from the failure cache:
     // no provisional window can arm there.
     cache: createTtlCache({ ttlMs: 50, maxEntries: 100 }),
   });
-  await svc.getStreams('ABCDEFGHIJK'); // seed: VISIONOS ok, VR refused and recorded
+  await svc.getStreams('ABCDEFGHIJK'); // seed: VISIONOS ok, ANDROID_VR refused and recorded
   await sleep(80);
   mode = 'main';
   fetches.length = 0;
   const result = await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [299], 'producer alone answers');
-  assert.deepEqual(fetches.sort(), ['IOS', 'IOS_PRODUCER', 'VISIONOS'], 'VR refused from cache');
-  // Fresh attempts were VISIONOS, IOS and the producer; two of
+  assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [299], 'IOS_PRODUCER alone answers');
+  assert.deepEqual(fetches.sort(), ['IOS', 'IOS_PRODUCER', 'VISIONOS'], 'ANDROID_VR refused from cache');
+  // Fresh attempts were VISIONOS, IOS and the IOS_PRODUCER; two of
   // the three refused, so the tally arms the cooldown even
   // though a payload was built.
   const refreshesAfterMain = refreshes;
@@ -667,7 +667,7 @@ test('two refusals among four fresh attempts arm the cooldown', async () => {
     if (id === 'ABCDEFGHIJK') return { playabilityStatus: { status: 'UNPLAYABLE', reason: 'gone' } };
     return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
   }, { session, refusalCooldownMs: 60_000 });
-  // VISIONOS and IOS refuse; VR and the producer 404. Only one
+  // VISIONOS and IOS refuse; ANDROID_VR and the IOS_PRODUCER 404. Only one
   // primary refused, so no provisional window: the final tally
   // (2 of 4) is what arms.
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
@@ -677,7 +677,7 @@ test('two refusals among four fresh attempts arm the cooldown', async () => {
   assert.equal(refreshes, refreshesAfterFirst, 'cooldown suppresses the probe retry loop');
 });
 
-test('a producer-only success does not make an earlier round stale evidence', async () => {
+test('a IOS_PRODUCER-only success does not make an earlier round stale evidence', async () => {
   let refreshes = 0;
   let releaseA;
   const gateA = new Promise((r) => (releaseA = r));
@@ -708,7 +708,7 @@ test('a producer-only success does not make an earlier round stale evidence', as
   await sleep(400); // the window that round armed lapses
   releaseA();
   // A's tally (2 refusals of 4) predates no adaptive success:
-  // the producer-only payload in between does not stale it.
+  // the IOS_PRODUCER-only payload in between does not stale it.
   await assert.rejects(roundA, (e) => e.code === 403);
   const refreshesAfterA = refreshes;
   await assert.rejects(() => svc.getStreams('MNOPQRSTUVW'), (e) => e.code === 403);
@@ -729,10 +729,12 @@ test('recorded failure errors do not retain the session they used', async () => 
   );
   assert.equal(thrown.code, 403);
   assert.equal(thrown.sessionUsed, undefined, 'the surfaced error carries no session');
-  // The final round errors (retry primaries, IOS, producer) are
-  // the recorded ones; none retains its session (cookie and PO
-  // token ride on it) for the failure window.
-  for (const err of captured.slice(-4)) {
+  // Every error the round produced -- the final recorded ones
+  // and the primary errors a retry replaced alike -- has its
+  // session stripped (cookie and PO token ride on it), so the
+  // failure cache retains none of them for an entry's window.
+  assert.ok(captured.length > 4, 'the round retried, replacing the first primaries');
+  for (const err of captured) {
     assert.equal(err.sessionUsed, undefined);
   }
   const fetchesAfterFirst = captured.length;
@@ -766,7 +768,7 @@ test('stripping the recorded session keeps background replacement identity intac
     }
     return okData(name);
   }, { session });
-  const first = await svc.getStreams('ABCDEFGHIJK'); // IOS + VR answer
+  const first = await svc.getStreams('ABCDEFGHIJK'); // IOS + ANDROID_VR answer
   assert.equal(first.payload.streams.video[0].itag, 137);
   assert.equal(refusedError.sessionUsed, undefined, 'the recorded error was stripped');
   assert.equal(refreshFrom.length, 1, 'the background replacement was still asked');
@@ -845,7 +847,7 @@ test('a 503 Retry-After mixed into a refusal tally does not extend the cooldown 
       }
       return okBothData(name);
     },
-    { session, refusalCooldownMs: 100, negativeCacheMs: 10_000, goneCacheMs: 10_000 }
+    { session, refusalCooldownMs: 100, failureCacheMs: 10_000, goneCacheMs: 10_000 }
   );
   // Three of four fresh attempts refused, so the tally arms the
   // cooldown; its floor is the refused 429's 400ms, not the
@@ -971,7 +973,7 @@ test('a partial set that is not body-cached issues no token and spends no genera
 });
 
 test('an already-expired body deadline normalizes to null and issues no partial token', async () => {
-  // VISIONOS answers from a cache entry about to lapse; VR is
+  // VISIONOS answers from a cache entry about to lapse; ANDROID_VR is
   // slow and then refuses, so by payload time the source bound
   // is already past even though the failure window is not.
   const cache = createTtlCache({ ttlMs: 1_000, maxEntries: 100 });

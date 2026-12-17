@@ -91,26 +91,26 @@ test('field types are enforced: numeric strings coerce, wrong types become null'
   assert.deepEqual(p.streams.audio[0].track, { id: '7', label: null, isDefault: true });
 });
 
-test('adaptive sources merge: VR-only surround joins, priority source wins shared itags', () => {
+test('adaptive sources merge: ANDROID_VR-only surround joins, priority source wins shared itags', () => {
   const visionos = wrap({
     adaptiveFormats: [
       fmt({ itag: 137, url: 'https://example.com/vos-137' }),
       audioFmt({ itag: 251, bitrate: 140_000, url: 'https://example.com/vos-251' }),
     ],
   });
-  const vr = wrap({
+  const androidVr = wrap({
     adaptiveFormats: [
-      fmt({ itag: 137, url: 'https://example.com/vr-137' }),
-      audioFmt({ itag: 251, bitrate: 140_000, url: 'https://example.com/vr-251' }),
-      audioFmt({ itag: 258, bitrate: 380_000, url: 'https://example.com/vr-258' }),
+      fmt({ itag: 137, url: 'https://example.com/androidVr-137' }),
+      audioFmt({ itag: 251, bitrate: 140_000, url: 'https://example.com/androidVr-251' }),
+      audioFmt({ itag: 258, bitrate: 380_000, url: 'https://example.com/androidVr-258' }),
     ],
   });
-  const p = buildPayload('ABCDEFGHIJK', [visionos, vr]);
+  const p = buildPayload('ABCDEFGHIJK', [visionos, androidVr]);
   assert.deepEqual(p.streams.video.map((v) => v.url), ['https://example.com/vos-137']); // one copy, priority source
   assert.deepEqual(
     p.streams.audio.map((a) => [a.itag, a.url]),
     [
-      [258, 'https://example.com/vr-258'], // surround only exists in VR; highest bitrate first
+      [258, 'https://example.com/androidVr-258'], // surround only exists in ANDROID_VR; highest bitrate first
       [251, 'https://example.com/vos-251'],
     ]
   );
@@ -310,10 +310,10 @@ test('surround joins the primary group by bitrate, ahead of the default track', 
     audioFmt({ itag: 140, bitrate: 128_000, audioTrack: en, url: 'https://x.example.com/en140', mimeType: 'audio/mp4; codecs="mp4a.40.2"' }),
     audioFmt({ itag: 251, bitrate: 110_000, audioTrack: hi, url: 'https://x.example.com/hi251' }),
   ] });
-  const vr = wrap({ adaptiveFormats: [
+  const androidVr = wrap({ adaptiveFormats: [
     audioFmt({ itag: 258, bitrate: 389_000, url: 'https://x.example.com/surround258', mimeType: 'audio/mp4; codecs="mp4a.40.2"' }),
   ] });
-  const p = buildPayload('ABCDEFGHIJK', [visionos, vr]);
+  const p = buildPayload('ABCDEFGHIJK', [visionos, androidVr]);
   assert.deepEqual(p.streams.audio.map((a) => a.url),
     ['https://x.example.com/surround258', 'https://x.example.com/en251', 'https://x.example.com/en140', 'https://x.example.com/hi251']);
 });

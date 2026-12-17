@@ -28,7 +28,7 @@ const { createPotProvider } = require('./src/pot');
 const { limitConcurrency } = require('./src/limit');
 const { createTtlCache } = require('./src/cache');
 const { createStreamService } = require('./src/service');
-const { createHandler } = require('./src/app');
+const { createHandler, jsonResponseHeaders } = require('./src/app');
 
 const agent = createAgent(config.httpsProxy);
 const limitedPlayer = limitConcurrency(
@@ -54,7 +54,7 @@ const service = createStreamService({
   pot,
   retryDelaysMs: config.retryDelaysMs,
   refusalCooldownMs: config.refusalCooldownMs,
-  negativeCacheMs: config.negativeCacheMs,
+  failureCacheMs: config.failureCacheMs,
   goneCacheMs: config.goneCacheMs,
   bodyCacheTtlMs: config.cacheTtlMs,
 });
@@ -129,19 +129,19 @@ server.on('connect', (req, socket) => {
   const startedAt = process.hrtime.bigint();
   const body = JSON.stringify({ error: 'method not allowed' });
   socket.on('error', () => {});
+  // The same headers the handler's JSON responses carry
+  // (app.js), spelled onto the raw socket: there is no
+  // ServerResponse here to writeHead on, and no Date header
+  // is added for us.
+  const headers = jsonResponseHeaders(startedAt, Buffer.byteLength(body), {
+    closeConnection: true,
+    extraHeaders: { Allow: 'GET' },
+  });
   socket.end(
     [
       'HTTP/1.1 405 Method Not Allowed',
-      'Content-Type: application/json; charset=utf-8',
-      'Cache-Control: no-store',
-      'X-Content-Type-Options: nosniff',
-      'X-Cache: MISS',
-      'Vary: Accept-Encoding',
-      `X-Response-Time: ${(Number(process.hrtime.bigint() - startedAt) / 1e6).toFixed(1)}ms`,
-      'Allow: GET',
-      `Content-Length: ${Buffer.byteLength(body)}`,
+      ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
       `Date: ${new Date().toUTCString()}`,
-      'Connection: close',
       '',
       body,
     ].join('\r\n')

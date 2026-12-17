@@ -4,6 +4,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { listen } = require('../test-helpers/common');
 const { createSessionProvider } = require('../src/session');
 const https = require('https');
 const net = require('net');
@@ -40,7 +41,7 @@ test('VISITOR_DATA scan verifies matches in order and takes the first usable one
         );
       });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const s of sockets) s.destroy();
       server.close();
@@ -86,7 +87,7 @@ test('VISITOR_DATA scan verifies matches in order and takes the first usable one
       );
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     for (const s of sockets) s.destroy();
     server.close();
@@ -136,7 +137,7 @@ test('incremental token scan: split prefix, split unusable matches, over-long to
         socket.end('0\r\n\r\n');
       });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const s of sockets) s.destroy();
       server.close();
@@ -204,7 +205,7 @@ test('a small non-200 homepage body is drained, not destroyed; a large one destr
         // (reuse vs destroy) can end it.
       });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const s of sockets) s.destroy();
       server.close();
@@ -259,7 +260,7 @@ test('VISITOR_DATA scan finds a nested usable token after an unusable one, howev
       socket.end();
     });
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     for (const s of sockets) s.destroy();
     server.close();
@@ -305,7 +306,7 @@ test('an escaped VISITOR_DATA inside an over-long token is never picked up, howe
         socket.end('0\r\n\r\n');
       });
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listen(server);
     t.after(() => {
       for (const sock of sockets) sock.destroy();
       server.close();

@@ -11,8 +11,8 @@ const { httpError } = require('../src/errors');
 const http = require('http');
 const { createStreamService } = require('../src/service');
 const { createTtlCache } = require('../src/cache');
-const { sleep } = require('../test-helpers/common');
-const { mockRes, bodyCacheFields, okService } = require('../test-helpers/app');
+const { sleep, listen, waitFor } = require('../test-helpers/common');
+const { mockRes, bodyCacheFields, payloadService } = require('../test-helpers/app');
 
 test('partial payloads are body-cached only inside their window and token', async () => {
   let calls = 0;
@@ -95,8 +95,9 @@ test('body-cache deadline is the service absolute moment: gzip time does not ext
       first
     );
     assert.equal(first.code, 200);
-    // The deadline 300ms out elapsed during the 900ms gzip:
-    // nothing was stored, so the next request asks again.
+    // The plain body was stored before the gzip wait, but the
+    // deadline 300ms out elapsed during the 900ms gzip, so it
+    // is already expired and the next request asks again.
     const second = mockRes();
     await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, second);
     assert.equal(calls, 2);
@@ -169,8 +170,8 @@ test('a stored-body hit re-checks expiry and partial token after waiting for gzi
 });
 
 test('real HTTP HEAD gets 405 headers and no body', async (t) => {
-  const server = http.createServer(createHandler(okService));
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const server = http.createServer(createHandler(payloadService));
+  await listen(server);
   t.after(() => server.close());
   const { status, headers, body } = await new Promise((resolve, reject) => {
     const req = http.request(
@@ -282,24 +283,23 @@ test('pruneBodies actually deletes expired bodies before any live entry is evict
   assert.deepEqual(asked, ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC', 'DDDDDDDDDDD']);
 });
 
-test('an older payload finishing serialization late never overwrites a newer stored body', async () => {
+test('a gzip-first request stores the plain body before gzip finishes', async () => {
   let calls = 0;
-  const handle = createHandler(
-    {
-      getStreams: async () => {
-        calls++;
-        return {
-          payload: { id: 'ABCDEFGHIJK', version: calls, data: 'x'.repeat(5_000) },
-          cached: false,
-          complete: true,
-          bodyCacheUntil: Date.now() + 60_000,
-          roundSeq: calls, // the round's sequence, fixed by the service
-        };
-      },
-    }
-  );
-  // Hold the first payload's gzip so its store lands after the
-  // second payload's, even though it was handed over first.
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      return {
+        payload: { id: 'ABCDEFGHIJK', version: calls, data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: true,
+        bodyCacheUntil: Date.now() + 60_000,
+        roundSeq: calls,
+      };
+    },
+  });
+  // Hold the first payload's gzip: while it is still running, a
+  // repeat request must already be a body-cache hit on the
+  // stored plain body, not a second round for the same video.
   const originalGzip = zlib.gzip;
   let releaseGzip = null;
   zlib.gzip = (buf, options, cb) => {
@@ -311,25 +311,106 @@ test('an older payload finishing serialization late never overwrites a newer sto
       { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
       firstRes
     );
-    const deadline = Date.now() + 10_000;
-    while (!releaseGzip && Date.now() < deadline) await sleep(5);
-    assert.ok(releaseGzip, 'first payload is held in gzip');
-    // A newer payload for the same video stores first (plain: no gzip wait).
+    await waitFor(() => releaseGzip, 'the gzip to start and be held');
     const secondRes = mockRes();
     await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, secondRes);
-    assert.equal(JSON.parse(secondRes.body.toString()).version, 2);
+    assert.equal(secondRes.headers['X-Cache'], 'HIT');
+    assert.equal(JSON.parse(secondRes.body.toString()).version, 1);
+    assert.equal(calls, 1, 'no second round while the first gzip is held');
     releaseGzip();
     await first;
     assert.equal(JSON.parse(zlib.gunzipSync(firstRes.body).toString()).version, 1);
   } finally {
     zlib.gzip = originalGzip;
   }
-  // The stored body is still the newer one.
+});
+
+test('an older round returning late never overwrites a newer stored body', async () => {
+  let calls = 0;
+  let releaseFirst = null;
+  const firstGate = new Promise((r) => (releaseFirst = r));
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      const version = calls;
+      // The first round returns after the second has stored.
+      if (version === 1) await firstGate;
+      return {
+        payload: { id: 'ABCDEFGHIJK', version, data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: true,
+        bodyCacheUntil: Date.now() + 60_000,
+        roundSeq: version, // the round's sequence, fixed by the service
+      };
+    },
+  });
+  const firstRes = mockRes();
+  const first = handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, firstRes);
+  await waitFor(() => calls === 1, 'the first round to start');
+  const secondRes = mockRes();
+  await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, secondRes);
+  assert.equal(JSON.parse(secondRes.body.toString()).version, 2);
+  releaseFirst();
+  await first;
+  assert.equal(JSON.parse(firstRes.body.toString()).version, 1);
+  // The stored body is still the newer one: the older round's
+  // late store was refused by the sequence guard.
   const thirdRes = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, thirdRes);
   assert.equal(thirdRes.headers['X-Cache'], 'HIT');
   assert.equal(JSON.parse(thirdRes.body.toString()).version, 2, 'older store did not overwrite');
   assert.equal(calls, 2);
+});
+
+test('a failed gzip is recorded: later hits serve plain without retrying compression', async () => {
+  let calls = 0;
+  let gzipCalls = 0;
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      return {
+        payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: true,
+        bodyCacheUntil: Date.now() + 60_000,
+        roundSeq: calls,
+      };
+    },
+  });
+  const originalGzip = zlib.gzip;
+  zlib.gzip = (buf, options, cb) => {
+    gzipCalls++;
+    cb(new Error('compression exploded'));
+  };
+  try {
+    // First request plain: stored without compression.
+    const first = mockRes();
+    await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, first);
+    assert.equal(first.code, 200);
+    // A gzip hit attempts the lazy compression once, fails,
+    // and serves the plain body.
+    const second = mockRes();
+    await handle(
+      { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
+      second
+    );
+    assert.equal(second.headers['X-Cache'], 'HIT');
+    assert.equal(second.headers['Content-Encoding'], undefined);
+    assert.equal(gzipCalls, 1);
+    // Later gzip hits serve plain at once: the failure is
+    // recorded on the entry, not retried per hit.
+    const third = mockRes();
+    await handle(
+      { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
+      third
+    );
+    assert.equal(third.headers['X-Cache'], 'HIT');
+    assert.equal(third.headers['Content-Encoding'], undefined);
+    assert.equal(gzipCalls, 1, 'compression not retried after a recorded failure');
+    assert.equal(calls, 1);
+  } finally {
+    zlib.gzip = originalGzip;
+  }
 });
 
 test('the body deadline is stored as given: handover delay does not extend it', async () => {
@@ -356,7 +437,7 @@ test('the body deadline is stored as given: handover delay does not extend it', 
 });
 
 test('integration: a complete set stays body-cached after the background replacement lands', async () => {
-  // VISIONOS refuses (403) while IOS + VR answer whole: the set
+  // VISIONOS refuses (403) while IOS + ANDROID_VR answer whole: the set
   // is complete and its body is cached. The background session
   // replacement then lands and deletes the VISIONOS failure
   // entry — but a complete body is not dropped for that, so the
@@ -395,7 +476,7 @@ test('integration: a complete set stays body-cached after the background replace
     },
     retryDelaysMs: [0, 0],
     refusalCooldownMs: 0,
-    negativeCacheMs: 15_000,
+    failureCacheMs: 15_000,
     goneCacheMs: 60_000,
     bodyCacheTtlMs: 60_000,
   });
@@ -408,10 +489,7 @@ test('integration: a complete set stays body-cached after the background replace
   // Let the background replacement land (deleting the VISIONOS
   // failure entry), then ask again.
   releaseReplacement();
-  const deadline = Date.now() + 10_000;
-  while (!replacementLanded && Date.now() < deadline) {
-    await sleep(5);
-  }
+  await waitFor(() => replacementLanded, 'the background replacement to land');
   assert.ok(replacementLanded, 'background replacement landed');
   await sleep(30); // deletion settles
   const fetchesBefore = fetches.length;
@@ -424,7 +502,7 @@ test('integration: a complete set stays body-cached after the background replace
 });
 
 test('absolute-form request target routes by its pathname and query; asterisk-form is 404', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   for (const url of [
     'http://localhost:8080/api/stream?id=ABCDEFGHIJK',
     'https://example.com/api/stream?id=ABCDEFGHIJK&extra=1',
@@ -530,7 +608,7 @@ test('a GET carrying an unread body closes the connection after the response', a
   // bytes would be parsed as the next request. The response
   // therefore carries Connection: close and the socket is not
   // kept alive — on the success path and on errors alike.
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   for (const headers of [{ 'content-length': '5' }, { 'transfer-encoding': 'chunked' }]) {
     const res = mockRes();
     await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers }, res);

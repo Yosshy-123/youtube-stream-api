@@ -10,18 +10,11 @@ const { EventEmitter } = require('events');
 const net = require('net');
 const tls = require('tls');
 
-const { sleep } = require('../test-helpers/common');
-const { rawProxy, connectOnce } = require('../test-helpers/agent');
+const { listen, waitFor } = require('../test-helpers/common');
+const { rawProxy, refusingProxy, connectOnce } = require('../test-helpers/agent');
 
 test('an invalid CONNECT target is refused before any socket opens', async (t) => {
-  let connects = 0;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
-    connects++;
-    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-  });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy, state } = await refusingProxy(t);
   const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
   for (const options of [
@@ -38,17 +31,19 @@ test('an invalid CONNECT target is refused before any socket opens', async (t) =
     });
     assert.ok(err.message.includes('invalid target'), JSON.stringify(options));
   }
-  assert.equal(connects, 0, 'no CONNECT reached the proxy');
+  assert.equal(state.connects, 0, 'no CONNECT reached the proxy');
 });
 
 test('destroy cancels queued and pending CONNECTs and refuses new ones', async (t) => {
   const proxySockets = new Set();
+  let connects = 0;
   const proxy = http.createServer();
   proxy.on('connect', (req, socket) => {
+    connects++;
     proxySockets.add(socket);
     socket.on('error', () => {});
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const sock of proxySockets) sock.destroy();
     proxy.close();
@@ -64,7 +59,7 @@ test('destroy cancels queued and pending CONNECTs and refuses new ones', async (
       })
     );
   }
-  await sleep(250); // let the pending CONNECTs reach the proxy
+  await waitFor(() => connects >= 16, 'the pending CONNECTs to reach the proxy');
   agent.destroy();
   const errors = await Promise.all(outcomes);
   assert.equal(errors.length, 20);
@@ -91,7 +86,7 @@ test('dropped queued husks are compacted without losing live entries', async (t)
     socket.on('error', () => {});
     socket.resume();
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of sockets) s.destroy();
     proxy.close();
@@ -111,8 +106,7 @@ test('dropped queued husks are compacted without losing live entries', async (t)
         );
       })
   );
-  const deadline = Date.now() + 10_000;
-  while (connects < 1 && Date.now() < deadline) await sleep(5);
+  await waitFor(() => connects >= 1, 'the first CONNECT to be pending');
   assert.equal(connects, 1, 'only the first CONNECT is pending');
   // Drop every queued entry except the last two, crossing the
   // compaction threshold while the pending slot stays stalled.
@@ -122,11 +116,10 @@ test('dropped queued husks are compacted without losing live entries', async (t)
   // Freeing the slot starts the first surviving entry, then
   // the next: compaction lost neither and kept their order.
   controllers[0].abort();
-  const startDeadline = Date.now() + 10_000;
-  while (connects < 2 && Date.now() < startDeadline) await sleep(5);
+  await waitFor(() => connects >= 2, 'the next CONNECT to start');
   assert.equal(connects, 2, 'first surviving queued connection started');
   controllers[total - 2].abort();
-  while (connects < 3 && Date.now() < startDeadline) await sleep(5);
+  await waitFor(() => connects >= 3, 'the following CONNECT to start');
   assert.equal(connects, 3, 'second surviving queued connection started');
   controllers[total - 1].abort();
   const errors = await Promise.all(outcomes);
@@ -143,7 +136,7 @@ test('a 101 CONNECT answer fails at once, not at the deadline', async (t) => {
     // then hold the socket open: a close-delimited read would
     // wait out the whole CONNECT deadline here.
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of sockets) s.destroy();
     proxy.close();
@@ -171,7 +164,7 @@ test('Transfer-Encoding without chunked delimits the CONNECT error body by close
       'HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello world'
     );
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => proxy.close());
   const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
@@ -196,7 +189,7 @@ test('a TLS session ticket is offered on the next tunnelled connection', async (
     socket.on('error', () => {});
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of proxySockets) s.destroy();
     proxy.close();
@@ -240,7 +233,7 @@ test('a TLS handshake failure drops the offered session ticket', async (t) => {
     socket.on('error', () => {});
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of proxySockets) s.destroy();
     proxy.close();
@@ -396,7 +389,7 @@ test('the TLS session cache caps at 16 entries, least recently stored first out'
     socket.on('error', () => {});
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of proxySockets) s.destroy();
     proxy.close();
@@ -448,7 +441,7 @@ test('the latest TLS session ticket is kept, and a dropped one does not revive',
     socket.on('error', () => {});
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of proxySockets) s.destroy();
     proxy.close();

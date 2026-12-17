@@ -10,7 +10,8 @@ const http = require('http');
 const net = require('net');
 const path = require('path');
 const { createHandler } = require('../src/app');
-const { childEnv, request, freePort, waitFor } = require('../test-helpers/common');
+const { childEnv, request, freePort, waitFor, listen, raceTimeout, sleep } = require('../test-helpers/common');
+const { refusingProxy } = require('../test-helpers/agent');
 
 // Windows has no SIGTERM delivery to child processes; kill()
 // terminates the child outright, so graceful-shutdown behavior
@@ -18,46 +19,72 @@ const { childEnv, request, freePort, waitFor } = require('../test-helpers/common
 const noSigterm = process.platform === 'win32' && 'no SIGTERM on Windows';
 
 // Spawn server.js on a free port, pointed at the stub proxy, and
-// wait for its listening line. stderr is accumulated from the
-// start (and drained, so a chatty child cannot block on a full
-// pipe) and rides along in the failure message when the child
-// exits early or never starts: the reason is in that output, not
-// in the exit code alone.
+// wait for its listening line. stdout and stderr are accumulated
+// from the start (and drained, so a chatty child cannot block
+// on a full pipe) and ride along in the failure message when
+// the child exits early or never starts: the reason is in that
+// output, not in the exit code alone.
+//
+// The free port is probed, not reserved (see freePort): another
+// process can claim it before the child listens, which is the
+// one early exit that is not the server's fault. That failure
+// alone -- an early exit whose output says it failed to
+// listen -- is retried on a fresh port, a bounded number of
+// times; every other early exit, and a start that never
+// completes, fails at once with both streams shown.
 async function spawnServer(t, proxy) {
-  const port = await freePort();
-  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: childEnv({
-      PORT: String(port),
-      HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
-      POT_PROVIDER_URL: '',
-      CACHE_TTL_MS: '',
-    }),
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  t.after(() => child.kill('SIGKILL'));
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (d) => (stdout += d));
-  child.stderr.on('data', (d) => (stderr += d));
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`server did not start in time; stderr: ${stderr}`)),
-      10_000
-    );
-    const onData = () => {
-      if (stdout.includes('listening')) {
-        clearTimeout(timer);
-        child.stdout.removeListener('data', onData);
-        resolve();
-      }
-    };
-    child.stdout.on('data', onData);
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`server exited early: ${code}; stderr: ${stderr}`));
+  for (let attempt = 1; ; attempt++) {
+    const port = await freePort();
+    const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+      env: childEnv({
+        PORT: String(port),
+        HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+        POT_PROVIDER_URL: '',
+        CACHE_TTL_MS: '',
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-  });
-  return { child, port };
+    t.after(() => child.kill('SIGKILL'));
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `server did not start in time; stdout: ${stdout}; stderr: ${stderr}`
+              )
+            ),
+          10_000
+        );
+        const onData = () => {
+          if (stdout.includes('listening')) {
+            clearTimeout(timer);
+            child.stdout.removeListener('data', onData);
+            child.removeListener('exit', onExit);
+            resolve();
+          }
+        };
+        const onExit = (code) => {
+          clearTimeout(timer);
+          const err = new Error(
+            `server exited early: ${code}; stdout: ${stdout}; stderr: ${stderr}`
+          );
+          err.failedToListen = stderr.includes('failed to listen');
+          reject(err);
+        };
+        child.stdout.on('data', onData);
+        child.once('exit', onExit);
+      });
+      return { child, port };
+    } catch (err) {
+      if (!err.failedToListen || attempt >= 3) throw err;
+      // The probed port was claimed in between: try a fresh one.
+    }
+  }
 }
 
 // Send raw bytes and collect one response. The exchange ends
@@ -129,24 +156,29 @@ const exitOf = (child) =>
 // so an API request is genuinely in flight upstream until the
 // stall ends. state.connects counts every CONNECT the proxy saw.
 async function spawnStallingServer(t) {
-  const state = { connects: 0, delayMs: 0 };
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
+  const state = { connects: 0, answered: 0, delayMs: 0 };
+  const { proxy } = await refusingProxy(t, (req, socket) => {
     state.connects++;
-    socket.on('error', () => {});
     setTimeout(() => {
       try {
         socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+        state.answered++;
       } catch {
         // Client already gone; nothing to answer.
       }
     }, state.delayMs);
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
   const { child, port } = await spawnServer(t, proxy);
-  await waitFor(() => state.connects >= 2, 'boot warmup spent its two session CONNECTs');
-  await new Promise((r) => setTimeout(r, 100));
+  await waitFor(
+    () => state.connects >= 2 && state.answered >= 2,
+    'boot warmup spent and answered its two session CONNECTs'
+  );
+  // The child still has to process those refusals and settle
+  // its warmup before a test raises delayMs and counts
+  // CONNECTs from a known state; nothing observable from here
+  // marks that moment, so the settle window is widened rather
+  // than tight.
+  await sleep(250);
   return { child, port, state };
 }
 
@@ -154,10 +186,7 @@ test('server.js boots and serves the handler', async (t) => {
   // The boot warmup fetches visitor sessions upstream; point it at
   // a stub proxy that refuses CONNECT so the test never touches
   // the real network.
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy } = await refusingProxy(t);
   const { port } = await spawnServer(t, proxy);
 
   const notFound = await request(port, 'GET', '/nope');
@@ -178,14 +207,7 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
   // macOS and Windows.
   await new Promise((r) => blocker.listen(0, r));
   t.after(() => blocker.close());
-  let connects = 0;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
-    connects++;
-    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-  });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy, state } = await refusingProxy(t);
   const result = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: childEnv({
       PORT: String(blocker.address().port),
@@ -200,14 +222,11 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
   assert.ok(`${result.stderr}${result.stdout}`.includes('failed to listen'));
   // Warmup runs only after a successful listen: a process that
   // never listened spends no upstream session fetch.
-  assert.equal(connects, 0, 'no boot warmup CONNECT on listen failure');
+  assert.equal(state.connects, 0, 'no boot warmup CONNECT on listen failure');
 });
 
 test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection', { skip: noSigterm }, async (t) => {
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy } = await refusingProxy(t);
   const { child, port } = await spawnServer(t, proxy);
   // Leave an idle keep-alive socket open: shutdown must drop it
   // instead of waiting out the keep-alive timeout.
@@ -224,10 +243,7 @@ test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection
   const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
   const started = Date.now();
   child.kill('SIGTERM');
-  const { code, signal } = await Promise.race([
-    exited,
-    new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout' }), 8_000)),
-  ]);
+  const { code, signal } = await raceTimeout(exited, 8_000, { code: null, signal: 'timeout' });
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0);
   assert.ok(Date.now() - started < 5_000, `shutdown was prompt: ${Date.now() - started}ms`);
@@ -237,12 +253,8 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
   // The stub proxy stalls each post-warmup CONNECT for 700ms, so
   // the request is genuinely in flight when SIGTERM lands;
   // shutdown must let it complete, then exit 0.
-  let connects = 0;
   let delayMs = 0;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
-    connects++;
-    socket.on('error', () => {});
+  const { proxy, state } = await refusingProxy(t, (req, socket) => {
     setTimeout(() => {
       try {
         socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
@@ -251,17 +263,13 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
       }
     }, delayMs);
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
   const { child, port } = await spawnServer(t, proxy);
   // Let the boot warmup's CONNECTs land and settle, then stall
-  // every later CONNECT.
-  const warmupDeadline = Date.now() + 10_000;
-  while (connects < 2 && Date.now() < warmupDeadline) {
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  assert.equal(connects, 2, 'boot warmup spent its two session CONNECTs');
-  await new Promise((r) => setTimeout(r, 100));
+  // every later CONNECT. The child's settle after the refusals
+  // is not observable from here, so the window is widened.
+  await waitFor(() => state.connects >= 2, 'boot warmup CONNECTs to land');
+  assert.equal(state.connects, 2, 'boot warmup spent its two session CONNECTs');
+  await sleep(250);
   delayMs = 700;
 
   const started = Date.now();
@@ -282,11 +290,8 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
     req.end();
   });
   // Wait until the request is in flight upstream, then signal.
-  const inflightDeadline = Date.now() + 10_000;
-  while (connects < 3 && Date.now() < inflightDeadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  assert.ok(connects >= 3, 'the API request reached upstream before SIGTERM');
+  await waitFor(() => state.connects >= 3, 'the API request CONNECT to start');
+  assert.ok(state.connects >= 3, 'the API request reached upstream before SIGTERM');
   const exited = new Promise((resolve) =>
     child.once('exit', (code, signal) => resolve({ code, signal, at: Date.now() }))
   );
@@ -294,10 +299,11 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
   const { status, body } = await response;
   assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
   assert.ok(body.includes('upstream request failed'));
-  const { code, signal, at } = await Promise.race([
-    exited,
-    new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
-  ]);
+  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
+    code: null,
+    signal: 'timeout',
+    at: Date.now(),
+  }));
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0);
   assert.ok(at >= respondedAt, 'exit waited for the in-flight response');
@@ -326,7 +332,7 @@ test('requestTimeout bounds receiving a request, not the handler wait after it a
   server.headersTimeout = 800;
   server.requestTimeout = 1_000;
   server.connectionsCheckingInterval = 50;
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections?.();
     server.close();
@@ -358,10 +364,7 @@ test('requestTimeout bounds receiving a request, not the handler wait after it a
 });
 
 test('CONNECT is answered 405, Expect gets the final response, unknown methods get 400', async (t) => {
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy } = await refusingProxy(t);
   const { child, port } = await spawnServer(t, proxy);
 
   // CONNECT is answered, not dropped: 405 with Allow: GET and the
@@ -449,9 +452,7 @@ test('SIGTERM does not cut a CONNECT answer the client has not read yet', { skip
   socket.on('data', (c) => (data += c));
   const closed = new Promise((resolve) => socket.once('close', resolve));
   socket.resume(); // an explicit pause() is not undone by the data listener alone
-  let closeTimer;
-  await Promise.race([closed, new Promise((r) => (closeTimer = setTimeout(r, 8_000)))]);
-  clearTimeout(closeTimer);
+  await raceTimeout(closed, 8_000, undefined);
   assert.ok(data.startsWith('HTTP/1.1 405 '), `CONNECT answer survived shutdown: ${data}`);
   assert.ok(data.includes('\r\nAllow: GET\r\n'));
   assert.ok(
@@ -463,12 +464,10 @@ test('SIGTERM does not cut a CONNECT answer the client has not read yet', { skip
   const { status, body } = await response;
   assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
   assert.ok(body.includes('upstream request failed'));
-  let exitTimer;
-  const { code, signal } = await Promise.race([
-    exited,
-    new Promise((r) => (exitTimer = setTimeout(() => r({ code: null, signal: 'timeout' }), 8_000))),
-  ]);
-  clearTimeout(exitTimer);
+  const { code, signal } = await raceTimeout(exited, 8_000, {
+    code: null,
+    signal: 'timeout',
+  });
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0);
 });
@@ -503,10 +502,11 @@ test('SIGTERM finishes a keep-alive in-flight request, then exits without waitin
   const { status, body } = await response;
   assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
   assert.ok(body.includes('upstream request failed'));
-  const { code, signal, at } = await Promise.race([
-    exited,
-    new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
-  ]);
+  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
+    code: null,
+    signal: 'timeout',
+    at: Date.now(),
+  }));
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0);
   assert.ok(at >= respondedAt, 'exit waited for the in-flight response');
@@ -514,10 +514,7 @@ test('SIGTERM finishes a keep-alive in-flight request, then exits without waitin
 });
 
 test('SIGTERM exits promptly with sockets that never completed a request', { skip: noSigterm }, async (t) => {
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy } = await refusingProxy(t);
   const { child, port } = await spawnServer(t, proxy);
   // One socket sends partial headers, one sends nothing: neither
   // holds a request in flight, so shutdown closes both at once
@@ -536,10 +533,11 @@ test('SIGTERM exits promptly with sockets that never completed a request', { ski
   const exited = exitOf(child);
   const started = Date.now();
   child.kill('SIGTERM');
-  const { code, signal, at } = await Promise.race([
-    exited,
-    new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
-  ]);
+  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
+    code: null,
+    signal: 'timeout',
+    at: Date.now(),
+  }));
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0);
   assert.ok(at - started < 5_000, `shutdown was prompt: ${at - started}ms`);
@@ -566,11 +564,12 @@ test('SIGTERM lets both pipelined responses on one socket finish', { skip: noSig
   const exited = exitOf(child);
   const started = Date.now();
   child.kill('SIGTERM');
-  await Promise.race([closed, new Promise((r) => setTimeout(r, 8_000))]);
-  const { code, signal, at } = await Promise.race([
-    exited,
-    new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
-  ]);
+  await raceTimeout(closed, 8_000, undefined);
+  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
+    code: null,
+    signal: 'timeout',
+    at: Date.now(),
+  }));
   assert.equal((data.match(/HTTP\/1\.1 \d{3}/g) || []).length, 2, `both responses arrived: ${data}`);
   assert.ok(data.includes('HTTP/1.1 502 '));
   assert.ok(data.includes('HTTP/1.1 404 '));
@@ -603,10 +602,11 @@ test('a second shutdown signal forces immediate exit, same or different', { skip
     assert.equal(child.exitCode, null, `${first} alone does not cut the request off`);
     const secondAt = Date.now();
     child.kill(second);
-    const { code, signal, at } = await Promise.race([
-      exited,
-      new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
-    ]);
+    const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
+      code: null,
+      signal: 'timeout',
+      at: Date.now(),
+    }));
     assert.equal(signal, null, `${second} after ${first}: exited on its own`);
     assert.equal(code, 0, `${second} after ${first}: same exit code as the force timer`);
     assert.ok(at - secondAt < 3_000, `${second} after ${first} forced exit promptly: ${at - secondAt}ms`);
@@ -615,10 +615,7 @@ test('a second shutdown signal forces immediate exit, same or different', { skip
 });
 
 test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header cap', async (t) => {
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'));
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
+  const { proxy } = await refusingProxy(t);
   const { port } = await spawnServer(t, proxy);
 
   // The 417 keeps the connection alive (chunked, empty body):
