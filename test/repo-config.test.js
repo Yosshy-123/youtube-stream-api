@@ -158,7 +158,10 @@ test('both workflows keep their weekly schedule trigger', () => {
     const text = read(rel);
     assert.match(
       text,
-      new RegExp(`^ {2}schedule:\\s*\\n {4}- cron: '${cron.replace(/\*/g, '\\*')}'$`, 'm'),
+      new RegExp(
+        `^ {2}schedule:\\s*\\n {4}- cron: '${cron.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'$`,
+        'm'
+      ),
       `${rel} must keep its weekly schedule trigger at ${cron}`
     );
     assert.equal((text.match(/- cron:/g) || []).length, 1, `${rel} has exactly one cron line`);
