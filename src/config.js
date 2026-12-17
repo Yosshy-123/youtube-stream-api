@@ -42,11 +42,16 @@ if (httpsProxy) parseProxyUrl(httpsProxy);
 const potProviderUrl = process.env.POT_PROVIDER_URL?.trim() || null; // optional bgutil PO token provider, e.g. http://127.0.0.1:4416
 if (potProviderUrl) parsePotProviderUrl(potProviderUrl);
 
+// Floored to whole ms; a value that floors below 1 (e.g. 0.5) is
+// invalid like 0, not a way to disable the cache.
+const parseCacheTtlMs = () => {
+  const v = Math.floor(numEnv('CACHE_TTL_MS', CACHE_TTL_DEFAULT_MS));
+  return v >= 1 ? Math.min(v, CACHE_TTL_MAX_MS) : CACHE_TTL_DEFAULT_MS;
+};
+
 module.exports = {
   port: parsePort(process.env.PORT),
-  // Floored to whole ms; a value that floors below 1 (e.g. 0.5) is
-  // invalid like 0, not a way to disable the cache.
-  cacheTtlMs: (() => { const v = Math.floor(numEnv('CACHE_TTL_MS', CACHE_TTL_DEFAULT_MS)); return v >= 1 ? Math.min(v, CACHE_TTL_MAX_MS) : CACHE_TTL_DEFAULT_MS; })(),
+  cacheTtlMs: parseCacheTtlMs(),
   cacheMaxEntries: 1_000,
   // Byte budgets beside the entry-count caps: unreachable at normal
   // entry sizes (tens of KB); they bound retained memory when

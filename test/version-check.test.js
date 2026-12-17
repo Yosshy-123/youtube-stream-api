@@ -3,7 +3,13 @@
 // requirement and its Dependabot exemption, and log sanitizing.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseSemver, compareSemver, checkVersionBump, sanitizeForLog } = require('../scripts/check-version-bump');
+const {
+  parseSemver,
+  compareSemver,
+  checkVersionBump,
+  sanitizeForLog,
+  stripBom,
+} = require('../scripts/check-version-bump');
 
 test('semver precedence follows the spec ordering', () => {
   const order = [
@@ -261,6 +267,48 @@ test('the CLI tolerates a UTF-8 BOM in package.json and the changed-file list', 
     );
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Dependabot/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stripBom drops exactly one leading BOM', () => {
+  assert.equal(stripBom('\uFEFF{"version":"1.0.0"}'), '{"version":"1.0.0"}');
+  assert.equal(stripBom('\uFEFF\uFEFFx'), '\uFEFFx');
+  assert.equal(stripBom('x'), 'x');
+  assert.equal(stripBom(''), '');
+});
+
+test('an empty changed-files argument is not an absent one', () => {
+  // Absent: a Dependabot author and sender are exempt. Given as
+  // an empty string (an unset shell variable, say): it names no
+  // file, and the CLI fails closed instead of taking the
+  // sender fallback the caller did not ask for.
+  const { spawnSync } = require('child_process');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-empty-arg-'));
+  try {
+    const base = path.join(dir, 'base.json');
+    const head = path.join(dir, 'head.json');
+    fs.writeFileSync(base, '{"version":"1.1.0"}');
+    fs.writeFileSync(head, '{"version":"1.1.0"}');
+    const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
+    const absent = spawnSync(
+      process.execPath,
+      [script, base, head, 'dependabot[bot]', 'dependabot[bot]'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(absent.status, 0, absent.stderr);
+    const empty = spawnSync(
+      process.execPath,
+      [script, base, head, 'dependabot[bot]', 'dependabot[bot]', ''],
+      { encoding: 'utf8' }
+    );
+    assert.equal(empty.status, 1);
+    assert.match(empty.stderr, /version check failed/);
+    assert.doesNotMatch(empty.stdout, /not required/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -65,7 +65,7 @@ jobs:
       # what "check" or "test" means and pass its own gate.
       - run: node scripts/check-syntax.js
       - if: matrix.coverage
-        run: node --test --experimental-test-coverage --test-coverage-lines=97 --test-coverage-branches=92 --test-coverage-functions=93
+        run: node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
       - if: "!matrix.coverage"
         run: node --test
 
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: node --test --experimental-test-coverage --test-coverage-lines=97 --test-coverage-branches=92 --test-coverage-functions=93
+      - run: node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
 
   # One stable check name standing for the whole matrix plus the
   # coverage gate, so branch protection can require all of it

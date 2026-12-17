@@ -38,6 +38,10 @@ const MAX_CONNECT_RESPONSE_BYTES = 131_072; // 128KiB
 const MAX_IDLE_PROXY_SOCKETS = 16;
 const IDLE_PROXY_SOCKET_MS = 30_000;
 
+// Strip the brackets of an IPv6 literal spelling; any other
+// host passes through unchanged.
+const bareHost = (host) => host.replace(/^\[(.*)\]$/, '$1');
+
 // Validate and normalize an HTTPS_PROXY value. Only http:// proxies
 // are supported (the CONNECT itself is plaintext HTTP), and the port
 // must be written out explicitly — a proxy on the default port is
@@ -83,7 +87,7 @@ function parseProxyUrl(raw) {
   const rawPath = rawPathAt === -1 ? '' : afterScheme.slice(rawPathAt);
   if (rawPath !== '' && rawPath !== '/') throw invalid();
 
-  const authority = text.slice(text.indexOf('://') + 3).split(/[/?#]/, 1)[0];
+  const authority = afterScheme.split(/[/?#]/, 1)[0];
   // Credentials need a username: ":pass@" (and a bare "@") is a
   // malformed authority, not an anonymous proxy with a password.
   const userinfo = authority.includes('@')
@@ -120,7 +124,7 @@ function parseProxyUrl(raw) {
   // credentials at the wrong place, and a control character has no
   // business in a credential at all. Both are startup errors.
   if (/[:\x00-\x1f\x7f]/.test(username)) throw invalid();
-  const hostname = url.hostname.replace(/^\[(.*)\]$/, '$1');
+  const hostname = bareHost(url.hostname);
   return { hostname, port, username, password };
 }
 
@@ -132,6 +136,19 @@ const connectSignalOf = (options) =>
     : options.signal instanceof AbortSignal
       ? options.signal
       : null;
+
+// The one rule for every agent callback in this file: its
+// exception never propagates. The callback is the agent's own
+// plumbing; letting it escape into a socket event handler,
+// abort listener or timer would crash the process over one
+// connection.
+const answerSafely = (cb, err, sock) => {
+  try {
+    cb(err, sock);
+  } catch {
+    if (sock) sock.destroy();
+  }
+};
 
 const connectDeadlineMs = (options) =>
   typeof options.timeout === 'number' && options.timeout > 0
@@ -156,6 +173,7 @@ function createProxySocketPool() {
     socket.removeListener('close', socket._poolDrop);
     socket.removeListener('timeout', socket._poolDrop);
     socket.removeListener('readable', socket._poolDrop);
+    delete socket._poolDrop;
   };
   const drop = (socket) => {
     const i = idle.indexOf(socket);
@@ -221,9 +239,18 @@ function parseConnectHead(buffer) {
   // head full of repeated lines cost quadratic copying.
   const headers = {};
   for (const line of lines.slice(1)) {
+    // A header line is exactly "name: value": a line with no
+    // colon, whitespace before the colon (including a folded
+    // continuation line), or a name that is not a token is a
+    // malformed head, not a line to skip or trim into shape --
+    // the framing headers below decide socket reuse, so they
+    // are only trusted in their exact spelling.
     const colon = line.indexOf(':');
-    if (colon === -1) continue;
-    const name = line.slice(0, colon).trim().toLowerCase();
+    const rawName = colon === -1 ? '' : line.slice(0, colon);
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(rawName)) {
+      throw new Error('proxy CONNECT failed: malformed response');
+    }
+    const name = rawName.toLowerCase();
     if (
       name !== 'transfer-encoding' &&
       name !== 'content-length' &&
@@ -260,6 +287,7 @@ const TLS_OPTION_NAMES = [
   'pskCallback', 'minDHSize', 'enableTrace',
   'allowPartialTrustChain', 'certificateCompression',
   'privateKeyEngine', 'privateKeyIdentifier', 'highWaterMark',
+  'handshakeTimeout', 'maxSendFragment',
 ];
 const tlsOptionsOf = (options) => {
   const out = {};
@@ -270,14 +298,14 @@ const tlsOptionsOf = (options) => {
   // (with a socket supplied, tls.connect ignores it for dialling):
   // an IP-literal target has no SNI name, and its identity check
   // still needs the address the caller named.
-  out.host = options.host.replace(/^\[(.*)\]$/, '$1');
+  out.host = bareHost(options.host);
   // An explicitly spelled servername is the caller's, empty
   // string included (SNI off, as a direct connection would
   // honour it). Unspelled, it defaults to the host — except an
   // IP literal, which never names an SNI host.
   if (options.servername !== undefined) {
     out.servername = options.servername;
-  } else if (!net.isIP(options.host.replace(/^\[(.*)\]$/, '$1'))) {
+  } else if (!net.isIP(bareHost(options.host))) {
     out.servername = options.host;
   }
   return out;
@@ -294,8 +322,7 @@ const tlsOptionsOf = (options) => {
 const isValidConnectTarget = (host, port) => {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
   if (typeof host !== 'string' || host === '' || host.length > 253) return false;
-  const bare =
-    host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const bare = bareHost(host);
   if (bare.includes(':')) {
     // IPv6 literal: hex groups and colons (an embedded IPv4 tail
     // carries dots); zone ids are not a CONNECT target.
@@ -309,12 +336,7 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   if (!isValidConnectTarget(options.host, targetPort)) {
     // Answered through the callback, never thrown into the
     // agent's plumbing, and no socket is opened for it.
-    const err = new Error('proxy CONNECT failed: invalid target');
-    try {
-      cb(err);
-    } catch {
-      // See pumpQueue(): callback exceptions never propagate.
-    }
+    answerSafely(cb, new Error('proxy CONNECT failed: invalid target'));
     return () => {};
   }
   const targetHost =
@@ -350,9 +372,9 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
         if (reusable) pool.release(socket);
         else socket.destroy();
       }
-      cb(err);
+      answerSafely(cb, err);
     } else {
-      cb(null, sock);
+      answerSafely(cb, null, sock);
     }
   };
   // A failure inside the TLS handshake — as opposed to the CONNECT
@@ -378,10 +400,6 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   }, deadlineMs);
   timer.unref();
 
-  if (signal?.aborted) {
-    done(abortError());
-    return;
-  }
   if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
   let head = null; // parsed response head, once complete
@@ -472,7 +490,6 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     // The proxy half-closed. A body delimited by the close is
     // complete now (and the socket is not reusable); anything else
     // is a truncated answer.
-    if (head && head.statusCode >= 200 && head.statusCode < 300) return;
     if (phase === 'body' && kind === 'close') {
       if (closeBodyBytes > MAX_CONNECT_ERROR_BODY_BYTES) {
         done(new Error('proxy CONNECT error body too large'));
@@ -484,9 +501,12 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     retryOrFail(new Error('proxy CONNECT failed: socket closed'));
   };
 
+  // A comma-separated header value as its lower-cased tokens.
+  const headerTokens = (value) =>
+    (value || '').toLowerCase().split(',').map((t) => t.trim());
   const bodyKind = (parsed) => {
-    const encoding = (parsed.headers['transfer-encoding'] || '').toLowerCase();
-    if (/(^|,)\s*chunked\s*$/.test(encoding)) return 'chunked';
+    const encoding = headerTokens(parsed.headers['transfer-encoding']);
+    if (encoding[encoding.length - 1] === 'chunked') return 'chunked';
     // A Transfer-Encoding that does not end in chunked delimits
     // the body by the close; a Content-Length beside it is
     // ignored, not a length to trust for socket reuse.
@@ -496,16 +516,15 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
   };
 
   const reusableAfter = (parsed) => {
-    const connection = (parsed.headers.connection || '').toLowerCase();
-    const proxyConnection = (parsed.headers['proxy-connection'] || '').toLowerCase();
+    const connection = headerTokens(parsed.headers.connection);
+    const proxyConnection = headerTokens(parsed.headers['proxy-connection']);
     // Either header saying close ends reuse; keep-alive in either
     // is enough for an HTTP/1.0 answer.
-    if (/(^|,)\s*close\s*(,|$)/.test(connection)) return false;
-    if (/(^|,)\s*close\s*(,|$)/.test(proxyConnection)) return false;
+    if (connection.includes('close') || proxyConnection.includes('close')) return false;
     if (
       parsed.httpVersion === '1.0' &&
-      !/(^|,)\s*keep-alive\s*(,|$)/.test(connection) &&
-      !/(^|,)\s*keep-alive\s*(,|$)/.test(proxyConnection)
+      !connection.includes('keep-alive') &&
+      !proxyConnection.includes('keep-alive')
     ) {
       return false;
     }
@@ -638,6 +657,22 @@ function connectViaProxy(proxy, pool, options, cb, deadlineMs = connectDeadlineM
     while (buf.length && !settled) {
       if (chunkState === 'data') {
         const take = Math.min(buf.length, chunkDataRemaining);
+        // The last two bytes counted in chunkDataRemaining are
+        // the chunk's trailing CRLF, verified as they arrive (a
+        // fragment boundary can split them): a chunk not ending
+        // in CRLF is malformed framing, and its socket is
+        // destroyed rather than reused on a guess about where
+        // the body ended.
+        if (chunkDataRemaining - take < 2) {
+          const crAt = chunkDataRemaining - 2;
+          const lfAt = chunkDataRemaining - 1;
+          if (
+            (crAt >= 0 && crAt < take && buf[crAt] !== 0x0d) ||
+            (lfAt < take && buf[lfAt] !== 0x0a)
+          ) {
+            throw new Error('proxy CONNECT failed: malformed response');
+          }
+        }
         countResponseBytes(take);
         chunkDataRemaining -= take;
         chunkConsumed += take;
@@ -781,7 +816,7 @@ function createAgent(proxyUrl) {
     // through the handle connectViaProxy returned. Neither may
     // start or complete a connection into a destroyed agent.
     for (const entry of [...startedEntries]) entry.cancel?.();
-    for (let i = head; i < queue.length; i++) {
+    for (let i = queueHead; i < queue.length; i++) {
       const entry = queue[i];
       if (!entry || entry.dropped || entry.started) continue;
       entry.dropped = true;
@@ -792,14 +827,10 @@ function createAgent(proxyUrl) {
       entry.options = null;
       entry.signal = null;
       entry.onAbort = null;
-      try {
-        answer(new Error('proxy CONNECT failed: agent destroyed'));
-      } catch {
-        // See pumpQueue().
-      }
+      answerSafely(answer, new Error('proxy CONNECT failed: agent destroyed'));
     }
     queue.length = 0;
-    head = 0;
+    queueHead = 0;
     husks = 0;
     destroyAgent();
   };
@@ -810,8 +841,8 @@ function createAgent(proxyUrl) {
   // signal and deadline (queue wait counts toward it), so it never
   // starts a CONNECT for a request that is already gone.
   let pending = 0;
-  const queue = []; // entries waiting for a pending slot, oldest first; consumed via head
-  let head = 0;
+  const queue = []; // entries waiting for a pending slot, oldest first; consumed via queueHead
+  let queueHead = 0;
   // Dropped entries still in the queue (see dropQueued): pump()
   // skips them, but abort churn during a stall would retain one
   // husk per aborted request until a slot frees. When husks
@@ -819,14 +850,14 @@ function createAgent(proxyUrl) {
   // their order; the threshold keeps the scan amortized.
   let husks = 0;
   const compactQueue = () => {
-    if (husks <= 1024 || husks * 2 < queue.length - head) return;
+    if (husks <= 1024 || husks * 2 < queue.length - queueHead) return;
     let write = 0;
-    for (let read = head; read < queue.length; read++) {
+    for (let read = queueHead; read < queue.length; read++) {
       const entry = queue[read];
       if (entry && !entry.dropped) queue[write++] = entry;
     }
     queue.length = write;
-    head = 0;
+    queueHead = 0;
     husks = 0;
   };
   // Entries whose CONNECT is in flight. pump() consumes their
@@ -834,23 +865,36 @@ function createAgent(proxyUrl) {
   const startedEntries = new Set();
 
   const pumpQueue = () => {
-    while (pending < agent.maxSockets && head < queue.length) {
-      const entry = queue[head];
-      queue[head++] = null; // release the consumed slot at once
-      if (head > 1024 && head * 2 >= queue.length) {
-        queue.splice(0, head);
-        head = 0;
+    while (pending < agent.maxSockets && queueHead < queue.length) {
+      const entry = queue[queueHead];
+      queue[queueHead++] = null; // release the consumed slot at once
+      if (queueHead > 1024 && queueHead * 2 >= queue.length) {
+        queue.splice(0, queueHead);
+        queueHead = 0;
       }
       if (entry.dropped) {
         husks--;
         continue; // aborted/timed out while queued; already answered
       }
-      entry.started = true;
-      startedEntries.add(entry);
       clearTimeout(entry.timer);
       if (entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
+      const remainingMs = entry.deadlineAt - performance.now();
+      if (remainingMs <= 0) {
+        // The deadline passed while queued (its timer and this
+        // selection raced): answer the timeout without starting
+        // a CONNECT the deadline would only tear down after one
+        // request had already been sent.
+        const answer = entry.cb;
+        entry.cb = null;
+        entry.options = null;
+        entry.signal = null;
+        entry.onAbort = null;
+        answerSafely(answer, new Error('proxy CONNECT timeout'));
+        continue;
+      }
+      entry.started = true;
+      startedEntries.add(entry);
       pending++;
-      const remainingMs = Math.max(0, entry.deadlineAt - performance.now());
       // Node's agent key distinguishes the TLS options a session
       // was negotiated under. The fallback key (a direct
       // createConnection caller without one) is only
@@ -870,31 +914,42 @@ function createAgent(proxyUrl) {
             tlsSessions.delete(sessionKey);
           }
         }
-        if (sock && typeof sock.on === 'function') {
-          // Tickets can arrive after the handshake (TLS 1.3), so
-          // the listener outlives the connect callback. A socket
-          // that errors drops the session it was offered: a
-          // rejected resumption must not be offered forever.
-          sock.once('session', (session) => {
+        if (sock && typeof sock.on === 'function' && typeof sock.once === 'function') {
+          // Tickets can arrive after the handshake (TLS 1.3), and
+          // more than one can arrive on one socket: keep the
+          // latest, so the listener outlives the connect callback
+          // and is not spent on the first ticket. It ends with the
+          // socket, though: an error drops the session this socket
+          // was offered (a rejected resumption must not be offered
+          // forever), and error or close removes the listener, so
+          // a late 'session' event cannot revive a dropped ticket
+          // — nor store one into a destroyed agent's cleared cache.
+          // A plain close drops nothing: the cached ticket is for
+          // the next connection, after this socket is gone.
+          const onSession = (session) => {
+            if (destroyed) return;
             tlsSessions.delete(sessionKey);
             tlsSessions.set(sessionKey, session);
             while (tlsSessions.size > TLS_SESSION_CACHE_MAX) {
               tlsSessions.delete(tlsSessions.keys().next().value);
             }
-          });
-          if (offeredSession) {
-            sock.once('error', () => {
-              if (tlsSessions.get(sessionKey) === offeredSession) {
-                tlsSessions.delete(sessionKey);
-              }
-            });
-          }
+          };
+          const onSocketClose = () => sock.removeListener('session', onSession);
+          const onSocketError = () => {
+            onSocketClose();
+            if (
+              offeredSession &&
+              tlsSessions.get(sessionKey) === offeredSession
+            ) {
+              tlsSessions.delete(sessionKey);
+            }
+          };
+          sock.on('session', onSession);
+          sock.once('error', onSocketError);
+          sock.once('close', onSocketClose);
         }
-        // The one rule for every agent callback in this file: its
-        // exception never propagates. The callback is the agent's
-        // own plumbing; letting it escape into a socket event
-        // handler, abort listener or timer would crash the process
-        // over one connection, and here it must also not leak the
+        // Callback exceptions never propagate (see
+        // answerSafely), and here one must also not leak the
         // pending slot and wedge every later connection.
         try {
           entry.cb(err, sock);
@@ -909,9 +964,9 @@ function createAgent(proxyUrl) {
     }
     // Fully drained: drop the consumed prefix at once instead of
     // retaining completed entries until the compaction threshold.
-    if (head === queue.length && head > 0) {
+    if (queueHead === queue.length && queueHead > 0) {
       queue.length = 0;
-      head = 0;
+      queueHead = 0;
       husks = 0;
     }
   };
@@ -941,22 +996,13 @@ function createAgent(proxyUrl) {
 
   agent.createConnection = (options, cb) => {
     if (destroyed) {
-      try {
-        cb(new Error('proxy CONNECT failed: agent destroyed'));
-      } catch {
-        // See pumpQueue().
-      }
+      answerSafely(cb, new Error('proxy CONNECT failed: agent destroyed'));
       return;
     }
     const signal = connectSignalOf(options);
     if (signal?.aborted) {
-      // Already aborted before anything started: answer at once
-      // (callback exceptions: see pumpQueue()).
-      try {
-        cb(abortError());
-      } catch {
-        // See pumpQueue().
-      }
+      // Already aborted before anything started: answer at once.
+      answerSafely(cb, abortError());
       return;
     }
     const entry = {
@@ -985,11 +1031,7 @@ function createAgent(proxyUrl) {
       entry.signal = null;
       entry.onAbort = null;
       compactQueue();
-      try {
-        answer(err);
-      } catch {
-        // See pumpQueue().
-      }
+      answerSafely(answer, err);
     };
     entry.onAbort = () => dropQueued(abortError());
     entry.timer = setTimeout(

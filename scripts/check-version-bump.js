@@ -19,6 +19,14 @@
 // so every accepted version names a tag that can actually be
 // created and locked.
 //
+// This file is also the shared home of the helpers the other
+// scripts need (sanitizeForLog, stripBom, semver): the version
+// job extracts this one file from the base branch and runs it
+// alone, so it must not require anything but Node builtins —
+// a sibling module would not be there. The other scripts
+// import the shared helpers from here instead, so they cannot
+// drift from the copy that judges pull requests.
+//
 // Dependabot pull requests are exempt from raising the version:
 // they only bump the workflows' action pins, and a raise for that
 // would mint a release of unchanged code. The author must be
@@ -33,6 +41,12 @@
 const fs = require('fs');
 
 const MAX_VERSION_LENGTH = 249;
+
+// A UTF-8 BOM is an editor artifact, not content: drop the one
+// leading BOM, if any. A second one is content and stays.
+function stripBom(text) {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
+}
 
 // Escape C0/C1/DEL control characters (tab becomes a space) in
 // unverified strings headed for the workflow log, so embedded
@@ -51,7 +65,7 @@ const SEMVER_RE =
 
 function parseSemver(text) {
   if (typeof text !== 'string' || text.length > MAX_VERSION_LENGTH) return null;
-  if (/\.lock$/i.test(text)) return null;
+  if (text.toLowerCase().endsWith('.lock')) return null;
   const match = SEMVER_RE.exec(text);
   if (!match) return null;
   return {
@@ -153,16 +167,19 @@ function checkVersionBump(baseVersion, headVersion, author, sender, changedFiles
 if (require.main === module) {
   const [baseFile, headFile, author, sender, changedFilesFile] = process.argv.slice(2);
   try {
-    // A UTF-8 BOM is an editor artifact, not a version change;
-    // JSON.parse would refuse the whole file over it.
-    const readText = (file) => fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const readText = (file) => stripBom(fs.readFileSync(file, 'utf8'));
     const readVersion = (file) => JSON.parse(readText(file)).version;
-    const changedFiles = changedFilesFile
-      ? readText(changedFilesFile)
-          .split('\n')
-          .map((line) => line.replace(/\r$/, ''))
-          .filter(Boolean)
-      : undefined;
+    // An absent changed-files argument falls back to the sender
+    // arm of the exemption; an empty-string argument is a given
+    // argument naming no file, and reading it fails closed
+    // instead of silently taking that fallback.
+    const changedFiles =
+      changedFilesFile !== undefined
+        ? readText(changedFilesFile)
+            .split('\n')
+            .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+            .filter(Boolean)
+        : undefined;
     const result = checkVersionBump(
       readVersion(baseFile),
       readVersion(headFile),
@@ -180,4 +197,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { parseSemver, compareSemver, checkVersionBump, sanitizeForLog };
+module.exports = { parseSemver, compareSemver, checkVersionBump, sanitizeForLog, stripBom };

@@ -24,10 +24,18 @@
 const { isWellFormedHostname } = require('./hostname');
 
 const MAX_NUMERIC_LENGTH = 64;
+const NUMERIC_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+const HEX_BYTE_RE = /^[0-9a-fA-F]{2}$/;
+const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
+const CODECS_PARAM_RE = /^\s*codecs\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/i;
+const MIME_KIND_RE = /^(video|audio)\/[^/;\s]+/i;
+const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
+const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
+const IPV6_GROUP_RE = /^[0-9a-f]{1,4}$/;
 const numRaw = (v) => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
   if (typeof v !== 'string' || v.length > MAX_NUMERIC_LENGTH) return null;
-  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(v.trim())) return null;
+  if (!NUMERIC_RE.test(v.trim())) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
@@ -86,7 +94,7 @@ const MIN_EXPIRES_IN_SECONDS = 1;
 // accepted, as MIME parameter syntax allows. An empty codecs
 // value (codecs="") states no codec: null, like a missing one.
 function parseMime(mimeType) {
-  const m = mimeType.match(/^[^/;\s]+\/([^/;\s]+)/);
+  const m = mimeType.match(MIME_SUBTYPE_RE);
   const parameters = [];
   let start = 0;
   let inQuotes = false;
@@ -110,7 +118,7 @@ function parseMime(mimeType) {
   parameters.push(mimeType.slice(start));
   let codecs = null;
   for (const parameter of parameters.slice(1)) {
-    const c = parameter.match(/^\s*codecs\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/i);
+    const c = parameter.match(CODECS_PARAM_RE);
     if (!c) continue;
     codecs = c[1] !== undefined ? c[1] : c[2];
     break;
@@ -218,7 +226,7 @@ function isDrc(url) {
       } else if (
         text[i] === '%' &&
         parseInt(text.slice(i + 1, i + 3), 16) === ch.charCodeAt(0) &&
-        /^[0-9a-fA-F]{2}$/.test(text.slice(i + 1, i + 3))
+        HEX_BYTE_RE.test(text.slice(i + 1, i + 3))
       ) {
         i += 3;
       } else {
@@ -232,7 +240,7 @@ function isDrc(url) {
   // spelled inside another parameter's value is part of that
   // value.
   const query = beforeFragment.slice(question + 1);
-  const parameterRe = /(?:^|&)(?=x|%78)/gi;
+  const parameterRe = /(?:^|&)(?=x|%78)/g;
   let parameterMatch;
   while ((parameterMatch = parameterRe.exec(query)) !== null) {
     if (parameterMatch[0] === '') parameterRe.lastIndex++;
@@ -253,7 +261,7 @@ function isDrc(url) {
       if (flagEnd === valueEnd || query[flagEnd] === ':') return true;
       if (query[flagEnd] !== '%') return false;
       const hex = query.slice(flagEnd + 1, flagEnd + 3);
-      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return true; // malformed remainder
+      if (!HEX_BYTE_RE.test(hex)) return true; // malformed remainder
       const byte = parseInt(hex, 16);
       const isFlagChar =
         (byte >= 0x30 && byte <= 0x39) ||
@@ -283,7 +291,7 @@ function isDrc(url) {
       if (segmentStart === -1 || segmentStart > valueEnd) continue;
       const first = query[segmentStart];
       const flagStart =
-        first === 'd' || first === 'D' || (first === '%' && query.slice(segmentStart + 1, segmentStart + 3) === '64');
+        first === 'd' || (first === '%' && query.slice(segmentStart + 1, segmentStart + 3) === '64');
       if (flagStart && flagsAt(segmentStart)) return true;
     }
   }
@@ -475,7 +483,7 @@ const ipv6Groups = (host) => {
   const halves = host.split('::');
   if (halves.length > 2) return null;
   const parse = (part) =>
-    part === '' ? [] : part.split(':').map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+    part === '' ? [] : part.split(':').map((g) => (IPV6_GROUP_RE.test(g) ? parseInt(g, 16) : NaN));
   const head = parse(halves[0]);
   const tail = halves.length === 2 ? parse(halves[1]) : [];
   const groups =
@@ -523,7 +531,7 @@ const isNonPublicHost = (hostname) => {
   if (NON_PUBLIC_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) {
     return true;
   }
-  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  const v4 = host.match(IPV4_RE);
   if (v4) return isNonPublicIpv4(Number(v4[1]), Number(v4[2]), Number(v4[3]));
   if (host.includes(':')) {
     // IPv6 literal (zone ids never name a public stream host).
@@ -562,7 +570,7 @@ const isNonPublicHost = (hostname) => {
 const isUsableUrl = (url) => {
   if (typeof url !== 'string' || url.length > MAX_URL_LENGTH) return false;
   if (/[\x00-\x20\x7f\\]/.test(url)) return false;
-  const authority = url.match(/^https:\/\/([^/?#\\]+)/i)?.[1];
+  const authority = url.match(HTTPS_AUTHORITY_RE)?.[1];
   if (!authority || authority.includes('@')) return false;
   let parsed;
   try {
@@ -610,7 +618,7 @@ const classifyFormat = (f) => {
   if (isUsableUrl(f?.url) && typeof f.mimeType === 'string' && f.mimeType.length <= MAX_MIME_LENGTH) {
     // A non-empty subtype is required: "video/" and "video/; ..."
     // name no container at all.
-    const kind = f.mimeType.match(/^(video|audio)\/[^/;\s]+/i)?.[1].toLowerCase();
+    const kind = f.mimeType.match(MIME_KIND_RE)?.[1].toLowerCase();
     if (kind) {
       const mime = parseMime(f.mimeType);
       // No codecs stated (or an empty codecs="") is usable with
@@ -678,7 +686,7 @@ const expiresInSecondsOf = (data) => {
   if (
     typeof raw === 'string' &&
     raw.length <= MAX_NUMERIC_LENGTH &&
-    /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(raw.trim())
+    NUMERIC_RE.test(raw.trim())
   ) {
     const n = Number(raw);
     if (n === Infinity) return MAX_EXPIRES_IN_SECONDS;

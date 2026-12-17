@@ -9,6 +9,17 @@ const { createTtlCache } = require('../src/cache');
 
 const get = (cache, key) => cache.getEntry(key)?.value;
 
+// Wait until a stored entry's own expiry has passed, judged by
+// the expiry set() reported -- condition polling, not a fixed
+// sleep that must land inside a window between two expiries.
+const waitPastExpiry = async (stored) => {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < stored.expiresAt && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(Date.now() >= stored.expiresAt, 'entry expiry reached');
+};
+
 test('set/getEntry round-trip and TTL expiry', async () => {
   const cache = createTtlCache({ ttlMs: 20, maxEntries: 10 });
   cache.set('a', 1);
@@ -94,9 +105,9 @@ test('getEntry and set report the entry expiry', () => {
 test('overflow sweeps expired entries before evicting live ones', async () => {
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 3 });
   cache.set('live-oldest', 1);
-  cache.set('short-lived', 2, { ttlMs: 20 });
+  const shortLived = cache.set('short-lived', 2, { ttlMs: 20 });
   cache.set('live-newest', 3);
-  await new Promise((r) => setTimeout(r, 40)); // short-lived expires
+  await waitPastExpiry(shortLived);
   cache.set('incoming', 4); // overflow: the expired entry goes, not the oldest live one
   assert.equal(get(cache, 'live-oldest'), 1);
   assert.equal(get(cache, 'short-lived'), undefined);
@@ -140,8 +151,8 @@ test('byte-budget overflow sweeps expired entries before evicting live ones', as
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 2_000 });
   const big = 'x'.repeat(400);
   cache.set('live', big);
-  cache.set('short-lived', big, { ttlMs: 20 });
-  await new Promise((r) => setTimeout(r, 40));
+  const shortLived = cache.set('short-lived', big, { ttlMs: 20 });
+  await waitPastExpiry(shortLived);
   cache.set('incoming', big); // over budget only with the expired entry counted
   assert.equal(get(cache, 'live'), big);
   assert.equal(get(cache, 'short-lived'), undefined);
@@ -217,12 +228,15 @@ test('a value wider than the estimate node cap is over-budget by length alone', 
   assert.equal(get(cache, 'nested'), undefined);
 });
 
-test('staged expiries sweep in turn at a full cache, live entries untouched', async () => {
+test('staged expiries sweep in turn at a full cache, live entries untouched', () => {
+  // Expiries are staged with explicit store times in the past,
+  // so each sweep is judged deterministically: no fixed sleep
+  // has to land between one entry expiring and the next.
+  const now = Date.now();
   const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 3 });
   cache.set('live-oldest', 1);
-  cache.set('short-lived', 2, { ttlMs: 20 });
-  cache.set('mid-lived', 3, { ttlMs: 120 });
-  await new Promise((r) => setTimeout(r, 40)); // short-lived expires
+  cache.set('short-lived', 2, { ttlMs: 20, at: now - 1_000 }); // already expired
+  cache.set('mid-lived', 3, { ttlMs: 60_000 });
   cache.set('incoming', 4); // sweep takes the expired entry, no live eviction
   assert.equal(get(cache, 'live-oldest'), 1);
   assert.equal(get(cache, 'short-lived'), undefined);
@@ -233,8 +247,11 @@ test('staged expiries sweep in turn at a full cache, live entries untouched', as
   cache.set('next', 5);
   assert.equal(get(cache, 'live-oldest'), undefined);
   assert.equal(get(cache, 'mid-lived'), 3);
-  await new Promise((r) => setTimeout(r, 120)); // mid-lived expires
-  cache.set('last', 6); // its expiry is swept, live entries stay
+  // Mid-lived now expires (staged the same way, in place): its
+  // expiry is swept on the next overflow, live entries stay.
+  // The re-set itself fits the cache, so nothing is evicted yet.
+  cache.set('mid-lived', 3, { ttlMs: 20, at: Date.now() - 1_000 });
+  cache.set('last', 6);
   assert.equal(get(cache, 'mid-lived'), undefined);
   assert.equal(get(cache, 'incoming'), 4);
   assert.equal(get(cache, 'next'), 5);

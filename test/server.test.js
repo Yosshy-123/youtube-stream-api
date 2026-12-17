@@ -5,42 +5,17 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const http = require('http');
 const net = require('net');
 const path = require('path');
+const { createHandler } = require('../src/app');
+const { childEnv, request, freePort, waitFor } = require('../test-helpers/common');
 
 // Windows has no SIGTERM delivery to child processes; kill()
 // terminates the child outright, so graceful-shutdown behavior
 // cannot be observed there.
 const noSigterm = process.platform === 'win32' && 'no SIGTERM on Windows';
-
-const request = (port, method, urlPath) =>
-  new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath }, (res) => {
-      let body = '';
-      res.on('data', (c) => (body += c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
-    });
-    req.on('error', reject);
-    req.end();
-  });
-
-// No fixed ports: each boot asks the OS for a currently-free
-// loopback port, which avoids collisions with ports other
-// processes already hold. It is not a reservation: the probe
-// socket closes before the child listens (and the child binds
-// every interface), so another process could still claim the
-// port in between.
-const freePort = () =>
-  new Promise((resolve, reject) => {
-    const probe = http.createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
 
 // Spawn server.js on a free port, pointed at the stub proxy, and
 // wait for its listening line. stderr is accumulated from the
@@ -51,13 +26,12 @@ const freePort = () =>
 async function spawnServer(t, proxy) {
   const port = await freePort();
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: {
-      ...process.env,
+    env: childEnv({
       PORT: String(port),
       HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
       POT_PROVIDER_URL: '',
       CACHE_TTL_MS: '',
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   t.after(() => child.kill('SIGKILL'));
@@ -86,29 +60,64 @@ async function spawnServer(t, proxy) {
   return { child, port };
 }
 
-// Send raw bytes and collect everything until the server closes
-// the socket (or a timeout destroys it, so a hung connection
-// fails the assertions on the data instead of hanging the test).
+// Send raw bytes and collect one response. The exchange ends
+// when the response is complete -- its Content-Length is
+// satisfied, its final chunk (and trailers) arrived, or the
+// server closed the socket -- not when a keep-alive socket
+// happens to idle out. A timeout is reported as its own flag,
+// never folded into a successful-looking result: callers assert
+// it is false, so a hung connection fails as a timeout instead
+// of passing on whatever partial bytes arrived.
+const responseComplete = (buf) => {
+  const headEnd = buf.indexOf('\r\n\r\n');
+  if (headEnd === -1) return false;
+  const head = buf.subarray(0, headEnd).toString('latin1');
+  const body = buf.subarray(headEnd + 4);
+  const length = /^content-length:\s*(\d+)\s*$/im.exec(head);
+  if (length) return body.length >= Number(length[1]);
+  if (!/^transfer-encoding:.*\bchunked\b/im.test(head)) return false;
+  let offset = 0;
+  for (;;) {
+    const lineEnd = body.indexOf('\r\n', offset);
+    if (lineEnd === -1) return false;
+    const size = Number.parseInt(body.subarray(offset, lineEnd).toString('latin1'), 16);
+    if (!Number.isFinite(size)) return false;
+    offset = lineEnd + 2;
+    if (size === 0) {
+      // No trailers: one empty line. With trailers: they end at
+      // the first empty line after them.
+      const rest = body.subarray(offset).toString('latin1');
+      return rest.startsWith('\r\n') || rest.includes('\r\n\r\n');
+    }
+    if (body.length < offset + size + 2) return false;
+    offset += size + 2; // chunk data plus its trailing CRLF
+  }
+};
+
 const rawExchange = (port, text) =>
   new Promise((resolve) => {
     const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
-    let data = '';
-    const timer = setTimeout(() => socket.destroy(), 4_000);
-    socket.on('data', (c) => (data += c));
-    socket.on('error', () => {});
-    socket.on('close', () => {
+    const chunks = [];
+    let timedOut = false;
+    let settled = false;
+    const finish = (closed) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve(data);
+      socket.destroy();
+      resolve({ data: Buffer.concat(chunks).toString('latin1'), timedOut, closed });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      finish(false);
+    }, 4_000);
+    socket.on('data', (c) => {
+      chunks.push(c);
+      if (responseComplete(Buffer.concat(chunks))) finish(false);
     });
+    socket.on('error', () => {});
+    socket.on('close', () => finish(true));
   });
-
-const waitFor = async (condition, label) => {
-  const deadline = Date.now() + 10_000;
-  while (!condition() && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  assert.ok(condition(), label);
-};
 
 const exitOf = (child) =>
   new Promise((resolve) =>
@@ -163,7 +172,6 @@ test('server.js boots and serves the handler', async (t) => {
 });
 
 test('server.js exits non-zero when the port is already in use', async (t) => {
-  const { spawnSync } = require('child_process');
   const blocker = net.createServer();
   // Bind every interface like server.js does: a loopback-only
   // blocker does not conflict with an all-interfaces listen on
@@ -179,18 +187,17 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
   t.after(() => proxy.close());
   const result = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: {
-      ...process.env,
+    env: childEnv({
       PORT: String(blocker.address().port),
       HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
       POT_PROVIDER_URL: '',
       CACHE_TTL_MS: '',
-    },
+    }),
     encoding: 'utf8',
     timeout: 10_000,
   });
   assert.notEqual(result.status, 0, 'listen failure must exit non-zero');
-  assert.match(`${result.stderr}${result.stdout}`, /failed to listen/);
+  assert.ok(`${result.stderr}${result.stdout}`.includes('failed to listen'));
   // Warmup runs only after a successful listen: a process that
   // never listened spends no upstream session fetch.
   assert.equal(connects, 0, 'no boot warmup CONNECT on listen failure');
@@ -286,7 +293,7 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
   child.kill('SIGTERM');
   const { status, body } = await response;
   assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
-  assert.match(body, /upstream request failed/);
+  assert.ok(body.includes('upstream request failed'));
   const { code, signal, at } = await Promise.race([
     exited,
     new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
@@ -304,7 +311,6 @@ test('requestTimeout bounds receiving a request, not the handler wait after it a
   // them (the upstream queue) still answers 200, while a
   // request whose body never finishes arriving is cut with
   // 408 at the receiving bound.
-  const { createHandler } = require('../src/app');
   const service = {
     getStreams: async () => {
       await new Promise((r) => setTimeout(r, 2_500));
@@ -364,9 +370,10 @@ test('CONNECT is answered 405, Expect gets the final response, unknown methods g
     port,
     'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n'
   );
-  assert.match(connect, /^HTTP\/1\.1 405 /);
-  assert.match(connect, /\r\nAllow: GET\r\n/);
-  assert.match(connect, /\{"error":"method not allowed"\}$/);
+  assert.equal(connect.timedOut, false, 'CONNECT answer completed, not timed out');
+  assert.ok(connect.data.startsWith('HTTP/1.1 405 '));
+  assert.ok(connect.data.includes('\r\nAllow: GET\r\n'));
+  assert.ok(connect.data.endsWith('{"error":"method not allowed"}'));
 
   // Expect: 100-continue gets no 100: the final response answers
   // directly, without the client sending the declared body.
@@ -374,15 +381,17 @@ test('CONNECT is answered 405, Expect gets the final response, unknown methods g
     port,
     'POST /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n'
   );
-  assert.match(expectPost, /^HTTP\/1\.1 405 /);
-  assert.match(expectPost, /\r\nAllow: GET\r\n/);
-  assert.ok(!expectPost.includes('100 Continue'), 'no 100 is sent for a body nobody reads');
+  assert.equal(expectPost.timedOut, false, 'Expect POST answer completed, not timed out');
+  assert.ok(expectPost.data.startsWith('HTTP/1.1 405 '));
+  assert.ok(expectPost.data.includes('\r\nAllow: GET\r\n'));
+  assert.ok(!expectPost.data.includes('100 Continue'), 'no 100 is sent for a body nobody reads');
   const expectGet = await rawExchange(
     port,
     'GET /api/stream HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n'
   );
-  assert.match(expectGet, /^HTTP\/1\.1 400 /);
-  assert.ok(!expectGet.includes('100 Continue'), 'no 100 on the GET path either');
+  assert.equal(expectGet.timedOut, false, 'Expect GET answer completed, not timed out');
+  assert.ok(expectGet.data.startsWith('HTTP/1.1 400 '));
+  assert.ok(!expectGet.data.includes('100 Continue'), 'no 100 on the GET path either');
 
   // A method name the HTTP parser does not recognize never
   // reaches the handler: the parser answers 400 and closes.
@@ -390,11 +399,78 @@ test('CONNECT is answered 405, Expect gets the final response, unknown methods g
     port,
     'FOO /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\n\r\n'
   );
-  assert.match(unknown, /^HTTP\/1\.1 400 /);
+  assert.equal(unknown.timedOut, false, 'unknown-method answer completed, not timed out');
+  assert.ok(unknown.data.startsWith('HTTP/1.1 400 '));
 
   const exited = exitOf(child);
   child.kill('SIGTERM');
   if (!noSigterm) assert.equal((await exited).code, 0);
+});
+
+test('SIGTERM does not cut a CONNECT answer the client has not read yet', { skip: noSigterm }, async (t) => {
+  // The CONNECT answer is written straight to the socket, not
+  // through a ServerResponse: shutdown must still count it as
+  // in flight, not destroy the socket as idle under an answer
+  // the client has not consumed. A stalled API request holds
+  // the shutdown grace open while the answer is read back.
+  const { child, port, state } = await spawnStallingServer(t);
+  state.delayMs = 700;
+  const response = new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path: '/api/stream?id=ABCDEFGHIJK', agent: false },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve({ status: res.statusCode, body }));
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  await waitFor(() => state.connects >= 3, 'the API request reached upstream before SIGTERM');
+
+  // A paused client: the CONNECT is sent and its answer arrives
+  // in the client's buffer unread (readableLength proves the
+  // server has answered), so the answer is still unconsumed
+  // when shutdown starts.
+  const socket = net.connect(port, '127.0.0.1');
+  socket.on('error', () => {});
+  t.after(() => socket.destroy());
+  await new Promise((resolve) => socket.once('connect', resolve));
+  socket.pause();
+  socket.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+  await waitFor(() => socket.readableLength > 0, 'the CONNECT answer arrived unread');
+
+  const exited = exitOf(child);
+  child.kill('SIGTERM');
+  // Only now consume the answer: it must arrive whole, head and
+  // body, and the socket must close cleanly after it.
+  let data = '';
+  socket.on('data', (c) => (data += c));
+  const closed = new Promise((resolve) => socket.once('close', resolve));
+  socket.resume(); // an explicit pause() is not undone by the data listener alone
+  let closeTimer;
+  await Promise.race([closed, new Promise((r) => (closeTimer = setTimeout(r, 8_000)))]);
+  clearTimeout(closeTimer);
+  assert.ok(data.startsWith('HTTP/1.1 405 '), `CONNECT answer survived shutdown: ${data}`);
+  assert.ok(data.includes('\r\nAllow: GET\r\n'));
+  assert.ok(
+    data.endsWith('{"error":"method not allowed"}'),
+    `CONNECT answer body arrived whole, not cut: ${data}`
+  );
+  assert.equal(responseComplete(Buffer.from(data, 'latin1')), true);
+
+  const { status, body } = await response;
+  assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
+  assert.ok(body.includes('upstream request failed'));
+  let exitTimer;
+  const { code, signal } = await Promise.race([
+    exited,
+    new Promise((r) => (exitTimer = setTimeout(() => r({ code: null, signal: 'timeout' }), 8_000))),
+  ]);
+  clearTimeout(exitTimer);
+  assert.equal(signal, null, 'process exited on its own, not by a signal');
+  assert.equal(code, 0);
 });
 
 test('SIGTERM finishes a keep-alive in-flight request, then exits without waiting', { skip: noSigterm }, async (t) => {
@@ -426,7 +502,7 @@ test('SIGTERM finishes a keep-alive in-flight request, then exits without waitin
   child.kill('SIGTERM');
   const { status, body } = await response;
   assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
-  assert.match(body, /upstream request failed/);
+  assert.ok(body.includes('upstream request failed'));
   const { code, signal, at } = await Promise.race([
     exited,
     new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
@@ -496,8 +572,8 @@ test('SIGTERM lets both pipelined responses on one socket finish', { skip: noSig
     new Promise((r) => setTimeout(() => r({ code: null, signal: 'timeout', at: Date.now() }), 8_000)),
   ]);
   assert.equal((data.match(/HTTP\/1\.1 \d{3}/g) || []).length, 2, `both responses arrived: ${data}`);
-  assert.match(data, /HTTP\/1\.1 502 /);
-  assert.match(data, /HTTP\/1\.1 404 /);
+  assert.ok(data.includes('HTTP/1.1 502 '));
+  assert.ok(data.includes('HTTP/1.1 404 '));
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0);
   assert.ok(at - started < 5_000, `shutdown was prompt: ${at - started}ms`);
@@ -545,15 +621,23 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
   t.after(() => proxy.close());
   const { port } = await spawnServer(t, proxy);
 
+  // The 417 keeps the connection alive (chunked, empty body):
+  // completion is judged by the final chunk, so this returns at
+  // once instead of waiting out a socket timeout.
   const expect = await rawExchange(
     port,
     'GET /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nExpect: banana\r\n\r\n'
   );
-  assert.match(expect, /^HTTP\/1\.1 417 /);
+  assert.equal(expect.timedOut, false, '417 completed by its final chunk, not timed out');
+  assert.ok(expect.data.startsWith('HTTP/1.1 417 '));
 
   const huge = await rawExchange(
     port,
     `GET /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nX-Pad: ${'a'.repeat(20_000)}\r\n\r\n`
   );
-  assert.match(huge, /^HTTP\/1\.1 431 /);
+  assert.equal(huge.timedOut, false, '431 answer completed, not timed out');
+  assert.ok(huge.data.startsWith('HTTP/1.1 431 '));
+  const headEnd = huge.data.indexOf('\r\n\r\n');
+  assert.notEqual(headEnd, -1, '431 head is terminated');
+  assert.equal(huge.data.slice(headEnd + 4), '', '431 carries no body');
 });

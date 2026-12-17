@@ -102,174 +102,259 @@ function fetchSession(agent) {
       if (destroyDecoded) destroyDecodedStages();
       resolve(isUsableVisitorId(visitorId) ? { visitorId, cookie } : null);
     };
+    // Declared before the timer and the request alike: the
+    // timer must never reference a request binding that a
+    // synchronous throw from https.request left uninitialized.
+    let req = null;
     const timer = setTimeout(() => {
-      req.destroy();
+      req?.destroy();
       done(null, null, { destroyDecoded: true });
     }, SESSION_FETCH_TIMEOUT_MS);
     timer.unref();
 
-    const req = https.request(
-      {
-        hostname: 'www.youtube.com',
-        path: '/',
-        method: 'GET',
-        agent,
-        timeout: 10_000,
-        maxHeaderSize: 16_384, // pinned default; see player.js
-        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip' },
-      },
-      (res) => {
-        if (res.statusCode !== 200) {
-          drainErrorBody(res, req); // bounded background drain; see drain.js
-          done(null);
-          return;
-        }
-        // Duplicate cookie names collapse to one entry, the last
-        // value winning, as a browser's cookie jar would keep them.
-        const cookieByName = new Map();
-        for (const raw of res.headers['set-cookie'] || []) {
-          const pair = raw.split(';')[0].trim();
-          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[\x21-\x7e]*$/.test(pair)) continue;
-          cookieByName.set(pair.slice(0, pair.indexOf('=')), pair);
-        }
-        const cookie = [...cookieByName.values()].join('; ') || null;
-        // Decoding: decode.js, with a smaller stage cap. More
-        // decoder stages than the cap is a failed fetch.
-        let decoded;
-        try {
-          const decodedResponse = decodeResponse(res, res.headers['content-encoding'], 512_000);
-          decoded = decodedResponse.stream;
-          decodedStages = decodedResponse.stages;
-        } catch {
-          res.on('error', () => {});
-          req.destroy();
-          done(null);
-          return;
-        }
-        let text = '';
-        let scanned = 0;
-        // Incremental scan: scanFrom is the earliest index a match
-        // could still start at; everything before it is dropped, so
-        // each chunk is searched once plus the small overlap a
-        // boundary-spanning match could still need.
-        let scanFrom = 0;
-        // The page can carry several VISITOR_DATA values; matches
-        // are verified in order and the first usable one wins. An
-        // unusable match (over-long, bad characters) is skipped,
-        // not treated as the answer, and scanning continues after
-        // it — including into later chunks.
-        const scan = () => {
-          for (;;) {
-            VISITOR_RE.lastIndex = scanFrom;
-            const m = VISITOR_RE.exec(text);
-            if (m) {
-              const decoded = decodeVisitorToken(m[1]);
-              if (decoded !== null && isUsableVisitorId(decoded)) return decoded;
-              // Skip to the closing quote itself, not past it:
-              // that quote can be the opening quote of a nested
-              // VISITOR_DATA spelled inside the unusable token
-              // ("...":"bad "VISITOR_DATA":"good"), and consuming
-              // it would lose the nested match — while a chunk
-              // boundary landing there would keep it, making the
-              // result depend on how the page was fragmented.
-              scanFrom = m.index + m[0].length - 1;
-              continue;
-            }
-            // No complete match in hand. A future match can only
-            // start at the last key occurrence whose value is still
-            // arriving and could still complete into a usable token,
-            // or inside the last key-length-minus-one characters,
-            // where a split key could still complete. Drop the rest.
-            let keepFrom = Math.max(scanFrom, text.length - (VISITOR_KEY.length - 1));
-            const lastKey = text.lastIndexOf(VISITOR_KEY);
-            if (lastKey >= scanFrom) {
-              // What follows the key may still be arriving: the
-              // whitespace and colon before the value, or the
-              // token itself. Either way the key is kept while
-              // what has arrived could still complete into a
-              // match whose token is short enough to be usable.
-              const rest = text.slice(lastKey + VISITOR_KEY.length);
-              const valueStart = /^\s*:\s*"/.exec(rest); // same \s class as VISITOR_RE
-              if (!valueStart) {
-                if (/^\s*(?::\s*)?$/.test(rest)) {
-                  keepFrom = Math.min(keepFrom, lastKey);
-                }
-              } else {
-                const tokenRest = rest.slice(valueStart[0].length);
-                // Raw spelling runs to six characters per decoded
-                // character (\uXXXX), so the still-usable bound is
-                // on raw length at that ratio. Only an unescaped
-                // quote terminates the token.
-                const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(tokenRest);
-                if (tokenRest.length <= MAX_VISITOR_ID_LENGTH * 6 && !terminated) {
-                  keepFrom = Math.min(keepFrom, lastKey);
+    try {
+      req = https.request(
+        {
+          hostname: 'www.youtube.com',
+          path: '/',
+          method: 'GET',
+          agent,
+          timeout: 10_000,
+          maxHeaderSize: 16_384, // pinned default; see player.js
+          headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip' },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            drainErrorBody(res, req); // bounded background drain; see drain.js
+            done(null);
+            return;
+          }
+          // Duplicate cookie names collapse to one entry, the last
+          // value winning, as a browser's cookie jar would keep them.
+          const cookieByName = new Map();
+          for (const raw of res.headers['set-cookie'] || []) {
+            const pair = raw.split(';')[0].trim();
+            if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[\x21-\x7e]*$/.test(pair)) continue;
+            cookieByName.set(pair.slice(0, pair.indexOf('=')), pair);
+          }
+          const cookie = [...cookieByName.values()].join('; ') || null;
+          // Decoding: decode.js, with a smaller stage cap. More
+          // decoder stages than the cap is a failed fetch.
+          let decoded;
+          try {
+            const decodedResponse = decodeResponse(res, res.headers['content-encoding'], 512_000);
+            decoded = decodedResponse.stream;
+            decodedStages = decodedResponse.stages;
+          } catch {
+            res.on('error', () => {});
+            req.destroy();
+            done(null);
+            return;
+          }
+          let text = '';
+          let scanned = 0;
+          // Incremental scan: scanFrom is the earliest index a match
+          // could still start at; everything before it is dropped, so
+          // each chunk is searched once plus the small overlap a
+          // boundary-spanning match could still need.
+          let scanFrom = 0;
+          // Inside an over-long token whose closing quote has not
+          // arrived: everything up to that quote is discarded as
+          // it comes, however it is fragmented, so an escaped
+          // VISITOR_DATA spelled inside the token can never be
+          // picked up by a chunk boundary cutting its backslash
+          // off -- and nothing of the token is retained while
+          // waiting for its end. overlongEscaped carries the
+          // escape state across the discard boundary.
+          let insideOverlongToken = false;
+          let overlongEscaped = false;
+          // The page can carry several VISITOR_DATA values; matches
+          // are verified in order and the first usable one wins. An
+          // unusable match (over-long, bad characters) is skipped,
+          // not treated as the answer, and scanning continues after
+          // it — including into later chunks.
+          const scan = () => {
+            if (insideOverlongToken) {
+              for (let i = 0; i < text.length; i++) {
+                const ch = text[i];
+                if (overlongEscaped) {
+                  overlongEscaped = false;
+                } else if (ch === '\\') {
+                  overlongEscaped = true;
+                } else if (ch === '"') {
+                  // The closing quote itself is kept, as after any
+                  // unusable match: it can open a nested key.
+                  insideOverlongToken = false;
+                  text = text.slice(i);
+                  scanFrom = 0;
+                  break;
                 }
               }
+              if (insideOverlongToken) {
+                text = '';
+                scanFrom = 0;
+                return null;
+              }
             }
-            text = text.slice(keepFrom);
-            scanFrom = 0;
-            return null;
-          }
-        };
-        let unscanned = 0;
-        const scanNow = () => {
-          if (scanTimer !== null) clearTimeout(scanTimer);
-          scanTimer = null;
-          unscanned = 0;
-          const found = scan();
-          if (found) {
+            for (;;) {
+              VISITOR_RE.lastIndex = scanFrom;
+              const m = VISITOR_RE.exec(text);
+              if (m) {
+                const decoded = decodeVisitorToken(m[1]);
+                if (decoded !== null && isUsableVisitorId(decoded)) return decoded;
+                // Skip to the closing quote itself, not past it:
+                // that quote can be the opening quote of a nested
+                // VISITOR_DATA spelled inside the unusable token
+                // ("...":"bad "VISITOR_DATA":"good"), and consuming
+                // it would lose the nested match — while a chunk
+                // boundary landing there would keep it, making the
+                // result depend on how the page was fragmented.
+                scanFrom = m.index + m[0].length - 1;
+                continue;
+              }
+              // No complete match in hand. The first key whose
+              // string value has started but not ended governs
+              // everything after it: that text is inside its token,
+              // nested spellings included, however the page was
+              // fragmented. Within the still-usable raw bound the
+              // token is kept from its key; past it the token is
+              // certainly over-long (raw spelling runs to six
+              // characters per decoded character), so the scan
+              // enters the discard state above instead of dropping
+              // the token's head and later mistaking its insides
+              // for a fresh key.
+              const valueStartRe = /"VISITOR_DATA"\s*:\s*"/g;
+              valueStartRe.lastIndex = scanFrom;
+              const started = valueStartRe.exec(text);
+              if (started) {
+                const tokenRest = text.slice(started.index + started[0].length);
+                // Only an unescaped quote terminates the token.
+                const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(tokenRest);
+                if (!terminated) {
+                  if (tokenRest.length > MAX_VISITOR_ID_LENGTH * 6) {
+                    insideOverlongToken = true;
+                    let trailing = 0;
+                    while (
+                      trailing < tokenRest.length &&
+                      tokenRest[tokenRest.length - 1 - trailing] === '\\'
+                    ) {
+                      trailing++;
+                    }
+                    overlongEscaped = trailing % 2 === 1;
+                    text = '';
+                  } else {
+                    text = text.slice(started.index);
+                  }
+                  scanFrom = 0;
+                  return null;
+                }
+              }
+              // Otherwise a future match can only start at the last
+              // key occurrence whose value is still arriving, or
+              // inside the last key-length-minus-one characters,
+              // where a split key could still complete. Drop the rest.
+              let keepFrom = Math.max(scanFrom, text.length - (VISITOR_KEY.length - 1));
+              const lastKey = text.lastIndexOf(VISITOR_KEY);
+              if (lastKey >= scanFrom) {
+                // What follows the key may still be arriving: the
+                // whitespace and colon before the value, or the
+                // token itself. Either way the key is kept while
+                // what has arrived could still complete into a
+                // match whose token is short enough to be usable.
+                const rest = text.slice(lastKey + VISITOR_KEY.length);
+                const valueStart = /^\s*:\s*"/.exec(rest); // same \s class as VISITOR_RE
+                if (!valueStart) {
+                  if (/^\s*(?::\s*)?$/.test(rest)) {
+                    keepFrom = Math.min(keepFrom, lastKey);
+                  }
+                } else {
+                  const tokenRest = rest.slice(valueStart[0].length);
+                  // Raw spelling runs to six characters per decoded
+                  // character (\uXXXX), so the still-usable bound is
+                  // on raw length at that ratio. Only an unescaped
+                  // quote terminates the token.
+                  const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(tokenRest);
+                  if (tokenRest.length <= MAX_VISITOR_ID_LENGTH * 6 && !terminated) {
+                    keepFrom = Math.min(keepFrom, lastKey);
+                  }
+                }
+              }
+              text = text.slice(keepFrom);
+              scanFrom = 0;
+              return null;
+            }
+          };
+          let unscanned = 0;
+          const scanNow = () => {
+            if (scanTimer !== null) clearTimeout(scanTimer);
+            scanTimer = null;
+            unscanned = 0;
+            const found = scan();
+            if (found) {
+              req.destroy();
+              done(found, cookie, { destroyDecoded: true });
+            }
+            return found;
+          };
+          decoded.on('data', (chunk) => {
+            text += chunk.toString('utf8');
+            // Scanning re-walks the kept overlap, so a body delivered
+            // in tiny chunks would pay that walk per chunk. Defer
+            // until a few KB have accumulated, but no longer than a
+            // short idle gap: a page that stalls after a small flush
+            // may already carry the token, and waiting for more
+            // bytes would stall the fetch until its timeout.
+            unscanned += chunk.length;
+            scanned += chunk.length;
+            if (scanned > 512_000) {
+              if (!scanNow()) {
+                req.destroy();
+                done(null, null, { destroyDecoded: true });
+              }
+              return;
+            }
+            // Discarding an over-long token needs no accumulation:
+            // scan each chunk as it arrives so none of it is held.
+            if (insideOverlongToken) {
+              scanNow();
+              return;
+            }
+            if (unscanned < 8192) {
+              // Armed once per unscanned run, not reset per chunk:
+              // a trickle below the size threshold still gets
+              // scanned within the idle bound.
+              if (scanTimer === null) {
+                scanTimer = setTimeout(scanNow, 250);
+                scanTimer.unref?.();
+              }
+              return;
+            }
+            scanNow();
+          });
+          decoded.on('end', () => {
+            done(scan(), cookie);
+          });
+          // A corrupt body errors here while the socket may still be
+          // open and streaming; destroy the request instead of
+          // leaving it to drain a body nobody reads. Whatever
+          // arrived before the error is scanned first: the token
+          // sits near the top of the page, and a body that corrupts
+          // after delivering it (a truncated gzip tail, say) has
+          // still delivered the session — the cookies arrived with
+          // the headers either way.
+          decoded.on('error', () => {
+            const found = settled ? null : scan();
             req.destroy();
             done(found, cookie, { destroyDecoded: true });
-          }
-          return found;
-        };
-        decoded.on('data', (chunk) => {
-          text += chunk.toString('utf8');
-          // Scanning re-walks the kept overlap, so a body delivered
-          // in tiny chunks would pay that walk per chunk. Defer
-          // until a few KB have accumulated, but no longer than a
-          // short idle gap: a page that stalls after a small flush
-          // may already carry the token, and waiting for more
-          // bytes would stall the fetch until its timeout.
-          unscanned += chunk.length;
-          scanned += chunk.length;
-          if (scanned > 512_000) {
-            if (!scanNow()) {
-              req.destroy();
-              done(null, null, { destroyDecoded: true });
-            }
-            return;
-          }
-          if (unscanned < 8192) {
-            // Armed once per unscanned run, not reset per chunk:
-            // a trickle below the size threshold still gets
-            // scanned within the idle bound.
-            if (scanTimer === null) {
-              scanTimer = setTimeout(scanNow, 250);
-              scanTimer.unref?.();
-            }
-            return;
-          }
-          scanNow();
-        });
-        decoded.on('end', () => {
-          done(scan(), cookie);
-        });
-        // A corrupt body errors here while the socket may still be
-        // open and streaming; destroy the request instead of
-        // leaving it to drain a body nobody reads. Whatever
-        // arrived before the error is scanned first: the token
-        // sits near the top of the page, and a body that corrupts
-        // after delivering it (a truncated gzip tail, say) has
-        // still delivered the session — the cookies arrived with
-        // the headers either way.
-        decoded.on('error', () => {
-          const found = settled ? null : scan();
-          req.destroy();
-          done(found, cookie, { destroyDecoded: true });
-        });
-      }
-    );
+          });
+        }
+      );
+    } catch {
+      // A synchronous throw creating the request is a failed
+      // fetch like any other, with the timer cleared by done().
+      done(null, null, { destroyDecoded: true });
+      return;
+    }
     req.on('timeout', () => req.destroy());
     req.on('error', () => done(null, null, { destroyDecoded: true }));
     // A 101 answer arrives as 'upgrade' (see player.js); it is not
@@ -278,9 +363,27 @@ function fetchSession(agent) {
       socket.destroy();
       done(null, null, { destroyDecoded: true });
     });
-    req.end();
+    try {
+      req.end();
+    } catch {
+      done(null, null, { destroyDecoded: true });
+    }
   });
 }
+
+const generationOf = (sess) =>
+  typeof sess?.generation === 'number' ? sess.generation : null;
+// Same session? Generations decide when both sides carry one —
+// the same visitor id with fresh cookies is a different session.
+// The PO binding is the visitor id either way. Exported for
+// service.js, which judges replacements by the same identity.
+const sameSession = (a, b) => {
+  if (!a || !b) return false;
+  const ga = generationOf(a);
+  const gb = generationOf(b);
+  if (ga !== null && gb !== null) return ga === gb;
+  return a.visitorId !== undefined && a.visitorId === b.visitorId;
+};
 
 // fetchImpl is injectable for tests; production uses the real homepage fetch.
 function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSession }) {
@@ -307,18 +410,6 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
   // in a concurrent round.
   const replacements = new Map();
 
-  const generationOf = (sess) =>
-    typeof sess?.generation === 'number' ? sess.generation : null;
-  // Same session? Generations decide when both sides carry one —
-  // the same visitor id with fresh cookies is a different session.
-  const sameSession = (a, b) => {
-    if (!a || !b) return false;
-    const ga = generationOf(a);
-    const gb = generationOf(b);
-    if (ga !== null && gb !== null) return ga === gb;
-    return a.visitorId !== undefined && a.visitorId === b.visitorId;
-  };
-
   const rememberReplacement = (previous, fresh) => {
     if (!previous?.visitorId || !fresh?.visitorId) return;
     if (sameSession(previous, fresh)) return;
@@ -332,6 +423,25 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
     while (replacements.size > REPLACEMENT_MEMORY) {
       replacements.delete(replacements.keys().next().value); // oldest first
     }
+  };
+
+  // Install a landed session into a slot, recording what it
+  // replaced for the chain below.
+  const installReplacement = (slot, fresh, previous) => {
+    slot.value = fresh;
+    slot.bornAt = Date.now();
+    slot.failedUntil = 0;
+    rememberReplacement(previous, fresh);
+  };
+  // Install the one landed replacement into every other matching
+  // slot still holding its refused copy; a slot that moved on
+  // meanwhile keeps what it holds.
+  const installIntoMatching = (matching, previousValues, starter, fresh) => {
+    matching.forEach((slot, i) => {
+      if (slot === starter) return;
+      if (!sameSession(slot.value, previousValues[i])) return;
+      installReplacement(slot, fresh, previousValues[i]);
+    });
   };
 
   // Follow the replacement chain from a session that is no longer
@@ -376,10 +486,7 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
           // id with new cookies is a new generation, and a
           // successful replacement.
           const fresh = { ...v, generation: ++nextGeneration };
-          slot.value = fresh;
-          slot.bornAt = Date.now();
-          slot.failedUntil = 0;
-          rememberReplacement(previous, fresh);
+          installReplacement(slot, fresh, previous);
         } else {
           slot.failedUntil = Date.now() + SESSION_FAILURE_COOLDOWN_MS;
         }
@@ -499,18 +606,9 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
         // success when the fetch failed; the refused session
         // itself comes back instead.
         if (!fresh?.visitorId || sameSession(fresh, starterPrevious)) return old;
-        // Install the one replacement into every other matching
-        // slot still holding its refused copy, or the pool keeps
-        // handing the refused session out from that slot. A slot
-        // that moved on meanwhile keeps what it holds.
-        matching.forEach((slot, i) => {
-          if (slot === starter) return;
-          if (!sameSession(slot.value, previousValues[i])) return;
-          slot.value = fresh;
-          slot.bornAt = Date.now();
-          slot.failedUntil = 0;
-          rememberReplacement(previousValues[i], fresh);
-        });
+        // Install into every other matching slot, or the pool
+        // keeps handing the refused session out from that slot.
+        installIntoMatching(matching, previousValues, starter, fresh);
         return fresh;
       });
     }
@@ -618,16 +716,7 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
         // handing it back would read as a landed replacement.
         return old;
       }
-      // Install the one fresh session into every other matching
-      // slot, recording each slot's own replacement chain.
-      matching.forEach((slot, i) => {
-        if (slot === starter) return;
-        if (!sameSession(slot.value, previousValues[i])) return; // moved on meanwhile
-        slot.value = fresh;
-        slot.bornAt = Date.now();
-        slot.failedUntil = 0;
-        rememberReplacement(previousValues[i], fresh);
-      });
+      installIntoMatching(matching, previousValues, starter, fresh);
       return fresh;
     });
   }
@@ -635,4 +724,4 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl = fetchSes
   return { get, refresh };
 }
 
-module.exports = { createSessionProvider };
+module.exports = { createSessionProvider, sameSession };

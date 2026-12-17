@@ -1,8 +1,9 @@
 'use strict';
 // Textual guards for configuration no runtime code exercises:
 // package.json, .gitignore, the workflows, Dependabot and release
-// notes, plus the maxHeaderSize pin in the upstream fetches. A
-// casual edit must not quietly drop what automation relies on.
+// notes, the documentation's links and stated constants, plus
+// the maxHeaderSize pin in the upstream fetches. A casual edit
+// must not quietly drop what automation relies on.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -156,12 +157,8 @@ test('both workflows keep their weekly schedule trigger', () => {
     ['.github/workflows/codeql.yml', '43 4 * * 1'],
   ]) {
     const text = read(rel);
-    assert.match(
-      text,
-      new RegExp(
-        `^ {2}schedule:\\s*\\n {4}- cron: '${cron.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'$`,
-        'm'
-      ),
+    assert.ok(
+      text.includes(`  schedule:\n    - cron: '${cron}'\n`),
       `${rel} must keep its weekly schedule trigger at ${cron}`
     );
     assert.equal((text.match(/- cron:/g) || []).length, 1, `${rel} has exactly one cron line`);
@@ -277,7 +274,7 @@ test('package.json scripts are pinned exactly, and CI runs node directly', () =>
     start: 'node server.js',
     test: 'node --test',
     'test:coverage':
-      'node --test --experimental-test-coverage --test-coverage-lines=97 --test-coverage-branches=92 --test-coverage-functions=93',
+      'node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5',
     check: 'node scripts/check-syntax.js',
   });
   const ci = read('.github/workflows/ci.yml');
@@ -296,6 +293,18 @@ test('package.json scripts are pinned exactly, and CI runs node directly', () =>
   assert.equal(ci.split('coverage: true').length - 1, 1);
   assert.match(ci, /^ {6}- if: matrix\.coverage$/m);
   assert.match(ci, /^ {6}- if: "!matrix\.coverage"$/m);
+  // The development docs state the same thresholds the script
+  // enforces; a gate raised in one place only would leave the
+  // documented numbers quietly wrong.
+  const thresholds = /--test-coverage-lines=(\S+) --test-coverage-branches=(\S+) --test-coverage-functions=(\S+)/
+    .exec(pkg.scripts['test:coverage']);
+  assert.ok(thresholds, 'coverage script states its three thresholds');
+  assert.ok(
+    read('docs/development.md').includes(
+      `行${thresholds[1]}% / 分岐${thresholds[2]}% / 関数${thresholds[3]}%`
+    ),
+    'docs/development.md must state the coverage thresholds package.json enforces'
+  );
 });
 
 test('the workflow file set, triggers and top-level permissions are pinned', () => {
@@ -400,6 +409,25 @@ test('the development docs state the schedule inactivity rule', () => {
   assert.match(docs, /Enable workflow/);
 });
 
+test('the development docs state every release failure state and its recovery', () => {
+  const docs = read('docs/development.md');
+  // Each wedge create-releases.js stops on is named with the
+  // way out; a state missing here leaves the operator guessing
+  // at a failed release job.
+  for (const phrase of [
+    '下書きのリリース',
+    'プレリリースフラグがversionの表記と食い違う',
+    'タグだけあってリリースがない',
+    '不正なエントリ',
+    '同じタグのリリースが重複',
+    'Latestの読み取りでタグが返らない',
+    'shallow clone',
+    'fetch-depth: 0',
+  ]) {
+    assert.ok(docs.includes(phrase), `docs/development.md must state ${phrase}`);
+  }
+});
+
 test('no job or step may continue on error, and only the gate runs always', () => {
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
     // continue-on-error at either level turns a failing gate
@@ -436,4 +464,145 @@ test('the test matrix is exactly the seven pinned legs', () => {
     ['macos-latest', 22, false],
     ['macos-latest', 26, false],
   ]);
+});
+
+test('the base-branch checker is one self-contained file', () => {
+  // The version job extracts scripts/check-version-bump.js from
+  // the base branch and runs that single file alone, so a
+  // sibling require would not be there to load — and a pull
+  // request adding one would break its own gate in a way no
+  // local test run (where the sibling exists) would show. The
+  // shared helpers therefore live in that file, and its only
+  // require is the fs builtin.
+  const checker = read('scripts/check-version-bump.js');
+  const requires = [...checker.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)].map(
+    (match) => match[1]
+  );
+  assert.deepEqual(requires, ['fs']);
+  // A computed require would evade the list above.
+  assert.equal((checker.match(/require\(/g) || []).length, 1);
+});
+
+test('package.json and the base checker are regular files, not symlinks', () => {
+  // As symlink blobs, git show would hand the version job the
+  // link target's path as the file's content — package.json
+  // that is not JSON, a checker that is not JavaScript — and
+  // every other reader would follow the link somewhere the
+  // repository does not describe.
+  for (const rel of ['package.json', 'scripts/check-version-bump.js']) {
+    const stat = fs.lstatSync(path.join(root, rel));
+    assert.ok(stat.isFile() && !stat.isSymbolicLink(), `${rel} must be a regular file`);
+  }
+});
+
+test('the test floor and the syntax-check timeout are pinned', () => {
+  // The floor is a wholesale-deletion tripwire just under the
+  // real suite; lowering it is a deliberate edit, and this pin
+  // makes that edit show up in two places instead of one.
+  const checker = read('scripts/check-syntax.js');
+  assert.match(checker, /^const MIN_TEST_FILES = 20;$/m);
+  assert.match(checker, /^const MIN_TESTS = 450;$/m);
+  assert.match(checker, /timeout: CHECK_FILE_TIMEOUT_MS/);
+});
+
+test('documentation links and anchors resolve, and key constants stay documented', () => {
+  const docFiles = [
+    'README.md',
+    'API.md',
+    ...fs
+      .readdirSync(path.join(root, 'docs'))
+      .filter((name) => name.endsWith('.md'))
+      .sort()
+      .map((name) => `docs/${name}`),
+  ];
+  // Fenced code is example text, not prose: its #-comments are
+  // not headings and its bracketed text is not links.
+  const stripFences = (text) => {
+    let fenced = false;
+    return text
+      .split(/\r?\n/)
+      .filter((line) => {
+        if (/^\s*(```|~~~)/.test(line)) {
+          fenced = !fenced;
+          return false;
+        }
+        return !fenced;
+      })
+      .join('\n');
+  };
+  // GitHub's heading anchor: lower-cased, punctuation dropped,
+  // spaces hyphenated, duplicates suffixed -1, -2, ...
+  const slug = (heading) =>
+    heading
+      .trim()
+      .toLowerCase()
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/[`*~]/g, '')
+      .replace(/[^\p{L}\p{N}_\- ]/gu, '')
+      .replace(/ /g, '-');
+  const anchorCache = new Map();
+  const anchorsFor = (rel) => {
+    if (!anchorCache.has(rel)) {
+      const anchors = new Set();
+      const seen = new Map();
+      for (const line of stripFences(read(rel)).split('\n')) {
+        const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+        if (!heading) continue;
+        const base = slug(heading[1]);
+        const count = seen.get(base) || 0;
+        seen.set(base, count + 1);
+        anchors.add(count === 0 ? base : `${base}-${count}`);
+      }
+      anchorCache.set(rel, anchors);
+    }
+    return anchorCache.get(rel);
+  };
+  let checked = 0;
+  for (const rel of docFiles) {
+    const prose = stripFences(read(rel)).replace(/`[^`\n]*`/g, '');
+    for (const match of prose.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+      const target = match[1];
+      if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue; // external
+      const hashAt = target.indexOf('#');
+      const targetPath = hashAt === -1 ? target : target.slice(0, hashAt);
+      const anchor = hashAt === -1 ? '' : target.slice(hashAt + 1);
+      const resolved =
+        targetPath === ''
+          ? rel
+          : path.posix.normalize(
+              path.posix.join(path.posix.dirname(rel), decodeURIComponent(targetPath))
+            );
+      assert.ok(
+        resolved !== '..' && !resolved.startsWith('../'),
+        `${rel}: link ${target} escapes the repository`
+      );
+      assert.ok(
+        fs.existsSync(path.join(root, resolved)),
+        `${rel}: link target ${target} does not exist`
+      );
+      if (anchor !== '') {
+        assert.ok(
+          anchorsFor(resolved).has(decodeURIComponent(anchor)),
+          `${rel}: anchor #${anchor} not found in ${resolved}`
+        );
+      }
+      checked++;
+    }
+  }
+  // The guard must not pass vacuously if the link spelling
+  // ever changes out from under the pattern above.
+  assert.ok(checked >= 20, `only ${checked} documentation links checked`);
+  // The constants a reader plans around stay stated where they
+  // are explained; a rewrite that drops one is a spec change
+  // hiding as prose.
+  for (const [rel, phrase] of [
+    ['docs/architecture.md', '同時実行数は12'],
+    ['docs/architecture.md', 'タイムアウトは3秒'],
+    ['docs/architecture.md', '20秒間'],
+    ['docs/configuration.md', '`7200000`（2時間）'],
+    ['docs/configuration.md', '21540秒'],
+    ['docs/api.md', '90秒'],
+  ]) {
+    assert.ok(read(rel).includes(phrase), `${rel} must state ${phrase}`);
+  }
 });

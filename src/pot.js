@@ -27,6 +27,11 @@ const FAILURE_SUPPRESS_MS = 30_000;
 // beyond the ~6h lifetime tokens actually have.
 const MAX_TOKEN_LENGTH = 8_192;
 const MAX_TOKEN_LIFETIME_MS = 6 * 3_600_000;
+// The provider's whole answer (a token and its expiry) is capped
+// as it arrives; a token stating no usable expiry is cached for
+// the fallback lifetime, margin rule included.
+const MAX_PROVIDER_RESPONSE_BYTES = 65_536;
+const FALLBACK_TOKEN_LIFETIME_MS = 3_600_000;
 // Background re-mint starts this long before expiry; the cached
 // token keeps being served until it actually expires.
 const EXPIRY_MARGIN_MS = 300_000;
@@ -146,20 +151,16 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
   // before any live one is evicted.
   function prune() {
     const now = Date.now();
-    for (const [k, v] of cache) if (now >= v.until) cache.delete(k);
-    for (const [k, v] of failedUntil) if (now >= v.until) failedUntil.delete(k);
-    while (cache.size > MAX_CACHE_ENTRIES) {
-      cache.delete(cache.keys().next().value); // oldest first
-    }
-    while (failedUntil.size > MAX_CACHE_ENTRIES) {
-      failedUntil.delete(failedUntil.keys().next().value);
-    }
-    for (const [k, at] of forcedMintAt) {
-      if (now - at >= FORCED_MINT_DEDUPE_MS) forcedMintAt.delete(k);
-    }
-    while (forcedMintAt.size > MAX_CACHE_ENTRIES) {
-      forcedMintAt.delete(forcedMintAt.keys().next().value);
-    }
+    // Sweep expired entries, then evict oldest first past the cap.
+    const pruneMap = (map, expired) => {
+      for (const [k, v] of map) if (expired(v)) map.delete(k);
+      while (map.size > MAX_CACHE_ENTRIES) {
+        map.delete(map.keys().next().value); // oldest first
+      }
+    };
+    pruneMap(cache, (v) => now >= v.until);
+    pruneMap(failedUntil, (v) => now >= v.until);
+    pruneMap(forcedMintAt, (at) => now - at >= FORCED_MINT_DEDUPE_MS);
   }
 
   const touch = (binding) => {
@@ -205,6 +206,16 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
     }
   };
 
+  // Abandon a response body unread: cancelling is best-effort,
+  // and its failure changes nothing about the mint's outcome.
+  const cancelBody = (body) => {
+    try {
+      body?.cancel()?.catch(() => {});
+    } catch {
+      // Body already gone.
+    }
+  };
+
   // mint is the shared state of one in-flight mint: a foreground
   // forced refresh that joins a background mint marks it, so the
   // landing stamps the dedupe window whoever started the mint.
@@ -222,12 +233,7 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
-        try {
-          const cancelling = res.body?.cancel();
-          if (cancelling) cancelling.catch(() => {});
-        } catch {
-          // Body already gone; the failure suppression below is what matters.
-        }
+        cancelBody(res.body);
         suppressFailure(binding);
         return null;
       }
@@ -239,13 +245,8 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
       let total = 0;
       for await (const chunk of res.body) {
         total += chunk.length;
-        if (total > 65_536) {
-          try {
-            const cancelling = res.body.cancel();
-            if (cancelling) cancelling.catch(() => {});
-          } catch {
-            // Already gone; the size error below is what matters.
-          }
+        if (total > MAX_PROVIDER_RESPONSE_BYTES) {
+          cancelBody(res.body);
           throw new Error('PO provider response too large');
         }
         chunks.push(chunk);
@@ -269,7 +270,7 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
         // No usable expiry stated: cache for one hour. The margin
         // rule below applies to this fallback lifetime too, so the
         // replacement mint still starts before the token lapses.
-        until = now + 3_600_000;
+        until = now + FALLBACK_TOKEN_LIFETIME_MS;
       }
       // A token that lived past the margin gets a background
       // replacement mint starting five minutes before expiry,
@@ -363,11 +364,16 @@ function createPotProvider({ url, timeoutMs, softTimeoutMs }) {
     return entry.promise;
   }
 
-  const withSoftDeadline = (p) =>
-    Promise.race([
+  const withSoftDeadline = (p) => {
+    let timer;
+    return Promise.race([
       p,
-      new Promise((resolve) => setTimeout(() => resolve(null), softTimeoutMs).unref()),
-    ]);
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), softTimeoutMs);
+        timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
 
   return {
     // Zero-wait: a missing token is minted in the background and

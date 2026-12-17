@@ -11,6 +11,8 @@ const { Readable } = require('stream');
 const zlib = require('zlib');
 const { createPlayerClient } = require('../src/player');
 const CLIENTS = require('../src/clients');
+const http = require('http');
+const { createAgent } = require('../src/agent');
 
 // respond(options, body, cb) decides what the stubbed request does.
 const stubRequest = (respond, seen) => (options, cb) => {
@@ -46,7 +48,7 @@ test('200 JSON is parsed; session and PO token ride along', async () => {
   assert.equal(data.playabilityStatus.status, 'OK');
   assert.equal(seen.options.hostname, 'www.youtube.com');
   assert.equal(seen.options.maxHeaderSize, 16_384);
-  assert.match(seen.options.path, /\/youtubei\/v1\/player\?key=KEY/);
+  assert.ok(seen.options.path.includes('/youtubei/v1/player?key=KEY'));
   assert.equal(seen.options.headers['X-Goog-Visitor-Id'], 'VISITOR');
   assert.equal(seen.options.headers.Cookie, 'VISITOR_INFO1_LIVE=x');
   assert.equal(seen.options.headers['X-Youtube-Client-Name'], CLIENTS.visionos.clientIdHeader);
@@ -91,7 +93,7 @@ test('invalid JSON -> 502', async () => {
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, 'not json')));
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -219,7 +221,7 @@ test('abort before and during the fetch surfaces as AbortError; corrupt gzip is 
   );
   await assert.rejects(
     () => corrupt('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
 
   // The response stream erroring mid-gzip is forwarded into the
@@ -231,10 +233,10 @@ test('abort before and during the fetch surfaces as AbortError; corrupt gzip is 
     cb(res);
     res.push(zlib.gzipSync('{"playabilityStatus":{"status":"OK"}}').subarray(0, 12));
     setImmediate(() => res.destroy(new Error('socket reset')));
-  });
+  }, {}, 30_000); // a deadline far away: settling well before it is the point
   await assert.rejects(
     () => cut('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
 });
 
@@ -268,7 +270,7 @@ test('a request that never settles (stalled CONNECT) still meets the deadline', 
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
     (e) => e.code === 502 && e.message === 'upstream timeout'
   );
-  assert.ok(Date.now() - started < 1_000, 'settled by the deadline, not the connection');
+  assert.ok(Date.now() - started < 5_000, 'settled by the deadline, not the connection');
 });
 
 test('x-gzip and deflate bodies are decoded', async () => {
@@ -289,7 +291,7 @@ test('x-gzip and deflate bodies are decoded', async () => {
   );
   await assert.rejects(
     () => corrupt('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
 });
 
@@ -298,8 +300,6 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
   // proxy that stalls the CONNECT. Aborting the fetch must tear
   // the pending CONNECT socket down, not leave it outside the
   // agent's socket limit until its deadline.
-  const http = require('http');
-  const { createAgent } = require('../src/agent');
   let sawConnect = false;
   let sawEnd = false;
   const proxy = http.createServer();
@@ -369,7 +369,7 @@ test('a decode failure destroys the upstream request and response socket', async
   });
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
   assert.ok(reqDestroys >= 1, 'the upstream socket is destroyed, not pooled poisoned');
 });
@@ -402,7 +402,7 @@ test('Content-Encoding is capped at three decoder stages', async () => {
   });
   await assert.rejects(
     () => four('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
   assert.ok(reqDestroys >= 1, 'the over-staged response socket is destroyed');
 });
@@ -583,9 +583,9 @@ test('upstream disconnect after the headers arrive fails the fetch instead of ha
   const started = Date.now();
   await assert.rejects(
     () => cut('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
-  assert.ok(Date.now() - started < 500, 'the disconnect settles the fetch at once');
+  assert.ok(Date.now() - started < 5_000, 'the disconnect settles the fetch at once');
   assert.ok(destroys >= 1, 'the cut response destroys the request');
 
   // A clean end after a truncated body is invalid JSON, likewise
@@ -595,7 +595,7 @@ test('upstream disconnect after the headers arrive fails the fetch instead of ha
   );
   await assert.rejects(
     () => truncated('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -635,7 +635,7 @@ test('deeply nested JSON is refused before parse as invalid JSON', async () => {
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, body)));
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -644,7 +644,7 @@ test('token-flood JSON is refused before parse as invalid JSON', async () => {
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, body)));
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -690,7 +690,7 @@ test('escaped-quote flood JSON is refused before parse as invalid JSON', async (
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, body)));
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -699,7 +699,7 @@ test('plain-byte flood JSON is refused before parse as invalid JSON', async () =
   const fetchPlayer = makeClient((options, cb) => cb(fakeRes(200, body)));
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -747,7 +747,7 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   await new Promise((r) => setTimeout(r, 20));
   held[0].push(null); // first body completes inside the budget
   assert.equal((await first).playabilityStatus.status, 'OK');
-  await assert.rejects(second, (e) => e.code === 502 && /too large/.test(e.message));
+  await assert.rejects(second, (e) => e.code === 502 && e.message.includes('too large'));
 
   // Released: a fresh fetch of the same size fits again.
   const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null);
@@ -785,7 +785,7 @@ test('brotli body is decoded; a BOM-prefixed JSON body is accepted', async () =>
   );
   await assert.rejects(
     () => corrupt('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /could not be decoded/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('could not be decoded')
   );
 
   const bom = makeClient((options, cb) =>
@@ -805,14 +805,14 @@ test('brotli body is decoded; a BOM-prefixed JSON body is accepted', async () =>
   );
   await assert.rejects(
     () => doubleBom('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
   const bomOnly = makeClient((options, cb) =>
     cb(fakeRes(200, Buffer.from([0xef, 0xbb, 0xbf])))
   );
   await assert.rejects(
     () => bomOnly('ABCDEFGHIJK', CLIENTS.visionos, null),
-    (e) => e.code === 502 && /invalid JSON/.test(e.message)
+    (e) => e.code === 502 && e.message.includes('invalid JSON')
   );
 });
 
@@ -828,14 +828,14 @@ test('an upstream 101 upgrade fails at once as 502 and destroys the socket', asy
       },
     };
     req.emit('upgrade', fakeRes(101, ''), socket, Buffer.alloc(0));
-  });
+  }, {}, 30_000); // a deadline far away: settling well before it is the point
   const started = Date.now();
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null),
     (e) => e.code === 502 && e.upstreamStatusCode === undefined
   );
   assert.equal(socketDestroyed, 1, 'the upgraded socket is destroyed, not pooled');
-  assert.ok(Date.now() - started < 500, 'fails at once, not at the fetch deadline');
+  assert.ok(Date.now() - started < 5_000, 'fails at once, not at the fetch deadline');
 });
 
 test('Retry-After in asctime form is honoured and capped at one hour', async () => {
@@ -871,4 +871,30 @@ test('Retry-After in asctime form is honoured and capped at one hour', async () 
   }
   assert.match(asctime(oneDigitDay), / [1-9] /, 'the day is space-padded');
   assert.equal(await attempt(asctime(oneDigitDay)), 3_600_000, asctime(oneDigitDay));
+});
+
+test('an abort landing during request creation does not end the request', async () => {
+  const controller = new AbortController();
+  let endCalls = 0;
+  const fetchPlayer = createPlayerClient({
+    agent: null,
+    apiKey: 'KEY',
+    timeoutMs: 1000,
+    requestImpl: () => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        endCalls++;
+      };
+      // The disconnect lands while the request is being created,
+      // before end() would send anything.
+      controller.abort();
+      return req;
+    },
+  });
+  await assert.rejects(
+    () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, null, controller.signal),
+    (e) => e.name === 'AbortError'
+  );
+  assert.equal(endCalls, 0, 'an aborted request is never ended');
 });

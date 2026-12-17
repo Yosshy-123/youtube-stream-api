@@ -16,7 +16,7 @@ test('never exceeds the cap, runs everything, preserves results', async () => {
     active--;
     return n * 2;
   }, 3);
-  const results = await Promise.all([1, 2, 3, 4, 5, 6, 7].map((n) => limited(n)));
+  const results = await Promise.all([1, 2, 3, 4, 5, 6, 7].map((n) => limited([n])));
   assert.deepEqual(results, [2, 4, 6, 8, 10, 12, 14]);
   assert.equal(maxActive, 3);
 });
@@ -26,8 +26,8 @@ test('rejections propagate and free the slot', async () => {
     if (n === 1) throw new Error('boom');
     return n;
   }, 1);
-  await assert.rejects(() => limited(1), /boom/);
-  assert.equal(await limited(2), 2);
+  await assert.rejects(() => limited([1]), /boom/);
+  assert.equal(await limited([2]), 2);
 });
 
 test('a queued job whose signal aborts before it runs is discarded, never executed', async () => {
@@ -39,12 +39,11 @@ test('a queued job whose signal aborts before it runs is discarded, never execut
     if (name === 'first') await gate;
     return name;
   }, 1);
-  const first = limited('first');
+  const first = limited(['first']);
   const controller = new AbortController();
-  // The AbortSignal rides among the arguments — in production
-  // fetchPlayer(id, client, resolveSession, signal, { priority }),
-  // so it is not last; the limiter picks it out by type.
-  const queued = limited('queued', controller.signal);
+  // The queue-drop signal is named explicitly in the options
+  // object, beside the argument array.
+  const queued = limited(['queued'], { signal: controller.signal });
   queued.catch(() => {}); // asserted below; avoid an unhandled rejection meanwhile
   controller.abort();
   release();
@@ -64,7 +63,7 @@ test('a queued job whose signal aborts before it runs is discarded, never execut
   // immediately, without occupying a slot or running the job.
   const dead = new AbortController();
   dead.abort();
-  await assert.rejects(() => limited('never', dead.signal), (e) => e.name === 'AbortError');
+  await assert.rejects(() => limited(['never'], { signal: dead.signal }), (e) => e.name === 'AbortError');
   assert.deepEqual(calls, ['first']);
 });
 
@@ -77,17 +76,17 @@ test('many cancelled queued jobs neither run nor block the job behind them', asy
     if (name === 'first') await gate;
     return name;
   }, 1);
-  const first = limited('first');
+  const first = limited(['first']);
   const controllers = [];
   const cancelled = [];
   for (let i = 0; i < 50; i++) {
     const controller = new AbortController();
     controllers.push(controller);
-    const job = limited(`cancelled-${i}`, controller.signal);
+    const job = limited([`cancelled-${i}`], { signal: controller.signal });
     job.catch(() => {});
     cancelled.push(job);
   }
-  const last = limited('last');
+  const last = limited(['last']);
   for (const controller of controllers) controller.abort();
   release();
   assert.equal(await first, 'first');
@@ -107,10 +106,10 @@ test('priority jobs run ahead of queued normal jobs, inside the same cap', async
     return name;
   }, 1);
   const jobs = [
-    limited('first'),
-    limited('normal-1'),
-    limited('normal-2'),
-    limited('fallback', null, { priority: true }),
+    limited(['first']),
+    limited(['normal-1']),
+    limited(['normal-2']),
+    limited(['fallback'], { priority: true }),
   ];
   release();
   await Promise.all(jobs);
@@ -126,8 +125,8 @@ test('priority lane cannot starve normal jobs: four priority, then the oldest no
     if (name === 'first') await gate;
     return name;
   }, 1);
-  const jobs = [limited('first'), limited('normal')];
-  for (let i = 1; i <= 6; i++) jobs.push(limited(`priority-${i}`, null, { priority: true }));
+  const jobs = [limited(['first']), limited(['normal'])];
+  for (let i = 1; i <= 6; i++) jobs.push(limited([`priority-${i}`], { priority: true }));
   release();
   await Promise.all(jobs);
   assert.deepEqual(calls, [
@@ -151,11 +150,11 @@ test('a queued priority job whose signal aborts is discarded like any other', as
     if (name === 'first') await gate;
     return name;
   }, 1);
-  const first = limited('first');
+  const first = limited(['first']);
   const controller = new AbortController();
-  const queued = limited('fallback', controller.signal, { priority: true });
+  const queued = limited(['fallback'], { signal: controller.signal, priority: true });
   queued.catch(() => {});
-  const normal = limited('normal');
+  const normal = limited(['normal']);
   controller.abort();
   release();
   assert.equal(await first, 'first');
@@ -179,14 +178,14 @@ test('priority jobs that ran with no normal job waiting do not count toward star
   };
   // Four priority jobs jump nobody: the normal lane is empty.
   const release1 = hold('gate-1');
-  const early = [limited('gate-1')];
-  for (let i = 1; i <= 4; i++) early.push(limited(`early-priority-${i}`, null, { priority: true }));
+  const early = [limited(['gate-1'])];
+  for (let i = 1; i <= 4; i++) early.push(limited([`early-priority-${i}`], { priority: true }));
   release1();
   await Promise.all(early);
   // A normal job arriving afterwards must not jump the next
   // priority job on the early jobs' account.
   const release2 = hold('gate-2');
-  const round = [limited('gate-2'), limited('normal'), limited('priority-next', null, { priority: true })];
+  const round = [limited(['gate-2']), limited(['normal']), limited(['priority-next'], { priority: true })];
   release2();
   await Promise.all(round);
   assert.deepEqual(calls.slice(-3), ['gate-2', 'priority-next', 'normal']);
@@ -208,8 +207,8 @@ test('the starvation count resets when the waiting normal job cancels', async ()
   const release1 = hold('gate-1');
   const releaseP4 = hold('priority-4');
   const controller = new AbortController();
-  const jobs = [limited('gate-1'), limited('normal-gone', controller.signal)];
-  for (let i = 1; i <= 4; i++) jobs.push(limited(`priority-${i}`, null, { priority: true }));
+  const jobs = [limited(['gate-1']), limited(['normal-gone'], { signal: controller.signal })];
+  for (let i = 1; i <= 4; i++) jobs.push(limited([`priority-${i}`], { priority: true }));
   jobs.forEach((j) => j.catch(() => {}));
   release1();
   // Wait until the fourth priority job is running (the count is
@@ -225,7 +224,7 @@ test('the starvation count resets when the waiting normal job cancels', async ()
   // The count built up against the cancelled job must not make
   // the next normal job jump the next priority job.
   const release2 = hold('gate-2');
-  const round = [limited('gate-2'), limited('normal-next'), limited('priority-next', null, { priority: true })];
+  const round = [limited(['gate-2']), limited(['normal-next']), limited(['priority-next'], { priority: true })];
   release2();
   await Promise.all(round);
   assert.deepEqual(calls.slice(-3), ['gate-2', 'priority-next', 'normal-next']);
@@ -240,15 +239,15 @@ test('a queue past the compaction threshold keeps order and keeps working', asyn
     if (n === 0) await gate;
     return n;
   }, 1);
-  const jobs = [limited(0)];
-  for (let i = 1; i <= 1_100; i++) jobs.push(limited(i));
+  const jobs = [limited([0])];
+  for (let i = 1; i <= 1_100; i++) jobs.push(limited([i]));
   release();
   const results = await Promise.all(jobs);
   assert.deepEqual(results, Array.from({ length: 1_101 }, (_, i) => i));
   assert.deepEqual(calls, results);
   // After the consumed prefix was compacted away, the lane still
   // accepts and runs new work.
-  assert.equal(await limited(2_000), 2_000);
+  assert.equal(await limited([2_000]), 2_000);
 });
 
 test('a burst of cancelled queued jobs is swept, and live work behind them still runs', async () => {
@@ -260,7 +259,7 @@ test('a burst of cancelled queued jobs is swept, and live work behind them still
     if (n === 0) await gate;
     return n;
   }, 1);
-  const blocker = limited(0);
+  const blocker = limited([0]);
   // Far past the husk-compaction threshold, all cancelled while
   // the cap is saturated: their husks must not pile up behind
   // the running job or delay the live job queued after them.
@@ -270,20 +269,20 @@ test('a burst of cancelled queued jobs is swept, and live work behind them still
     const controller = new AbortController();
     controllers.push(controller);
     cancelled.push(
-      limited(i, controller.signal).then(
+      limited([i], { signal: controller.signal }).then(
         () => 'ran',
         (e) => e.name
       )
     );
   }
-  const live = limited(9_999);
+  const live = limited([9_999]);
   for (const controller of controllers) controller.abort();
   assert.deepEqual(await Promise.all(cancelled), Array(3_000).fill('AbortError'));
   release();
   assert.equal(await blocker, 0);
   assert.equal(await live, 9_999);
   assert.deepEqual(calls, [0, 9_999], 'cancelled jobs never executed');
-  assert.equal(await limited(10_000), 10_000, 'the lane keeps working after the sweep');
+  assert.equal(await limited([10_000]), 10_000, 'the lane keeps working after the sweep');
 });
 
 test('an invalid cap falls back to one at a time instead of wedging', async () => {
@@ -297,34 +296,36 @@ test('an invalid cap falls back to one at a time instead of wedging', async () =
       active--;
       return n;
     }, max);
-    assert.deepEqual(await Promise.all([limited(1), limited(2)]), [1, 2], String(max));
+    assert.deepEqual(await Promise.all([limited([1]), limited([2])]), [1, 2], String(max));
     assert.equal(maxActive, 1, String(max));
   }
 });
 
-test('a priority getter that aborts the signal mid-scan rejects instead of wedging the lane', async () => {
+test('a priority getter that aborts the signal while options are read rejects instead of wedging the lane', async () => {
   const calls = [];
   const limited = limitConcurrency(async (name) => {
     calls.push(name);
     return name;
   }, 1);
   const controller = new AbortController();
-  // Reading priority is unguarded: the getter aborts the queue
-  // signal during the scan, after the already-aborted check.
-  const marker = {};
-  Object.defineProperty(marker, 'priority', {
-    get() {
+  // Destructuring the options is unguarded: the priority getter
+  // aborts the queue signal while it is read, and the
+  // already-aborted check after that read must refuse the job
+  // instead of queueing it behind a listener that never fires.
+  const options = {
+    signal: controller.signal,
+    get priority() {
       controller.abort();
       return true;
     },
-  });
+  };
   await assert.rejects(
-    () => limited('never', controller.signal, marker),
+    () => limited(['never'], options),
     (e) => e.name === 'AbortError'
   );
   assert.deepEqual(calls, [], 'the aborted job never ran');
   // The lane is not wedged by a phantom live job.
-  assert.equal(await limited('after'), 'after');
+  assert.equal(await limited(['after']), 'after');
   assert.deepEqual(calls, ['after']);
 });
 
@@ -337,19 +338,19 @@ test('a job queued already-aborted is settled by selection, not spun on', async 
     if (name === 'first') await gate;
     return name;
   }, 1);
-  const first = limited('first');
+  const first = limited(['first']);
   const controller = new AbortController();
   // The queue-drop listener never registers and the signal is
   // aborted before the job reaches the lane: selection itself
   // must settle it and stop counting it as live.
   controller.signal.addEventListener = () => controller.abort();
-  const queued = limited('queued', controller.signal);
+  const queued = limited(['queued'], { signal: controller.signal });
   queued.catch(() => {});
-  const behind = limited('behind');
+  const behind = limited(['behind']);
   release();
   assert.equal(await first, 'first');
   assert.equal(await behind, 'behind');
   await assert.rejects(queued, (e) => e.name === 'AbortError');
   assert.deepEqual(calls, ['first', 'behind']);
-  assert.equal(await limited('after'), 'after', 'the lane keeps working');
+  assert.equal(await limited(['after']), 'after', 'the lane keeps working');
 });

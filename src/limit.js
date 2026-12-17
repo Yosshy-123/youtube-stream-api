@@ -4,11 +4,11 @@
 // while too low a cap serializes bursts. The cap is
 // config.upstreamConcurrency.
 //
-// Two lanes share the cap. A job is priority when any argument
-// is a non-null, non-AbortSignal object with priority === true
-// (top-level arguments only; reading priority is unguarded.
-// service.js marks fallbacks and retries finishing a round);
-// priority jobs are selected ahead of queued normal jobs.
+// Two lanes share the cap. The wrapped call is explicit:
+// limited(args, { signal, priority }) runs fn(...args), with
+// priority selecting the priority lane (service.js marks
+// fallbacks and retries finishing a round); priority jobs are
+// selected ahead of queued normal jobs.
 // Starvation bound: the counter increments per priority
 // selection made while a normal job waits, and resets when a
 // normal job is selected or a selection finds the normal lane
@@ -17,13 +17,14 @@
 // running jobs are never
 // preempted, and selections, not completions, are counted.
 //
-// Arguments pass to the wrapped function as given. The first
-// AbortSignal argument is the queue-drop signal: aborting
+// Arguments pass to the wrapped function as given. The signal
+// in the options object is the queue-drop signal: aborting
 // before pump() selects the job drops it unrun. Selection is
 // the boundary -- pump() removes the listener and invokes the
 // function on the next microtask, so an abort landing between
 // selection and invocation does not stop the call; the
-// function receives the signal and owns abort from there.
+// function receives the signal among its arguments (the caller
+// puts it there) and owns abort from there.
 
 const { abortError } = require('./errors');
 
@@ -128,24 +129,12 @@ function limitConcurrency(fn, configuredMax) {
     }
   };
 
-  return (...args) =>
+  return (args, { signal = null, priority = false } = {}) =>
     new Promise((resolve, reject) => {
-      const signal = args.find((a) => a instanceof AbortSignal) ?? null;
-      if (signal?.aborted) {
-        reject(abortError());
-        return;
-      }
-      const priority = args.some(
-        (a) =>
-          a !== null &&
-          typeof a === 'object' &&
-          !(a instanceof AbortSignal) &&
-          a.priority === true
-      );
-      // Reading priority is unguarded, so a getter can abort the
-      // signal mid-scan; re-check before queueing, or the job
-      // would enter the lane already aborted with a listener
-      // that never fires.
+      // Destructuring the options is unguarded, so a getter can
+      // abort the signal while it is read; the check below is
+      // after that read, so the job never enters a lane already
+      // aborted with a listener that never fires.
       if (signal?.aborted) {
         reject(abortError());
         return;
