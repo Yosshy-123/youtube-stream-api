@@ -6,15 +6,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
-const { createPotProvider } = require('../src/pot');
-
-const waitFor = async (cond, what) => {
-  const deadline = Date.now() + 10_000;
-  while (!cond()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 10));
-  }
-};
+const { createPotProvider, parsePotProviderUrl } = require('../src/pot');
+const net = require('net');
+const { sleep, waitFor } = require('../test-helpers/common');
 
 // Poll a zero-wait get() until the background mint lands, instead
 // of sleeping a fixed span and hoping it was long enough.
@@ -24,22 +18,26 @@ const waitForToken = async (pot, binding) => {
     const token = await pot.get(binding);
     if (token !== null) return token;
     if (Date.now() > deadline) throw new Error(`timed out waiting for token for ${binding}`);
-    await new Promise((r) => setTimeout(r, 10));
+    await sleep(10);
   }
 };
 
-function stubServer(delayMs = 0) {
+// With a gate, replies wait until the test releases it: a call
+// that returns while the gate is still closed provably did not
+// wait for the mint, with no elapsed-time window to land in.
+function stubServer(delayMs = 0, gate = null) {
   const state = { hits: 0 };
   const server = http.createServer((req, res) => {
     state.hits++;
     let body = '';
     req.on('data', (c) => (body += c));
-    req.on('end', () =>
+    req.on('end', async () => {
+      if (gate) await gate;
       setTimeout(() => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ poToken: 'TOK', expiresAt: new Date(Date.now() + 6 * 3_600_000).toISOString() }));
-      }, delayMs)
-    );
+      }, delayMs);
+    });
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, state, url: `http://127.0.0.1:${server.address().port}` })));
 }
@@ -75,29 +73,48 @@ test('tokens are cached per binding (a rotating session pool must not thrash)', 
 });
 
 test('zero-wait: a slow provider never stalls the request path', async (t) => {
-  const { server, state, url } = await stubServer(600);
-  t.after(() => server.close());
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const { server, state, url } = await stubServer(0, gate);
+  t.after(() => {
+    release();
+    server.close();
+  });
   const pot = createPotProvider({ url, timeoutMs: 15_000, softTimeoutMs: 100 });
-  const started = Date.now();
-  assert.equal(await pot.get('visitor-1'), null); // gave up waiting...
-  assert.ok(Date.now() - started < 400, 'returned without waiting');
-  // ...but the fetch finishes in the background and lands in cache
+  // The mint cannot complete while the gate is closed, so a
+  // return here is proof get() did not wait for it.
+  assert.equal(await pot.get('visitor-1'), null);
+  release();
+  // The fetch finishes in the background and lands in cache.
   assert.equal(await waitForToken(pot, 'visitor-1'), 'TOK');
   assert.equal(state.hits, 1);
 });
 
 test('provider down -> null, never a throw', async () => {
-  const pot = createPotProvider({ url: 'http://127.0.0.1:9', timeoutMs: 500, softTimeoutMs: 60_000 });
+  // A just-closed ephemeral port: nothing listens there, and no
+  // fixed port is assumed free (or assumed dead) on this machine.
+  const probe = net.createServer();
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+  const { port } = probe.address();
+  await new Promise((r) => probe.close(r));
+  const pot = createPotProvider({ url: `http://127.0.0.1:${port}`, timeoutMs: 500, softTimeoutMs: 60_000 });
   assert.equal(await pot.get('visitor-1'), null);
 });
 
 test('soft deadline also bounds refresh (the refusal-retry path must not hang)', async (t) => {
-  const { server, url } = await stubServer(600);
-  t.after(() => server.close());
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const { server, url } = await stubServer(0, gate);
+  t.after(() => {
+    release();
+    server.close();
+  });
   const pot = createPotProvider({ url, timeoutMs: 15_000, softTimeoutMs: 100 });
-  const started = Date.now();
+  // Returned while the mint is still gated shut: the soft
+  // deadline, not the provider, ended the wait.
   assert.equal(await pot.refresh('visitor-1'), null);
-  assert.ok(Date.now() - started < 400, 'refresh returned within the soft deadline');
+  release();
+  assert.equal(await waitForToken(pot, 'visitor-1'), 'TOK', 'the gated mint still lands');
 });
 
 test('a failed mint suppresses both get and refresh for 30s, then retries; concurrent refreshes coalesce', async (t) => {
@@ -231,7 +248,6 @@ test('a tokenless 200 suppresses retries; invalid expiry caches, past expiry doe
 });
 
 test('provider URL with credentials is rejected at construction', () => {
-  const { parsePotProviderUrl } = require('../src/pot');
   assert.throws(() => parsePotProviderUrl('http://user:pass@127.0.0.1:4416'));
   // A password with no username, and a bare "@", are credentials too.
   assert.throws(() => parsePotProviderUrl('http://:pass@127.0.0.1:4416'));
@@ -239,7 +255,6 @@ test('provider URL with credentials is rejected at construction', () => {
 });
 
 test('provider URL with empty query/hash or control characters is rejected', () => {
-  const { parsePotProviderUrl } = require('../src/pot');
   for (const url of [
     'http://127.0.0.1:4416/?',
     'http://127.0.0.1:4416/#',
@@ -304,7 +319,7 @@ test('the mint request posts the binding to /get_pot under the configured prefix
   assert.equal(seen.length, 1);
   assert.equal(seen[0].method, 'POST');
   assert.equal(seen[0].url, '/prefix/get_pot');
-  assert.match(seen[0].type, /application\/json/);
+  assert.ok(seen[0].type.includes('application/json'));
   assert.deepEqual(JSON.parse(seen[0].body), { content_binding: 'visitor-XYZ' });
 });
 
@@ -389,7 +404,6 @@ test('token length and cached lifetime are capped', async (t) => {
 });
 
 test('provider URL with port 0 is a startup error', () => {
-  const { parsePotProviderUrl } = require('../src/pot');
   assert.throws(() => parsePotProviderUrl('http://127.0.0.1:0'), /POT_PROVIDER_URL/);
   assert.throws(() => parsePotProviderUrl('http://127.0.0.1:000'), /POT_PROVIDER_URL/);
   assert.throws(
@@ -434,7 +448,7 @@ test('inside the expiry margin the cached token is served while a replacement mi
     // (that mint would have made this the third).
     const deadline = Date.now() + 10_000;
     while ((await pot.get('visitor-1')) !== 'TOK2' && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
     }
     assert.equal(await pot.get('visitor-1'), 'TOK2', 'replacement serves afterwards');
     assert.equal(hits, 2, 'exactly one background mint');
@@ -561,7 +575,6 @@ test('a mint started before a failure does not clear the suppression when it suc
 });
 
 test('provider URL raw path refuses dot segments and backslashes, keeps plain prefixes', () => {
-  const { parsePotProviderUrl } = require('../src/pot');
   assert.equal(parsePotProviderUrl('http://127.0.0.1:4416'), 'http://127.0.0.1:4416');
   assert.equal(parsePotProviderUrl('http://127.0.0.1:4416/prefix'), 'http://127.0.0.1:4416/prefix');
   assert.equal(parsePotProviderUrl('http://127.0.0.1:4416/a.b/c'), 'http://127.0.0.1:4416/a.b/c');
@@ -684,7 +697,7 @@ test('a missing or invalid expiry still gets the pre-expiry background refresh',
     let tokenB = await pot.get('visitor-B');
     const deadline = Date.now() + 10_000;
     while ((tokenA === 'TOK1' || tokenB === 'TOK2') && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       if (tokenA === 'TOK1') tokenA = await pot.get('visitor-A');
       if (tokenB === 'TOK2') tokenB = await pot.get('visitor-B');
     }
@@ -702,25 +715,28 @@ test('refresh past its soft deadline falls back to the still-valid cached token'
   // not discard a usable token. The landed mint still reaches
   // the cache for the next request.
   let hits = 0;
-  let delayMs = 0;
+  let gate = null;
+  let releaseGate = null;
   const server = http.createServer((req, res) => {
     hits++;
     const token = `TOK${hits}`;
     req.resume();
-    req.on('end', () =>
-      setTimeout(() => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            poToken: token,
-            expiresAt: new Date(Date.now() + 6 * 3_600_000).toISOString(),
-          })
-        );
-      }, delayMs)
-    );
+    req.on('end', async () => {
+      if (gate) await gate;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          poToken: token,
+          expiresAt: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+        })
+      );
+    });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => server.close());
+  t.after(() => {
+    releaseGate?.();
+    server.close();
+  });
   const pot = createPotProvider({
     url: `http://127.0.0.1:${server.address().port}`,
     timeoutMs: 5_000,
@@ -732,26 +748,24 @@ test('refresh past its soft deadline falls back to the still-valid cached token'
   assert.equal(await pot.get('visitor-1'), null);
   const cacheDeadline = Date.now() + 10_000;
   while ((await pot.get('visitor-1')) !== 'TOK1' && Date.now() < cacheDeadline) {
-    await new Promise((r) => setTimeout(r, 10));
+    await sleep(10);
   }
   assert.equal(await pot.get('visitor-1'), 'TOK1');
-  delayMs = 600; // the forced mint outruns the 100ms soft deadline
-  const started = Date.now();
+  gate = new Promise((r) => (releaseGate = r)); // the forced mint cannot land
   const refreshed = await pot.refresh('visitor-1');
   assert.equal(refreshed, 'TOK1', 'soft deadline reached: the still-valid cached token, not none');
-  assert.ok(Date.now() - started < 400, 'refresh returned within the soft deadline');
+  releaseGate();
   // The mint lands in the background and the cache picks it up,
   // but the already-returned refresh answer does not change.
   const deadline = Date.now() + 10_000;
   while ((await pot.get('visitor-1')) !== 'TOK2' && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 10));
+    await sleep(10);
   }
   assert.equal(await pot.get('visitor-1'), 'TOK2', 'the landed mint serves the next request');
   assert.equal(refreshed, 'TOK1', 'the soft-deadline answer stays the cached token');
 });
 
 test('plain http provider URLs are loopback-only; https may be anywhere', () => {
-  const { parsePotProviderUrl } = require('../src/pot');
   for (const url of [
     'http://127.0.0.1:4416',
     'http://127.5.0.9:4416',
@@ -915,6 +929,7 @@ test('mints in flight are capped across bindings', async (t) => {
   release();
   assert.equal(await pot.refresh('visitor-0'), 'TOK', 'joining a running mint is not capped');
   await waitForToken(pot, 'visitor-31');
+  assert.equal(hits, 32, 'no mint past the cap was queued behind it either');
 });
 
 test('a BOM-prefixed provider response still yields its token', async (t) => {

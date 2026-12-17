@@ -75,24 +75,23 @@ function estimateBytes(value) {
   return total;
 }
 
+const finitePositive = (v) =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0;
+
 function createTtlCache({ ttlMs: configuredTtlMs, maxEntries: configuredMaxEntries, maxBytes: configuredMaxBytes = Infinity }) {
   // Invalid bounds fail closed: a NaN or non-positive TTL
   // expires entries at once, a bad count cap stores nothing, a
   // bad byte budget is zero. Infinity is asymmetric by design:
   // an infinite byte budget is unlimited, while an infinite TTL
   // or count cap fails closed like any other invalid value.
-  const ttlMs =
-    typeof configuredTtlMs === 'number' && Number.isFinite(configuredTtlMs) && configuredTtlMs > 0
-      ? configuredTtlMs
-      : 0;
-  const maxEntries =
-    typeof configuredMaxEntries === 'number' && Number.isFinite(configuredMaxEntries) && configuredMaxEntries > 0
-      ? Math.floor(configuredMaxEntries)
-      : 0;
+  const ttlMs = finitePositive(configuredTtlMs) ? configuredTtlMs : 0;
+  const maxEntries = finitePositive(configuredMaxEntries)
+    ? Math.floor(configuredMaxEntries)
+    : 0;
   const maxBytes =
     configuredMaxBytes === Infinity
       ? Infinity
-      : typeof configuredMaxBytes === 'number' && Number.isFinite(configuredMaxBytes) && configuredMaxBytes > 0
+      : finitePositive(configuredMaxBytes)
         ? configuredMaxBytes
         : 0;
   const entries = new Map(); // key -> { at, ttlMs, value, bytes }

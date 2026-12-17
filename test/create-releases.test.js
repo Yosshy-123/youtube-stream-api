@@ -38,6 +38,9 @@ function fakeRun({
   mainSha = null,
   headError = null,
   headStdout = null,
+  shallow = false,
+  shallowError = null,
+  shallowStdout = null,
   mainError = null,
   mainStdout = null,
 }) {
@@ -54,6 +57,11 @@ function fakeRun({
   const run = async (command, args, env) => {
     calls.push([command, ...args]);
     envs.push(env);
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--is-shallow-repository') {
+      if (shallowError) return { code: 128, stdout: '', stderr: shallowError };
+      if (shallowStdout !== null) return { code: 0, stdout: shallowStdout, stderr: '' };
+      return { code: 0, stdout: `${shallow}\n`, stderr: '' };
+    }
     if (command === 'git' && args[0] === 'rev-parse') {
       if (headError) return { code: 128, stdout: '', stderr: headError };
       if (headStdout !== null) return { code: 0, stdout: headStdout, stderr: '' };
@@ -439,11 +447,9 @@ test('build-metadata versions are invalid: skipped in history, fatal at HEAD', a
 });
 
 test('the default runner kills a subprocess that outlives its timeout', async () => {
-  const result = await defaultRun(
-    process.execPath,
-    ['-e', 'setTimeout(() => {}, 10000)'],
-    100
-  );
+  const result = await defaultRun(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], undefined, {
+    timeoutMs: 100,
+  });
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /timed out after 100ms/);
 });
@@ -581,11 +587,15 @@ test('a prerelease-only history never checks the tip of main', async () => {
   const { run, calls } = fakeRun({ history: [['c1', '1.0.0-beta.1']] });
   await createReleases({ run, ...quiet });
   assert.equal(creates(calls).length, 1);
-  assert.ok(!calls.some((c) => c[1] === 'rev-parse'), JSON.stringify(calls));
+  // The shallow check still runs; the HEAD check does not.
+  assert.ok(
+    !calls.some((c) => c[1] === 'rev-parse' && c[2] === 'HEAD'),
+    JSON.stringify(calls)
+  );
   assert.ok(!calls.some((c) => c.some((a) => a.includes('/git/ref/'))), JSON.stringify(calls));
 });
 
-test('subprocess environments are explicit: GH_REPO for gh, no token for git', async () => {
+test('subprocess environment overrides: GH_REPO for gh, no token for git', async () => {
   const token = 'secret-token-value';
   const { run, calls, envs } = fakeRun({ history: [['c1', '1.0.0']] });
   await createReleases({
@@ -669,8 +679,8 @@ test('the default runner applies environment overrides, removals included', asyn
         '-e',
         'console.log(process.env.CREATE_RELEASES_TEST_SET + "|" + process.env.CREATE_RELEASES_TEST_GONE)',
       ],
-      10000,
-      { CREATE_RELEASES_TEST_SET: 'set', CREATE_RELEASES_TEST_GONE: undefined }
+      { CREATE_RELEASES_TEST_SET: 'set', CREATE_RELEASES_TEST_GONE: undefined },
+      { timeoutMs: 10000 }
     );
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout.trim(), 'set|undefined');
@@ -752,7 +762,7 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
     env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
   });
   assert.equal(failed.status, 1);
-  assert.match(failed.stderr, /git log failed/);
+  assert.match(failed.stderr, /could not check whether the repository is shallow/);
   assert.doesNotMatch(failed.stderr, /at Object|node:internal/);
 });
 
@@ -839,4 +849,44 @@ test('Latest is re-verified immediately before it is set, at creation and at rep
     /could not check the tip of main/
   );
   assert.ok(!repairFails.calls.some((c) => c[1] === 'edit'), JSON.stringify(repairFails.calls));
+});
+
+test('a shallow clone stops the scan instead of reading a truncated history', async () => {
+  const shallow = fakeRun({ history: [['c1', '1.0.0']], shallow: true });
+  await assert.rejects(createReleases({ run: shallow.run, ...quiet }), /shallow clone/);
+  assert.equal(creates(shallow.calls).length, 0);
+  // Nothing is scanned or listed on a truncated history.
+  assert.ok(!shallow.calls.some((c) => c[1] === 'log'), JSON.stringify(shallow.calls));
+  assert.ok(
+    !shallow.calls.some((c) => c.some((a) => a.includes('/releases?'))),
+    JSON.stringify(shallow.calls)
+  );
+
+  // A failed or unparseable shallow check fails closed too: a
+  // history whose completeness is unknown is not scanned.
+  for (const options of [
+    { shallowError: 'fatal: not a git repository' },
+    { shallowStdout: 'maybe\n' },
+    { shallowStdout: '' },
+  ]) {
+    const fake = fakeRun({ history: [['c1', '1.0.0']], ...options });
+    await assert.rejects(
+      createReleases({ run: fake.run, ...quiet }),
+      /could not check whether the repository is shallow/,
+      JSON.stringify(options)
+    );
+    assert.equal(creates(fake.calls).length, 0, JSON.stringify(options));
+  }
+});
+
+test('the default runner names a maxBuffer overflow as such, not as a timeout', async () => {
+  const result = await defaultRun(
+    process.execPath,
+    ['-e', 'process.stdout.write("x".repeat(4096))'],
+    undefined,
+    { maxBuffer: 1024 }
+  );
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /output exceeded the 1024-byte limit/);
+  assert.doesNotMatch(result.stderr, /timed out/);
 });

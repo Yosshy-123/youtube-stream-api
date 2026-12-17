@@ -10,6 +10,10 @@ const GZIP_MIN_BYTES = 1_024; // payloads are tens of KB of URLs; gzip cuts them
 
 const gzip = (buf) =>
   new Promise((resolve, reject) => zlib.gzip(buf, { level: 1 }, (e, out) => (e ? reject(e) : resolve(out))));
+// Compression is never a failure mode: a gzip error resolves to
+// null and the plain body is served.
+const gzipOrNull = (buf) => gzip(buf).catch(() => null);
+const jsonBuffer = (obj) => Buffer.from(JSON.stringify(obj));
 
 // Accept-Encoding judgement for gzip: an explicit gzip entry
 // wins over "*", q=0 refuses, the last valid repeat decides.
@@ -93,10 +97,25 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       bodies.delete(id);
     }
   };
+  const touchBody = (id, entry) => {
+    bodies.delete(id); // re-insert as the newest entry
+    bodies.set(id, entry);
+  };
   const enforceBodyBudget = () => {
     while (bodies.size > 0 && (bodies.size > bodyCacheMaxEntries || totalBodyBytes > bodyCacheMaxBytes)) {
       deleteBody(bodies.keys().next().value); // oldest first
     }
+  };
+  // Re-charge a stored entry after its gzipped form landed, and
+  // evict if the new charge puts the cache over budget. Only for
+  // the entry actually stored: an evicted or replaced entry's
+  // charge was already subtracted, and re-adding would leak
+  // phantom bytes.
+  const rechargeBody = (id, entry) => {
+    if (bodies.get(id) !== entry) return;
+    totalBodyBytes += bodyBytes(entry) - entry.bytes;
+    entry.bytes = bodyBytes(entry);
+    enforceBodyBudget();
   };
 
   // Expired bodies are pruned on the store path once the
@@ -150,7 +169,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
     let entry = serialized.get(payload);
     if (!entry) {
       entry = {
-        plain: Buffer.from(JSON.stringify(payload)),
+        plain: jsonBuffer(payload),
         gzippedPromise: null,
         // Set when a plain-first caller stores the body before any
         // gzip caller compresses: the stored entry adopts that later
@@ -168,7 +187,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       });
     }
     if (!entry.gzippedPromise) {
-      entry.gzippedPromise = gzip(entry.plain).catch(() => null);
+      entry.gzippedPromise = gzipOrNull(entry.plain);
       entry.onGzipStart?.(entry.gzippedPromise);
     }
     return entry.gzippedPromise.then((gzipped) => ({
@@ -180,10 +199,10 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   }
 
   async function sendJson(res, startedAt, code, obj, cached, extraHeaders, sendOptions) {
-    const plain = Buffer.from(JSON.stringify(obj));
+    const plain = jsonBuffer(obj);
     let gzipped = null;
     if (plain.length >= GZIP_MIN_BYTES && sendOptions?.gzipAccepted) {
-      gzipped = await gzip(plain).catch(() => null);
+      gzipped = await gzipOrNull(plain);
     }
     send(res, startedAt, code, plain, gzipped, cached, extraHeaders, sendOptions);
   }
@@ -280,8 +299,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
         if (!tokenCurrent()) {
           deleteBody(id);
         } else {
-          bodies.delete(id); // re-insert as the newest entry
-          bodies.set(id, stored);
+          touchBody(id, stored);
           if (
             !stored.gzipped &&
             stored.plain.length >= GZIP_MIN_BYTES &&
@@ -289,7 +307,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
           ) {
             // One shared compression; failure resolves to null, unretried.
             if (!stored.gzippedPromise) {
-              stored.gzippedPromise = gzip(stored.plain).catch(() => null);
+              stored.gzippedPromise = gzipOrNull(stored.plain);
             }
             stored.gzipped = await stored.gzippedPromise;
             // The wait may have outlived the body or its token: re-check
@@ -297,15 +315,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
             if (Date.now() >= stored.until || !tokenCurrent()) {
               if (bodies.get(id) === stored) deleteBody(id);
             } else {
-              // The gzipped form joins the charge only if this entry is
-              // the stored one: evicted or replaced during the wait, its
-              // charge was already subtracted and re-adding would leak
-              // phantom bytes. Older bodies evict first if over budget.
-              if (bodies.get(id) === stored) {
-                totalBodyBytes += bodyBytes(stored) - stored.bytes;
-                stored.bytes = bodyBytes(stored);
-                enforceBodyBudget();
-              }
+              rechargeBody(id, stored);
               send(res, startedAt, 200, stored.plain, stored.gzipped, true, undefined, sendOptions);
               return;
             }
@@ -380,9 +390,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
                 promise.then((landed) => {
                   if (!landed || entry.gzipped || bodies.get(id) !== entry) return;
                   entry.gzipped = landed;
-                  totalBodyBytes += bodyBytes(entry) - entry.bytes;
-                  entry.bytes = bodyBytes(entry);
-                  enforceBodyBudget();
+                  rechargeBody(id, entry);
                 });
               };
               if (gzippedPromise) adopt(gzippedPromise);
@@ -395,7 +403,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       // A disconnected client gets no answer; nobody reads one.
       if (controller.signal.aborted) return;
       const code =
-        Number.isInteger(e?.code) && e.code >= 400 && e.code <= 599 ? e.code : 500;
+        Number.isInteger(e.code) && e.code >= 400 && e.code <= 599 ? e.code : 500;
       try {
         await sendJson(
           res,

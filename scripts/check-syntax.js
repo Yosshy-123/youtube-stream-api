@@ -21,26 +21,33 @@
 // suite's shape; lowering it is a deliberate edit to this file.
 //
 // YAML is checked only under .github/, and only minimally: no
-// tab characters, no duplicate keys at any nesting level, the
-// top-level keys each classified kind cannot work without (see
+// tab characters, no duplicate keys at any nesting level
+// (plain, quoted — escapes decoded — numeric and merge keys),
+// the top-level keys
+// each classified kind cannot work without (see
 // requiredYamlKeys), and the block structure of the release
 // notes categories. That is not a YAML parser — it catches the
 // edits that silently break workflows, Dependabot, and release
 // notes, nothing more. Block style is assumed: flow mappings
 // and sequences are not understood beyond a key's inline value,
-// and a wrapped plain scalar whose continuation looks like a
-// key can be misread.
+// a wrapped plain scalar whose continuation looks like a key
+// can be misread, and exotic key spellings (explicit "?" keys,
+// anchors, tags, timestamps) are read as scalars, so duplicates
+// among those are not caught.
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-// The shared sanitizer lives in check-version-bump.js and is
-// imported here and by create-releases.js, so the scripts that
-// print unverified strings to the workflow log cannot drift.
-const { sanitizeForLog } = require('./check-version-bump');
+// The shared helpers live in check-version-bump.js (see its
+// header for why) and are imported here and by
+// create-releases.js, so the scripts cannot drift.
+const { sanitizeForLog, stripBom } = require('./check-version-bump');
 
 const SKIP_DIRS = new Set(['node_modules', '.git']);
-const MIN_TEST_FILES = 18;
-const MIN_TESTS = 350;
+const MIN_TEST_FILES = 20;
+const MIN_TESTS = 450;
+// One syntax check is a local Node invocation; a minute bounds
+// it so a pathological file cannot hang the whole check.
+const CHECK_FILE_TIMEOUT_MS = 60 * 1000;
 
 const JS_EXTENSIONS = ['.js', '.mjs', '.cjs'];
 const YAML_EXTENSIONS = ['.yml', '.yaml'];
@@ -107,16 +114,28 @@ function resolveBrokenTarget(dir, linkTarget) {
   }
 }
 
+// A directory failure as one readable error, with the original
+// error code kept: callers judge missing-versus-unreadable by
+// code, never by matching the message text.
+function cannotReadDirectory(dir, err) {
+  const error = new Error(`cannot read directory ${dir}: ${err.message}`);
+  error.code = err.code;
+  return error;
+}
+
 // Walk a tree collecting files whose name matches, within the
 // symlink boundary in the header. A directory whose real path
 // was already visited is not walked again, so symlink loops
 // terminate and a tree reachable under two names is checked
 // once. For YAML the visited key also carries whether the
-// spelling walked under has a "workflows" path segment (the
-// predicate requiredYamlKeys judges by): a tree reachable both
-// ways is walked under both spellings, so the workflow required
-// keys are judged on the alias that makes them required instead
-// of whichever name came first. A broken symlink with a matching
+// spelling walked under, relative to the .github/ the walk
+// started in (workflowBase), has a "workflows" path segment
+// (the predicate requiredYamlKeys judges by): a tree reachable
+// both ways is walked under both spellings, so the workflow
+// required keys are judged on the alias that makes them
+// required instead of whichever name came first — and a
+// "workflows" segment in the checked root's own spelling, above
+// .github/, classifies nothing. A broken symlink with a matching
 // name is still collected when it points inside the root, so
 // checking it fails loudly instead of the file silently
 // dropping out; one pointing outside, or into a skipped tree,
@@ -126,17 +145,21 @@ function walk(
   extensions,
   out,
   visited,
-  { rootReal, skipped, exactCase = false, classifyWorkflows = false }
+  { rootReal, skipped, exactCase = false, workflowBase = null }
 ) {
   let real;
   try {
     real = fs.realpathSync(dir);
   } catch (err) {
-    throw new Error(`cannot read directory ${dir}: ${err.message}`);
+    throw cannotReadDirectory(dir, err);
   }
   if (!isInside(real, rootReal) || isSkipped(real, skipped)) return out;
-  const visitedKey = classifyWorkflows
-    ? `${real}\0${dir.split(/[\\/]/).includes('workflows') ? 'workflows' : 'other'}`
+  const visitedKey = workflowBase
+    ? `${real}\0${
+        path.relative(workflowBase, dir).split(/[\\/]/).includes('workflows')
+          ? 'workflows'
+          : 'other'
+      }`
     : real;
   if (visited.has(visitedKey)) return out;
   visited.add(visitedKey);
@@ -144,7 +167,7 @@ function walk(
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (err) {
-    throw new Error(`cannot read directory ${dir}: ${err.message}`);
+    throw cannotReadDirectory(dir, err);
   }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
@@ -174,7 +197,7 @@ function walk(
           rootReal,
           skipped,
           exactCase,
-          classifyWorkflows,
+          workflowBase,
         });
       }
     } else if (stat.isFile() && hasExtension(entry.name, extensions, exactCase)) {
@@ -201,7 +224,7 @@ function walkRoot(startDir, boundaryRoot, extensions, options = {}) {
   try {
     rootReal = fs.realpathSync(boundaryRoot);
   } catch (err) {
-    throw new Error(`cannot read directory ${boundaryRoot}: ${err.message}`);
+    throw cannotReadDirectory(boundaryRoot, err);
   }
   return walk(startDir, extensions, [], new Set(), {
     rootReal,
@@ -220,9 +243,27 @@ function collectYaml(root) {
     fs.lstatSync(githubDir);
   } catch (err) {
     if (err.code === 'ENOENT') return [];
-    throw new Error(`cannot read directory ${githubDir}: ${err.message}`);
+    throw cannotReadDirectory(githubDir, err);
   }
-  return walkRoot(githubDir, root, YAML_EXTENSIONS, { classifyWorkflows: true });
+  // A .github that resolves outside the root (or into a skipped
+  // tree) is not an alias to follow and not an absence either:
+  // reporting zero YAML files would pass the workflows
+  // unchecked, so it fails closed. Symlinks inside .github
+  // pointing out are still simply not tree content (see walk).
+  let rootReal;
+  let githubReal;
+  try {
+    rootReal = fs.realpathSync(root);
+    githubReal = fs.realpathSync(githubDir);
+  } catch (err) {
+    throw cannotReadDirectory(githubDir, err);
+  }
+  if (!isInside(githubReal, rootReal) || isSkipped(githubReal, skipRealDirs(rootReal))) {
+    throw new Error(
+      `${githubDir} resolves outside the checked root; refusing to pass its YAML unchecked`
+    );
+  }
+  return walkRoot(githubDir, root, YAML_EXTENSIONS, { workflowBase: githubDir });
 }
 
 // Count the test files under test/ and the test( lines in them,
@@ -242,9 +283,29 @@ function checkTestFloor(
   try {
     files = walkRoot(testDir, root, ['.test.js'], { exactCase: true });
   } catch (err) {
-    if (!/cannot read directory/.test(err.message)) throw err;
+    // Only a missing test/ counts as zero. Anything else — a
+    // file where the directory should be, an unreadable tree —
+    // is an error in its own right, judged by code.
+    if (err.code !== 'ENOENT') throw err;
     files = [];
   }
+  // A file symlink duplicates its target, not the suite: the
+  // same real file under two names counts once (directory
+  // aliases are already walked once; file links are not). A
+  // broken link has no real path and stays, so reading it below
+  // fails loudly instead of the file silently dropping out.
+  const seenRealFiles = new Set();
+  files = files.filter((file) => {
+    let real;
+    try {
+      real = fs.realpathSync(file);
+    } catch {
+      return true;
+    }
+    if (seenRealFiles.has(real)) return false;
+    seenRealFiles.add(real);
+    return true;
+  });
   let tests = 0;
   for (const file of files) {
     let text;
@@ -285,7 +346,7 @@ function packageTypeFor(file) {
     if (fs.existsSync(pkgPath)) {
       let type = 'commonjs';
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8').replace(/^\uFEFF/, ''));
+        const pkg = JSON.parse(stripBom(fs.readFileSync(pkgPath, 'utf8')));
         if (pkg && pkg.type === 'module') type = 'module';
       } catch (err) {
         throw new Error(`cannot parse ${pkgPath}: ${err.message}`);
@@ -305,7 +366,7 @@ function packageTypeFor(file) {
 function checkFile(file) {
   let args;
   let input;
-  if (/\.(js|mjs|cjs)$/.test(file)) {
+  if (hasExtension(file, JS_EXTENSIONS, true)) {
     args = ['--check', file];
   } else {
     // An upper-case extension is collected so it cannot slip
@@ -313,9 +374,9 @@ function checkFile(file) {
     // same syntax check runs over stdin. .MJS/.CJS name their
     // type outright; .JS follows the nearest package.json,
     // exactly as a lower-case .js would.
-    const inputType = /\.mjs$/i.test(file)
+    const inputType = hasExtension(file, ['.mjs'])
       ? 'module'
-      : /\.cjs$/i.test(file)
+      : hasExtension(file, ['.cjs'])
         ? 'commonjs'
         : packageTypeFor(file);
     try {
@@ -330,6 +391,7 @@ function checkFile(file) {
       input,
       stdio: ['pipe', 'pipe', 'pipe'],
       maxBuffer: 16 * 1024 * 1024,
+      timeout: CHECK_FILE_TIMEOUT_MS,
     });
   } catch (err) {
     const detail = err.stderr ? err.stderr.toString('utf8').trim() : err.message;
@@ -337,13 +399,15 @@ function checkFile(file) {
   }
 }
 
-// Classification is by path, not exact location: any "workflows"
-// path segment makes a workflow, and the Dependabot / release
-// kinds match by basename anywhere under .github/. Anything
-// else only has to look like a mapping.
-function yamlKind(file) {
-  const segments = file.split(/[\\/]/);
-  const base = segments[segments.length - 1].toLowerCase();
+// Classification is by the path relative to the root's
+// .github/, not exact location and never the root's own
+// spelling: any "workflows" segment below .github/ makes a
+// workflow, and the Dependabot / release kinds match by
+// basename anywhere under .github/. Anything else only has to
+// look like a mapping.
+function yamlKind(relativePath) {
+  const segments = relativePath.split(/[\\/]/).filter((s) => s !== '' && s !== '.');
+  const base = (segments[segments.length - 1] || '').toLowerCase();
   if (segments.includes('workflows')) return 'workflow';
   if (base === 'dependabot.yml' || base === 'dependabot.yaml') return 'dependabot';
   if (base === 'release.yml' || base === 'release.yaml') return 'release';
@@ -351,8 +415,8 @@ function yamlKind(file) {
 }
 
 // The top-level keys each classified kind cannot work without.
-function requiredYamlKeys(file) {
-  const kind = yamlKind(file);
+function requiredYamlKeys(relativePath) {
+  const kind = yamlKind(relativePath);
   if (kind === 'workflow') return ['name', 'on', 'jobs'];
   if (kind === 'dependabot') return ['version', 'updates'];
   if (kind === 'release') return ['changelog'];
@@ -362,10 +426,38 @@ function requiredYamlKeys(file) {
 // One content line of block-style YAML, or null for a blank or
 // comment line: its indent, whether it opens a sequence item,
 // the mapping key it carries (null for a scalar), and the key's
-// inline value. A key is a plain token, a quoted string, or the
-// merge key; anything more exotic is read as a scalar.
+// inline value. A key is a plain token, a number (matrix legs
+// are keyed by version numbers often enough), a quoted string,
+// or the merge key; anything more exotic is read as a scalar.
 const YAML_KEY_RE =
-  /^([A-Za-z_][A-Za-z0-9_-]*|"[^"]+"|'[^']+'|<<)\s*:(?:\s+(.*))?$/;
+  /^([A-Za-z_][A-Za-z0-9_-]*|-?\d+(?:\.\d+)*(?:[eE][+-]?\d+)?|"(?:\\.|[^"\\])+"|'(?:[^']|'')+'|<<)\s*:(?:\s+(.*))?$/;
+
+// A quoted key's spelling decoded to the key it names: in
+// single quotes a doubled '' is one quote and nothing else is
+// an escape; in double quotes the YAML escape sequences decode
+// (\" and \\ included, \x/\u/\U by code point). An unknown
+// escape is left spelled as written: the file is not valid
+// YAML either way, and guessing a decoding could invent a
+// duplicate that is not there. Quoted inline values decode the
+// same way, so a title spelled two ways is one title.
+const YAML_DOUBLE_ESCAPES = {
+  0: '\0', a: '\x07', b: '\b', t: '\t', '\t': '\t', n: '\n',
+  v: '\v', f: '\f', r: '\r', e: '\x1b', ' ': ' ', '"': '"',
+  '/': '/', '\\': '\\', N: '\u0085', _: '\u00a0',
+  L: '\u2028', P: '\u2029',
+};
+function decodeYamlQuoted(raw) {
+  if (raw.startsWith("'")) return raw.slice(1, -1).replace(/''/g, "'");
+  return raw
+    .slice(1, -1)
+    .replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)/g, (match, esc) => {
+      if (esc.length > 1) {
+        const codePoint = parseInt(esc.slice(1), 16);
+        return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+      }
+      return esc in YAML_DOUBLE_ESCAPES ? YAML_DOUBLE_ESCAPES[esc] : match;
+    });
+}
 
 // A block-scalar header on its own: | or >, with the chomping
 // (+/-) and indentation (1-9) indicators in either order
@@ -381,22 +473,29 @@ function parseYamlLine(line) {
   const content = rest === '-' ? '' : item ? item[2] : rest;
   const contentIndent = seqItem ? indent + 1 + (item ? item[1].length : 1) : indent;
   const keyMatch = YAML_KEY_RE.exec(content);
+  const rawKey = keyMatch ? keyMatch[1] : null;
   return {
     indent,
     seqItem,
     content,
     contentIndent,
-    key: keyMatch ? keyMatch[1].replace(/^["']|["']$/g, '') : null,
+    // A quoted key's quotes are spelling, not name: "runs-on",
+    // 'runs-on' and runs-on are the same key, escapes included.
+    key:
+      rawKey !== null && (rawKey.startsWith('"') || rawKey.startsWith("'"))
+        ? decodeYamlQuoted(rawKey)
+        : rawKey,
     value: keyMatch && keyMatch[2] !== undefined ? keyMatch[2].trim() : '',
   };
 }
 
 // An inline value with any trailing comment removed and quotes
-// stripped; a block-scalar indicator counts as no inline value.
+// stripped; a block-scalar indicator or a comment alone counts
+// as no inline value.
 function inlineYamlValue(value) {
-  if (/^[|>]/.test(value)) return '';
-  const quoted = /^"([^"]*)"|^'([^']*)'/.exec(value);
-  if (quoted) return quoted[1] !== undefined ? quoted[1] : quoted[2];
+  if (value.startsWith('|') || value.startsWith('>') || value.startsWith('#')) return '';
+  const quoted = /^("(?:\\.|[^"\\])*")|^('(?:[^']|'')*')/.exec(value);
+  if (quoted) return decodeYamlQuoted(quoted[1] !== undefined ? quoted[1] : quoted[2]);
   return value.split(/\s+#/)[0].trim();
 }
 
@@ -405,13 +504,20 @@ function inlineYamlValue(value) {
 // a renamed or emptied categories key, or an item missing
 // either half, silently ungroups the generated notes instead
 // of failing anywhere. Duplicate titles are refused too; two
-// categories with one heading is never the intent.
-function validateReleaseCategories(lines, file) {
+// categories with one heading is never the intent. Entries are
+// validateYaml's structural lines, so block-scalar content —
+// however category-shaped — never reaches this check. An inline
+// value on changelog/categories/labels ("changelog: foo" with a
+// nested block under it is not even valid YAML) is refused
+// rather than read as the block it precedes.
+function validateReleaseCategories(entries, file) {
   const fail = (detail) => {
     throw new Error(`${file}: changelog.categories ${detail}`);
   };
-  const entries = lines.map(parseYamlLine).filter(Boolean);
   const changelogAt = entries.findIndex((e) => e.contentIndent === 0 && e.key === 'changelog');
+  if (changelogAt === -1 || inlineYamlValue(entries[changelogAt].value) !== '') {
+    fail('must be a non-empty list');
+  }
   const block = [];
   for (const entry of entries.slice(changelogAt + 1)) {
     if (entry.contentIndent === 0 && !entry.seqItem) break;
@@ -451,22 +557,42 @@ function validateReleaseCategories(lines, file) {
     if (labelsAt === -1 || inlineYamlValue(item[labelsAt].value) !== '') {
       fail(`category "${titleText}" must have a non-empty labels list`);
     }
-    const labels = item
-      .slice(labelsAt + 1)
-      .filter((e) => e.contentIndent > keyIndent || e.seqItem);
+    // The labels list ends at the next sibling key: an empty
+    // labels must not borrow a following key's list.
+    const labels = [];
+    for (const entry of item.slice(labelsAt + 1)) {
+      if (entry.contentIndent <= keyIndent && !entry.seqItem) break;
+      labels.push(entry);
+    }
     if (
       labels.length === 0 ||
-      labels.some((e) => !e.seqItem || e.key !== null || inlineYamlValue(e.content) === '')
+      labels.some(
+        (e) =>
+          !e.seqItem ||
+          e.key !== null ||
+          inlineYamlValue(e.content) === '' ||
+          e.content === '-' ||
+          e.content.startsWith('- ') ||
+          e.content.startsWith('[') ||
+          e.content.startsWith('{')
+      )
     ) {
       fail(`category "${titleText}" must have a non-empty labels list`);
     }
   });
 }
 
-function validateYaml(text, file) {
+// `file` names the file in messages; classification judges
+// classificationPath, the path relative to the root's .github/
+// (see yamlKind). Direct callers may pass a .github/-relative
+// spelling as the file and omit it.
+function validateYaml(text, file, classificationPath = file) {
   if (text.trim() === '') throw new Error(`${file}: file is empty`);
   const lines = text.split(/\r?\n/);
   const topKeys = [];
+  // Structural entries only (no blanks, comments, or block
+  // scalar content), for the release-categories check.
+  const entries = [];
   // Mapping scopes by key indent, innermost last. A plain key
   // closes every deeper scope; a sequence item that opens a
   // mapping closes scopes at its own key indent too, so the
@@ -491,6 +617,7 @@ function validateYaml(text, file) {
     }
     const entry = parseYamlLine(line);
     if (entry === null) continue;
+    entries.push(entry);
     if (entry.seqItem) {
       const limit = entry.key === null ? entry.indent + 1 : entry.contentIndent;
       while (scopes.length > 0 && scopes[scopes.length - 1].indent >= limit) scopes.pop();
@@ -520,27 +647,32 @@ function validateYaml(text, file) {
     }
     if (entry.contentIndent === 0 && !entry.seqItem) topKeys.push(entry.key);
     if (BLOCK_SCALAR_RE.test(entry.value)) {
-      blockScalarIndent = entry.indent;
+      // The scalar's content is indented past the key, not past
+      // the sequence dash: for "- run: |" the sibling keys sit
+      // at the key's indent, and judging by the dash would
+      // swallow them — duplicates included — as script text.
+      blockScalarIndent = entry.contentIndent;
     }
   }
   if (topKeys.length === 0) {
     throw new Error(`${file}: no top-level keys found`);
   }
   const seen = new Set(topKeys);
-  for (const key of requiredYamlKeys(file)) {
+  for (const key of requiredYamlKeys(classificationPath)) {
     if (!seen.has(key)) throw new Error(`${file}: missing top-level key "${key}:"`);
   }
-  if (yamlKind(file) === 'release') validateReleaseCategories(lines, file);
+  if (yamlKind(classificationPath) === 'release') validateReleaseCategories(entries, file);
 }
 
-function checkYamlFile(file) {
+function checkYamlFile(file, githubDir) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (err) {
     throw new Error(`cannot read file ${file}: ${err.message}`);
   }
-  validateYaml(text.replace(/^\uFEFF/, ''), file);
+  const classificationPath = githubDir ? path.relative(githubDir, file) : file;
+  validateYaml(stripBom(text), file, classificationPath);
 }
 
 if (require.main === module) {
@@ -549,7 +681,7 @@ if (require.main === module) {
     const files = collect(root).sort();
     const yamlFiles = collectYaml(root).sort();
     for (const file of files) checkFile(file);
-    for (const file of yamlFiles) checkYamlFile(file);
+    for (const file of yamlFiles) checkYamlFile(file, path.join(root, '.github'));
     // The floor binds any tree whose root has a package.json;
     // a tree without one is syntax/YAML-checked only.
     let floorNote = '';

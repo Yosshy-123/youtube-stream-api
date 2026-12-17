@@ -6,12 +6,20 @@
 // Reachability is not coverage (a comment/string require() counts,
 // dynamic require()/import() are invisible); the thresholds remain
 // the gate. Also covered: the syntax checker's file collection.
-const { test } = require('node:test');
+const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { collect, checkFile } = require('../scripts/check-syntax');
 
 const root = path.join(__dirname, '..');
+
+const JS_EXTENSIONS = ['.js', '.mjs', '.cjs'];
+const hasJsExtension = (name) => {
+  const lower = name.toLowerCase();
+  return JS_EXTENSIONS.some((ext) => lower.endsWith(ext));
+};
 
 function jsFiles(dir, visited = new Set()) {
   // Follow symlinked directories, once per real path, so a
@@ -25,10 +33,10 @@ function jsFiles(dir, visited = new Set()) {
     try {
       stat = fs.statSync(full);
     } catch {
-      return /\.(js|mjs|cjs)$/i.test(entry.name) ? [full] : [];
+      return hasJsExtension(entry.name) ? [full] : [];
     }
     if (stat.isDirectory()) return jsFiles(full, visited);
-    return /\.(js|mjs|cjs)$/i.test(entry.name) ? [full] : [];
+    return hasJsExtension(entry.name) ? [full] : [];
   });
 }
 
@@ -37,7 +45,7 @@ function requiresOf(file) {
   const found = [];
   for (const match of text.matchAll(/require\(\s*(['"`])(\.[^'"`$]*)\1\s*\)/g)) {
     let resolved = path.resolve(path.dirname(file), match[2]);
-    if (!/\.(js|mjs|cjs)$/i.test(resolved)) resolved += '.js';
+    if (!hasJsExtension(resolved)) resolved += '.js';
     found.push(resolved);
   }
   return found;
@@ -64,8 +72,6 @@ test('every source file is reachable from the tests or server.js', () => {
 });
 
 test('the syntax checker collects .js, .mjs and .cjs, skipping only the root node_modules and .git', () => {
-  const os = require('os');
-  const { collect } = require('../scripts/check-syntax');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-syntax-'));
   try {
     for (const rel of [
@@ -94,8 +100,6 @@ test('the syntax checker collects .js, .mjs and .cjs, skipping only the root nod
 });
 
 test('the syntax checker accepts upper-case extensions and still catches errors', () => {
-  const os = require('os');
-  const { checkFile } = require('../scripts/check-syntax');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-syntax-upper-'));
   try {
     const good = path.join(dir, 'good.JS');
@@ -113,7 +117,6 @@ test('the syntax checker accepts upper-case extensions and still catches errors'
 });
 
 test('require extraction sees single, double, and backtick quotes', () => {
-  const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-scope-'));
   try {
     const file = path.join(dir, 'entry.js');

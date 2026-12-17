@@ -896,7 +896,6 @@ test('codecs is read from its own parameter, not from inside a quoted value', ()
   assert.equal(codecsOf('audio/webm; codecs ="opus"'), 'opus');
   assert.equal(codecsOf('audio/webm; codecs\t=\topus'), 'opus');
   assert.equal(codecsOf('audio/webm; foo=";codecs = evil"; codecs = "opus"'), 'opus');
-  // The canonical spellings read as DRC.
   assert.equal(codecsOf('audio/webm; codecs="opus"'), 'opus');
   assert.equal(codecsOf('AUDIO/WEBM; foo=bar; codecs=opus'), 'opus');
   assert.equal(codecsOf('audio/webm; codecs=""'), null);

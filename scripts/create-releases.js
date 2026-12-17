@@ -6,7 +6,9 @@
 // gate); operation and recovery are in docs/development.md.
 //
 // Invariants: the scan covers the whole first-parent history of
-// package.json, so a superseded, skipped, or failed run leaves
+// package.json — a shallow clone, whose truncated history would
+// read as versions that never existed, stops the run instead —
+// so a superseded, skipped, or failed run leaves
 // missing releases — intermediate versions included — that the
 // next run creates. The first commit that carried a version is
 // its release target; a later reappearance does not move it.
@@ -45,23 +47,27 @@
 // schedule retries a wedge nobody notices. Operational failures
 // (a git/gh call failing, a create failing) stop the run too.
 //
-// Subprocess environments are explicit. gh gets GH_REPO from
-// GITHUB_REPOSITORY when that is set, so it never has to infer
-// the repository from the git remote. Git never receives
-// GH_TOKEN or GITHUB_TOKEN; the one remote git read (ls-remote)
-// authenticates through a GIT_CONFIG_* extraheader built from
-// the token instead, so it does not depend on the repository
-// being public and the token never appears in argv.
+// Subprocess environment overrides are explicit deltas on the
+// inherited environment, not an allowlist: a subprocess sees
+// this process's environment plus its overrides. gh additionally
+// gets GH_REPO from GITHUB_REPOSITORY when that is set, so it
+// never has to infer the repository from the git remote (and
+// keeps the inherited token it authenticates with). Git never
+// receives GH_TOKEN or GITHUB_TOKEN — the overrides remove
+// them; the one remote git read (ls-remote) authenticates
+// through a GIT_CONFIG_* extraheader built from the token
+// instead, so it does not depend on the repository being
+// public and the token never appears in argv.
 //
 // The runner is injectable so the decision table is unit tested
 // without GitHub: run(command, args, envOverrides) resolves to
 // { code, stdout, stderr } and never rejects for a non-zero
 // exit. An override value of undefined removes the variable.
 const { execFile } = require('child_process');
-// Semver parsing/precedence and log sanitizing are the shared
-// implementations from the version-bump checker, so a version
-// means the same here as at the pull-request gate.
-const { parseSemver, compareSemver, sanitizeForLog } = require('./check-version-bump');
+// The shared helpers come from the version-bump checker (see
+// its header for why), so a version means the same here as at
+// the pull-request gate.
+const { parseSemver, compareSemver, sanitizeForLog, stripBom } = require('./check-version-bump');
 
 // Subprocesses are local git reads, one remote git read
 // (ls-remote), or gh calls — the paginated release listing is
@@ -69,8 +75,20 @@ const { parseSemver, compareSemver, sanitizeForLog } = require('./check-version-
 // each subprocess as a whole, so a hung call fails the run
 // instead of eating the job's whole timeout in silence.
 const SUBPROCESS_TIMEOUT_MS = 60 * 1000;
+const SUBPROCESS_MAX_BUFFER = 16 * 1024 * 1024;
+// A git object name, SHA-1 or SHA-256 spelled in hex.
+const SHA_PATTERN = '[0-9a-f]{40,64}';
+const SHA_RE = new RegExp(`^${SHA_PATTERN}$`);
+const TAG_LINE_RE = new RegExp(`^${SHA_PATTERN}\\trefs/tags/(.+)$`);
 
-function defaultRun(command, args, timeoutMs = SUBPROCESS_TIMEOUT_MS, envOverrides) {
+// The injected runner's signature (see the header), with the
+// timeout and output cap as options only the real runner needs.
+function defaultRun(
+  command,
+  args,
+  envOverrides,
+  { timeoutMs = SUBPROCESS_TIMEOUT_MS, maxBuffer = SUBPROCESS_MAX_BUFFER } = {}
+) {
   let env;
   if (envOverrides) {
     env = { ...process.env };
@@ -80,28 +98,28 @@ function defaultRun(command, args, timeoutMs = SUBPROCESS_TIMEOUT_MS, envOverrid
     }
   }
   return new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, env },
-      (err, stdout, stderr) => {
-        const timedOut = Boolean(err && err.killed && err.signal);
-        resolve({
-          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-          stdout: stdout || '',
-          // A spawn failure, timeout, or maxBuffer overflow can
-          // leave stderr empty; the error's own message is the
-          // diagnostic.
-          stderr:
-            stderr ||
-            (err
-              ? timedOut
+    execFile(command, args, { maxBuffer, timeout: timeoutMs, env }, (err, stdout, stderr) => {
+      // A maxBuffer overflow also kills the child with a signal,
+      // so it must be told apart from a timeout before either is
+      // named: the fixes (raise the cap, wait longer) differ.
+      const overflowed = Boolean(err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+      const timedOut = !overflowed && Boolean(err && err.killed && err.signal);
+      resolve({
+        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+        stdout: stdout || '',
+        // A spawn failure, timeout, or maxBuffer overflow can
+        // leave stderr empty; the diagnostic names which.
+        stderr:
+          stderr ||
+          (err
+            ? overflowed
+              ? `${command} output exceeded the ${maxBuffer}-byte limit`
+              : timedOut
                 ? `${command} timed out after ${timeoutMs}ms`
                 : err.message
-              : ''),
-        });
-      }
-    );
+            : ''),
+      });
+    });
   });
 }
 
@@ -122,7 +140,8 @@ function gitEnv(env, authenticate = false) {
   if (!authenticate || !token) return overrides;
   const parsed = Number.parseInt(env.GIT_CONFIG_COUNT, 10);
   const index = Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
-  const server = (env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, '');
+  let server = env.GITHUB_SERVER_URL || 'https://github.com';
+  while (server.endsWith('/')) server = server.slice(0, -1);
   overrides.GIT_CONFIG_COUNT = String(index + 1);
   overrides[`GIT_CONFIG_KEY_${index}`] = `http.${server}/.extraheader`;
   overrides[`GIT_CONFIG_VALUE_${index}`] =
@@ -217,14 +236,18 @@ async function fetchExistingTags(run, env) {
   }
   const tags = new Set();
   for (const rawLine of lsRemote.stdout.split('\n')) {
-    const line = rawLine.replace(/\r$/, '');
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (line === '') continue;
     // Every non-empty line must be a tag ref in ls-remote's
     // shape. Anything else is output this scan cannot reason
     // about: reading it as "no such tag" could let a create
     // reuse a tag that exists, so it stops the run instead.
-    const match = /^[0-9a-f]{40,64}\trefs\/tags\/(.+)$/.exec(line);
-    const tag = match ? match[1].replace(/\^\{\}$/, '') : '';
+    const match = TAG_LINE_RE.exec(line);
+    const tag = match
+      ? match[1].endsWith('^{}')
+        ? match[1].slice(0, -3)
+        : match[1]
+      : '';
     if (!match || tag === '') {
       throw new Error('could not list tags: unexpected git output');
     }
@@ -235,7 +258,7 @@ async function fetchExistingTags(run, env) {
 
 function versionFromPackageJson(text) {
   try {
-    return JSON.parse(text.replace(/^\uFEFF/, '')).version;
+    return JSON.parse(stripBom(text)).version;
   } catch {
     return null;
   }
@@ -248,6 +271,28 @@ function versionFromPackageJson(text) {
 // notes-range checks compare with. Unusable historical entries
 // are warned about and skipped; HEAD throws (see the header).
 async function collectVersions(run, warn, env = {}) {
+  // A shallow clone's history is truncated, not complete: the
+  // scan would miss older versions and read the boundary as
+  // the first commit. Refuse it (and any answer that is not a
+  // plain yes/no) instead of scanning a partial history.
+  const shallow = await run(
+    'git',
+    ['rev-parse', '--is-shallow-repository'],
+    gitEnv(env)
+  );
+  const shallowAnswer = shallow.stdout.trim();
+  if (shallow.code !== 0 || (shallowAnswer !== 'true' && shallowAnswer !== 'false')) {
+    throw new Error(
+      `could not check whether the repository is shallow: ${
+        shallow.code !== 0 ? shallow.stderr.trim() : 'unexpected git output'
+      }`
+    );
+  }
+  if (shallowAnswer === 'true') {
+    throw new Error(
+      'repository is a shallow clone; the release scan needs the full history (fetch-depth: 0)'
+    );
+  }
   const log = await run(
     'git',
     ['log', '--first-parent', '--reverse', '--format=%H', '--', 'package.json'],
@@ -282,34 +327,40 @@ async function collectVersions(run, warn, env = {}) {
   return versions;
 }
 
+// One SHA lookup, judged the same for HEAD and for main: a
+// failed or malformed answer throws, because a run that cannot
+// verify freshness must not guess at the label either way.
+async function readSha(run, command, args, envOverrides, description) {
+  const result = await run(command, args, envOverrides);
+  const sha = result.stdout.trim().toLowerCase();
+  if (result.code !== 0 || !SHA_RE.test(sha)) {
+    throw new Error(
+      `could not check ${description}: ${
+        result.code !== 0 ? result.stderr.trim() : `unexpected ${command} output`
+      }`
+    );
+  }
+  return sha;
+}
+
 // Whether HEAD is still the tip of main, and so this run may
 // set the "Latest" label (see the header). A mismatch is a
-// stale run, warned about and allowed to create; a failed or
-// malformed lookup throws, because a run that cannot verify
-// freshness must not guess at the label either way.
+// stale run, warned about and allowed to create.
 async function verifyHeadIsMainTip(run, env, warn) {
-  const head = await run('git', ['rev-parse', 'HEAD'], gitEnv(env));
-  const headSha = head.stdout.trim().toLowerCase();
-  if (head.code !== 0 || !/^[0-9a-f]{40,64}$/.test(headSha)) {
-    throw new Error(
-      `could not check HEAD against the tip of main: ${
-        head.code !== 0 ? head.stderr.trim() : 'unexpected git output'
-      }`
-    );
-  }
-  const main = await run(
+  const headSha = await readSha(
+    run,
+    'git',
+    ['rev-parse', 'HEAD'],
+    gitEnv(env),
+    'HEAD against the tip of main'
+  );
+  const mainSha = await readSha(
+    run,
     'gh',
     ['api', 'repos/:owner/:repo/git/ref/heads/main', '--jq', '.object.sha'],
-    ghEnv(env)
+    ghEnv(env),
+    'the tip of main'
   );
-  const mainSha = main.stdout.trim().toLowerCase();
-  if (main.code !== 0 || !/^[0-9a-f]{40,64}$/.test(mainSha)) {
-    throw new Error(
-      `could not check the tip of main: ${
-        main.code !== 0 ? main.stderr.trim() : 'unexpected gh output'
-      }`
-    );
-  }
   if (headSha === mainSha) return true;
   warn(
     `HEAD ${headSha} is not the tip of main (${mainSha}); ` +
@@ -319,8 +370,7 @@ async function verifyHeadIsMainTip(run, env, warn) {
 }
 
 async function createReleases({
-  run = (command, args, envOverrides) =>
-    defaultRun(command, args, SUBPROCESS_TIMEOUT_MS, envOverrides),
+  run = defaultRun,
   env = process.env,
   // The defaults sanitize: commit hashes, tags and gh stderr in
   // these messages are unverified strings headed for the

@@ -4,35 +4,13 @@
 // must set PORT/proxy before anything here loads server.js (or
 // src/app.js / src/config.js), and the boot's process signal
 // handlers must not be shared with another test. Keep this file
-// to this one test, top-level requires to Node builtins.
+// to this one test; top-level requires stay free of src/ modules
+// (the shared helpers only load Node builtins).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
-
-const request = (port, method, urlPath) =>
-  new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath }, (res) => {
-      let body = '';
-      res.on('data', (c) => (body += c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
-    });
-    req.on('error', reject);
-    req.end();
-  });
-
-// A currently-free loopback port from the OS, never a fixed
-// one. Closing the probe releases it, so this avoids ports
-// already held but does not reserve the port for the boot.
-const freePort = () =>
-  new Promise((resolve, reject) => {
-    const probe = http.createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
+const { request, freePort } = require('../test-helpers/common');
 
 test('server.js also boots in-process and logs its listening port', async (t) => {
   // The spawned boots in server.test.js cannot contribute coverage

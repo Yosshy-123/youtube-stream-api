@@ -27,7 +27,7 @@
 // grow memory without bound.
 
 const https = require('https');
-const { httpError, abortError, isAbortError } = require('./errors');
+const { httpError, abortError, isAbortError, MAX_RETRY_AFTER_MS } = require('./errors');
 const { decodeResponse } = require('./decode');
 const { drainErrorBody } = require('./drain');
 
@@ -93,22 +93,38 @@ function jsonStructureOk(buf) {
   return true;
 }
 
-
 // Parse an HTTP-date in any of its three formats (IMF-fixdate,
 // RFC 850, asctime), always as GMT, validating the calendar date
 // and that the named weekday is the date's actual weekday.
 // Date.parse is not used: it reads a missing zone as local time
 // and accepts spellings no HTTP-date allows.
-const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+const MONTHS = {
+  Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
+  Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
+};
 const WEEKDAYS = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-const WEEKDAYS_LONG = { Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6 };
+const WEEKDAYS_LONG = {
+  Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3,
+  Thursday: 4, Friday: 5, Saturday: 6,
+};
+const MONTH_PATTERN = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec';
+const IMF_FIXDATE_RE = new RegExp(
+  `^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\\d{2}) (${MONTH_PATTERN}) (\\d{4}) (\\d{2}:\\d{2}:\\d{2}) GMT$`
+);
+const RFC_850_RE = new RegExp(
+  '^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), ' +
+    `(\\d{2})-(${MONTH_PATTERN})-(\\d{2}) (\\d{2}:\\d{2}:\\d{2}) GMT$`
+);
+const ASCTIME_RE = new RegExp(
+  `^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (${MONTH_PATTERN}) ([ \\d]\\d) (\\d{2}:\\d{2}:\\d{2}) (\\d{4})$`
+);
 function parseHttpDate(text) {
   let weekday;
   let day;
   let month;
   let year;
   let time;
-  let m = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(text);
+  let m = IMF_FIXDATE_RE.exec(text);
   if (m) {
     weekday = WEEKDAYS[m[1]];
     day = Number(m[2]);
@@ -116,7 +132,7 @@ function parseHttpDate(text) {
     year = Number(m[4]);
     time = m[5];
   } else if (
-    (m = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(text))
+    (m = RFC_850_RE.exec(text))
   ) {
     weekday = WEEKDAYS_LONG[m[1]];
     day = Number(m[2]);
@@ -125,7 +141,7 @@ function parseHttpDate(text) {
     if (year > new Date().getUTCFullYear() + 50) year -= 100;
     time = m[5];
   } else if (
-    (m = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(text))
+    (m = ASCTIME_RE.exec(text))
   ) {
     weekday = WEEKDAYS[m[1]];
     month = MONTHS[m[2]];
@@ -208,26 +224,21 @@ function createPlayerClient({
       inFlightDecodedBytes -= reservedDecodedBytes;
       reservedDecodedBytes = 0;
     };
+    // Destroying something already gone is not a failure: the
+    // error that matters is the one being raised.
+    const tryDestroy = (target, err) => {
+      try {
+        target?.destroy(err);
+      } catch {
+        // Already gone.
+      }
+    };
     const destroyUpstream = (err) => {
       // Every decode stage, not just the ends: a middle decoder
       // left undestroyed would linger on a body nobody reads.
-      for (const stage of decodedStages ?? []) {
-        try {
-          stage.destroy(err);
-        } catch {
-          // Already gone; the error that matters is the one being raised.
-        }
-      }
-      try {
-        if (resRef && !decodedStages) resRef.destroy(err);
-      } catch {
-        // Same as above.
-      }
-      try {
-        if (req) req.destroy(err);
-      } catch {
-        // Same as above.
-      }
+      for (const stage of decodedStages ?? []) tryDestroy(stage, err);
+      if (!decodedStages) tryDestroy(resRef, err);
+      tryDestroy(req, err);
     };
     // Destroying the request does not settle it while the agent is
     // still establishing the connection (a stalled proxy CONNECT
@@ -256,13 +267,13 @@ function createPlayerClient({
     const run = async () => {
       const res = await new Promise((resolve, reject) => {
         let settled = false;
-        const ok = (v) => {
+        const resolveResponse = (v) => {
           if (!settled) {
             settled = true;
             resolve(v);
           }
         };
-        const ng = (e) => {
+        const rejectResponse = (e) => {
           if (!settled) {
             settled = true;
             reject(e);
@@ -299,13 +310,13 @@ function createPlayerClient({
               ...(session?.cookie ? { Cookie: session.cookie } : {}),
             },
           },
-          ok
+          resolveResponse
         );
         req.on('timeout', () => {
           timedOut = true;
           destroyUpstream(new Error('upstream timeout'));
         });
-        req.on('error', ng);
+        req.on('error', rejectResponse);
         // A 101 answer arrives as 'upgrade', not the response
         // callback; unlistened, neither response nor error
         // follows and the fetch would sit out its deadline. An
@@ -313,12 +324,14 @@ function createPlayerClient({
         // does the same for the homepage fetch).
         req.on('upgrade', (upgradeRes, socket) => {
           socket.destroy();
-          ng(new Error('upstream switching protocols'));
+          rejectResponse(new Error('upstream switching protocols'));
         });
         // The signal may have fired while the request was being
         // created, before destroyUpstream had anything to destroy.
+        // An aborted request is not ended: nothing is sent for a
+        // fetch nobody is waiting for.
         if (signal?.aborted) onAbort();
-        req.end(body);
+        else req.end(body);
       }).catch((e) => {
         if (signal?.aborted || isAbortError(e)) throw abortError();
         if (timedOut) throw httpError(502, 'upstream timeout');
@@ -365,7 +378,7 @@ function createPlayerClient({
           // to Infinity; that is still a wait the upstream named,
           // so it caps at one hour like any other over-long wait
           // instead of being dropped as unparseable.
-          if (ms > 0) err.retryAfterMs = Math.min(ms, 3_600_000);
+          if (ms > 0) err.retryAfterMs = Math.min(ms, MAX_RETRY_AFTER_MS);
         }
         throw err;
       }

@@ -36,6 +36,9 @@ const DEFAULT_MAX_STAGE_BYTES = 8 * 1024 * 1024;
 // the 16KiB default would hand the byte cap (and the consumer)
 // many small chunks per body.
 const DECODER_CHUNK_BYTES = 64 * 1024;
+// The raw input may exceed the stage cap by this allowance
+// (framing overhead on a body at the cap) before it is refused.
+const INPUT_FRAMING_ALLOWANCE_BYTES = 65_536;
 
 const byteCap = (maxBytes) => {
   let total = 0;
@@ -63,9 +66,10 @@ const byteCap = (maxBytes) => {
 // A Map, not a plain object: a header token like "constructor" or
 // "__proto__" must be an unknown coding passed through untouched,
 // never an inherited Object member mistaken for a decoder.
+const gunzip = () => zlib.createGunzip({ chunkSize: DECODER_CHUNK_BYTES });
 const DECODERS = new Map([
-  ['gzip', () => zlib.createGunzip({ chunkSize: DECODER_CHUNK_BYTES })],
-  ['x-gzip', () => zlib.createGunzip({ chunkSize: DECODER_CHUNK_BYTES })],
+  ['gzip', gunzip],
+  ['x-gzip', gunzip],
   ['deflate', () => zlib.createInflate({ chunkSize: DECODER_CHUNK_BYTES })],
   ['br', () => zlib.createBrotliDecompress({ chunkSize: DECODER_CHUNK_BYTES })],
 ]);
@@ -87,12 +91,14 @@ function decodeResponse(res, header, maxStageBytes = DEFAULT_MAX_STAGE_BYTES) {
   if (tokens.length > MAX_DECODE_STAGES) {
     throw new Error('too many Content-Encoding stages');
   }
-  // The raw input is capped too: bytes that never appear in any
-  // stage's output (gzip extra fields, comments, empty members)
-  // would otherwise be received and decoded without bound inside
-  // the caller's timeout. A body at the stage cap needs at most
-  // its own size plus framing overhead on the wire.
-  const inputCap = byteCap(maxStageBytes + 65_536);
+  // The raw input is capped too, at the stage cap plus the
+  // framing allowance: bytes that never appear in any stage's
+  // output (gzip extra fields, comments, empty members) would
+  // otherwise be received and decoded without bound inside the
+  // caller's timeout. With no known decoder stage the input cap
+  // is also the final stream's cap, allowance included; the
+  // caller's own cap still binds what it retains.
+  const inputCap = byteCap(maxStageBytes + INPUT_FRAMING_ALLOWANCE_BYTES);
   const stages = [res, inputCap];
   let stream = res.pipe(inputCap);
   for (const token of tokens.reverse()) {

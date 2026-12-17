@@ -31,7 +31,7 @@ const { createStreamService } = require('./src/service');
 const { createHandler } = require('./src/app');
 
 const agent = createAgent(config.httpsProxy);
-const fetchPlayer = limitConcurrency(
+const limitedPlayer = limitConcurrency(
   createPlayerClient({
     agent,
     apiKey: config.apiKey,
@@ -39,6 +39,11 @@ const fetchPlayer = limitConcurrency(
   }),
   config.upstreamConcurrency
 );
+// service.js hands the limiter its queue-drop signal and lane
+// explicitly, in one options object; the player client itself
+// takes the signal as a plain argument.
+const fetchPlayer = (id, client, resolveSession, { signal, priority }) =>
+  limitedPlayer([id, client, resolveSession, signal], { signal, priority });
 const cache = createTtlCache({ ttlMs: config.cacheTtlMs, maxEntries: config.cacheMaxEntries, maxBytes: config.cacheMaxBytes });
 const session = createSessionProvider({ agent, poolSize: config.sessionPoolSize, maxAgeMs: config.sessionMaxAgeMs });
 const pot = createPotProvider({ url: config.potProviderUrl, timeoutMs: config.potTimeoutMs, softTimeoutMs: config.potSoftTimeoutMs });
@@ -68,21 +73,31 @@ let shuttingDown = false;
 const destroyIfIdle = (socket) => {
   if ((inFlight.get(socket) ?? 0) === 0) socket.destroy();
 };
+// Count one in-flight response on a socket until its emitter
+// settles ('close' for a normal response; 'finish' or 'close',
+// whichever first, for a CONNECT answer written to the socket
+// itself). Shutdown destroys only sockets whose count is zero.
+function trackInFlight(socket, emitter, event = 'close') {
+  if (!socket) return;
+  inFlight.set(socket, (inFlight.get(socket) ?? 0) + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const remaining = (inFlight.get(socket) ?? 1) - 1;
+    if (remaining > 0) inFlight.set(socket, remaining);
+    else inFlight.delete(socket);
+    if (shuttingDown && remaining === 0) {
+      // Recheck next tick, after any pipelined request already
+      // received has registered its own count.
+      setImmediate(() => destroyIfIdle(socket));
+    }
+  };
+  emitter.once(event, release);
+  if (event !== 'close') emitter.once('close', release);
+}
 function handleRequest(req, res) {
-  const socket = req.socket;
-  if (socket) {
-    inFlight.set(socket, (inFlight.get(socket) ?? 0) + 1);
-    res.once('close', () => {
-      const remaining = (inFlight.get(socket) ?? 1) - 1;
-      if (remaining > 0) inFlight.set(socket, remaining);
-      else inFlight.delete(socket);
-      if (shuttingDown && remaining === 0) {
-        // Recheck next tick, after any pipelined request already
-        // received has registered its own count.
-        setImmediate(() => destroyIfIdle(socket));
-      }
-    });
-  }
+  trackInFlight(req.socket, res);
   handler(req, res);
 }
 // maxHeaderSize is pinned to the documented 16KiB: left to the
@@ -107,6 +122,10 @@ server.on('checkContinue', handleRequest);
 // Allow: GET, whatever path it names, and the connection closes
 // — there is no tunnel to hand the socket to.
 server.on('connect', (req, socket) => {
+  // Counted like any other response: a shutdown starting while
+  // this answer is still flushing must not destroy the socket
+  // under it as idle.
+  trackInFlight(socket, socket, 'finish');
   const startedAt = process.hrtime.bigint();
   const body = JSON.stringify({ error: 'method not allowed' });
   socket.on('error', () => {});

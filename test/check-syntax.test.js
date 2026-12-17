@@ -170,9 +170,14 @@ test('the test floor refuses a wholesale-deleted suite', (t) => {
     () => checkTestFloor(dir, { minFiles: 2, minTests: 4 }),
     /below its floor/
   );
+  // A file where test/ should be is not a missing suite: it is
+  // judged by error code and surfaces as itself, not as zero.
+  const fileDir = tempDir(t, 'check-syntax-floor-file-');
+  write(fileDir, 'test', 'not a directory\n');
+  assert.throws(() => checkTestFloor(fileDir), /cannot read directory/);
   // The repository itself is above the shipped floor.
   const repo = checkTestFloor(path.join(__dirname, '..'));
-  assert.ok(repo.files >= 18 && repo.tests >= 350, JSON.stringify(repo));
+  assert.ok(repo.files >= 20 && repo.tests >= 450, JSON.stringify(repo));
 });
 
 test('the CLI enforces the test floor on a tree carrying package.json', (t) => {
@@ -412,6 +417,20 @@ test('YAML validation refuses duplicate keys at any nesting level', () => {
       ),
     /duplicate key "patterns"/
   );
+  // Numeric keys collide too, quoted spelling included: a
+  // matrix keyed by version number repeated is a duplicate.
+  assert.throws(
+    () =>
+      validateYaml(
+        'name: CI\non:\n  push:\njobs:\n  test:\n    strategy:\n      matrix:\n        22: a\n        22: b\n',
+        workflow
+      ),
+    /duplicate key "22"/
+  );
+  assert.throws(
+    () => validateYaml('name: CI\non:\n  push:\njobs:\n  22.04: a\n  \'22.04\': b\n', workflow),
+    /duplicate key "22\.04"/
+  );
   // Quoted spellings of the same key still collide.
   assert.throws(
     () =>
@@ -521,6 +540,35 @@ test('release categories must be a titled, labeled, non-empty list', () => {
       'changelog:\n  categories:\n    - title: Features\n      labels:\n        - name: feature\n',
       /non-empty labels list/,
     ],
+    // An inline value where the block should be — including a
+    // block scalar whose content is category-shaped — is not
+    // the block, however valid the lines under it look.
+    [
+      'changelog: foo\n  categories:\n    - title: Features\n      labels:\n        - feature\n',
+      /non-empty list/,
+    ],
+    [
+      'changelog: |\n  categories:\n    - title: Features\n      labels:\n        - feature\n',
+      /non-empty list/,
+    ],
+    [
+      'changelog:\n  categories: |\n    - title: Features\n      labels:\n        - feature\n',
+      /non-empty list/,
+    ],
+    [
+      'changelog:\n  categories:\n    - title: Features\n      labels: |\n        - feature\n',
+      /non-empty labels list/,
+    ],
+    // An empty labels does not borrow a sibling key's list, and
+    // a nested sequence is not a label.
+    [
+      'changelog:\n  categories:\n    - title: Features\n      labels:\n      other:\n        - feature\n',
+      /non-empty labels list/,
+    ],
+    [
+      'changelog:\n  categories:\n    - title: Features\n      labels:\n        - - feature\n',
+      /non-empty labels list/,
+    ],
     // Two categories under one heading.
     [
       'changelog:\n  categories:\n    - title: Features\n      labels:\n        - feature\n    - title: Features\n      labels:\n        - enhancement\n',
@@ -530,9 +578,10 @@ test('release categories must be a titled, labeled, non-empty list', () => {
     assert.throws(() => validateYaml(text, release), pattern, text);
   }
   // The same label in two categories is not this checker's
-  // call, and a compact sequence under labels is fine.
+  // call, and a compact sequence under labels is fine. A
+  // comment alone after a key is no inline value.
   validateYaml(
-    'changelog:\n  categories:\n    - title: Features\n      labels:\n      - feature\n    - title: Fixes\n      labels:\n      - feature\n',
+    'changelog: # notes\n  categories: # list\n    - title: Features\n      labels: # labels\n      - feature\n    - title: Fixes\n      labels:\n      - feature\n',
     release
   );
 });
@@ -590,6 +639,46 @@ test('block scalars with either indicator order and as sequence items are not st
       workflow
     );
   }
+  // Sibling keys after "- run: |" sit at the key's indent, not
+  // the dash's: they are structure again, and a duplicate among
+  // them is a duplicate, not script text.
+  validateYaml(
+    [
+      'name: CI',
+      'on:',
+      '  push:',
+      'jobs:',
+      '  test:',
+      '    steps:',
+      '      - run: |',
+      '          echo hi',
+      '          name: script text',
+      '        name: step',
+      '      - run: echo done',
+      '',
+    ].join('\n'),
+    workflow
+  );
+  assert.throws(
+    () =>
+      validateYaml(
+        [
+          'name: CI',
+          'on:',
+          '  push:',
+          'jobs:',
+          '  test:',
+          '    steps:',
+          '      - run: |',
+          '          echo hi',
+          '        name: one',
+          '        name: two',
+          '',
+        ].join('\n'),
+        workflow
+      ),
+    /duplicate key "name"/
+  );
   // A sequence item that is a mapping with a block-scalar
   // value keeps working too, and structure after the scalar
   // is still judged: a duplicate after it is a duplicate.
@@ -612,4 +701,122 @@ test('block scalars with either indicator order and as sequence items are not st
       ),
     /duplicate key "steps"/
   );
+});
+
+test('a .github resolving outside the root fails closed, not as zero YAML files', (t) => {
+  const dir = tempDir(t, 'check-syntax-github-outside-');
+  const outside = tempDir(t, 'check-syntax-github-elsewhere-');
+  write(dir, 'a.js', 'const x = 1;\n');
+  write(outside, 'workflows/ci.yml', 'name: CI\non:\n  push:\njobs:\n  test:\n');
+  if (!trySymlink(t, outside, path.join(dir, '.github'), 'junction')) return;
+  // The workflows exist but are not tree content; passing with
+  // "0 YAML files OK" would leave them unchecked.
+  assert.throws(() => collectYaml(dir), /resolves outside the checked root/);
+  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
+  const result = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /resolves outside the checked root/);
+
+  // Into the root's own node_modules is the same refusal.
+  const skipped = tempDir(t, 'check-syntax-github-skipped-');
+  write(skipped, 'a.js', 'const x = 1;\n');
+  write(skipped, 'node_modules/workflows/ci.yml', 'name: CI\non:\n  push:\njobs:\n  test:\n');
+  if (!trySymlink(t, path.join(skipped, 'node_modules'), path.join(skipped, '.github'), 'junction')) return;
+  assert.throws(() => collectYaml(skipped), /resolves outside the checked root/);
+});
+
+test('the test floor counts a file symlink duplicate once, by real path', (t) => {
+  const dir = tempDir(t, 'check-syntax-floor-dup-');
+  write(dir, 'test/a.test.js', "test('one', () => {});\ntest('two', () => {});\n");
+  write(dir, 'shared/b.test.js', "test('three', () => {});\n");
+  // The same real file under two more names — a link beside the
+  // original and a link to a file elsewhere in the repository —
+  // pads neither the file count nor the test count.
+  if (!trySymlink(t, path.join(dir, 'test', 'a.test.js'), path.join(dir, 'test', 'a-copy.test.js'), 'file')) return;
+  if (!trySymlink(t, path.join(dir, 'shared', 'b.test.js'), path.join(dir, 'test', 'b.test.js'), 'file')) return;
+  if (!trySymlink(t, path.join(dir, 'shared', 'b.test.js'), path.join(dir, 'test', 'b-again.test.js'), 'file')) return;
+  assert.deepEqual(checkTestFloor(dir, { minFiles: 2, minTests: 3 }), { files: 2, tests: 3 });
+  assert.throws(
+    () => checkTestFloor(dir, { minFiles: 3, minTests: 3 }),
+    /2 test files and 3 tests/
+  );
+});
+
+test('YAML classification is relative to .github/, not the root spelling', (t) => {
+  // The checked root itself sits under a "workflows" directory:
+  // that segment is above .github/ and classifies nothing, so
+  // the Dependabot file is judged by its own required keys and
+  // an ordinary file needs none of the workflow keys.
+  const base = tempDir(t, 'check-syntax-relative-');
+  const dir = path.join(base, 'workflows', 'repo');
+  write(dir, 'a.js', 'const x = 1;\n');
+  write(dir, '.github/dependabot.yml', 'version: 2\nupdates: []\n');
+  write(dir, '.github/other.yml', 'name: Other\n');
+  write(dir, '.github/shared/ci.yml', 'name: CI\non:\n  push:\njobs:\n  test:\n');
+  if (!trySymlink(t, path.join(dir, '.github', 'shared'), path.join(dir, '.github', 'workflows'), 'junction')) return;
+  // The shared tree is still walked under both spellings: the
+  // visited key's workflows judgement is relative too, so the
+  // alias is not hidden behind the shared spelling (or behind
+  // the root's own workflows segment making both spellings
+  // classify the same).
+  const found = collectYaml(dir)
+    .map((file) => path.relative(dir, file).split(path.sep).join('/'))
+    .sort();
+  assert.deepEqual(found, [
+    '.github/dependabot.yml',
+    '.github/other.yml',
+    '.github/shared/ci.yml',
+    '.github/workflows/ci.yml',
+  ]);
+  const script = path.join(__dirname, '..', 'scripts', 'check-syntax.js');
+  const good = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  assert.equal(good.status, 0, good.stderr);
+  // The workflows alias still requires the workflow keys.
+  write(dir, '.github/shared/ci.yml', 'name: CI\non:\n  push:\n');
+  const bad = spawnSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /missing top-level key "jobs:"/);
+});
+
+test('quoted YAML keys decode escapes before duplicate and required-key checks', () => {
+  const workflow = '.github/workflows/ci.yml';
+  // Single quotes: a doubled '' is one quote, so 'it''s' and
+  // "it's" are the same key.
+  assert.throws(
+    () =>
+      validateYaml(
+        "name: CI\non:\n  push:\njobs:\n  test:\n    'it''s': one\n    \"it's\": two\n",
+        workflow
+      ),
+    /duplicate key "it's"/
+  );
+  // Double quotes: \" and \\ decode, and \uXXXX names the same
+  // key as its plain spelling.
+  assert.throws(
+    () =>
+      validateYaml(
+        'name: CI\non:\n  push:\njobs:\n  test:\n    "a\\"b": one\n    \'a"b\': two\n',
+        workflow
+      ),
+    /duplicate key "a"b"/
+  );
+  assert.throws(
+    () =>
+      validateYaml(
+        'name: CI\non:\n  push:\njobs:\n  test:\n    "a\\\\b": one\n    \'a\\b\': two\n',
+        workflow
+      ),
+    /duplicate key "a\\b"/
+  );
+  assert.throws(
+    () =>
+      validateYaml(
+        'name: CI\non:\n  push:\njobs:\n  test:\n    "\\u0072uns-on": ubuntu-latest\n    runs-on: windows-latest\n',
+        workflow
+      ),
+    /duplicate key "runs-on"/
+  );
+  // A required key spelled with an escape still counts.
+  validateYaml('"\\u006eame": CI\non:\n  push:\njobs:\n  test:\n', workflow);
+  validateYaml("'name': CI\non:\n  push:\njobs:\n  test:\n", workflow);
 });
