@@ -551,4 +551,3 @@ test('TLS options from the caller are forwarded to the tunnelled handshake', asy
   assert.equal(tlsOptions.host, '2606:4700:4700::1111');
   assert.equal(tlsOptions.servername, undefined, 'no SNI name for an IP literal');
 });
-

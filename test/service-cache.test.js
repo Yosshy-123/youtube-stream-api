@@ -767,4 +767,3 @@ test('partial-cache token is per video: another video\u2019s deletion does not i
   assert.equal(svc.isPartialCacheCurrent(a.partialToken), false, 'A\u2019s token invalidated');
   assert.equal(svc.isPartialCacheCurrent(b.partialToken), true, 'B\u2019s token untouched');
 });
-

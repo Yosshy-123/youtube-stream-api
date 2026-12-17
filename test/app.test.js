@@ -613,4 +613,3 @@ test('concurrent stored-body hits share one lazy gzip', async () => {
     zlib.gzip = original;
   }
 });
-

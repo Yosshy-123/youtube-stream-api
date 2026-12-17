@@ -3,36 +3,22 @@
 
 const { parseProxyUrl } = require('./agent');
 const { parsePotProviderUrl } = require('./pot');
+const { isNumericText } = require('./numeric');
+const { MAX_STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
 
-// A malformed numeric env var falls back to the default, never NaN
-// (a NaN cache TTL would make entries immortal). Overflow to
-// Infinity ("1e999") is a huge number, not malformed: it passes
-// through and the caller's ceiling clamps it.
-const numEnv = (name, fallback) => {
-  const raw = process.env[name];
-  if (typeof raw !== 'string' || !/^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/.test(raw)) return fallback;
-  const n = Number(raw);
-  return n > 0 ? n : fallback;
-};
-
-// PORT is the exception: a set-but-invalid value is an operator
-// error, and silently listening on a different port than the one
-// configured is worse than not starting at all.
+// A set-but-invalid env var is an operator error: silently
+// running with a different value than the one configured is
+// worse than not starting at all. Unset, empty and
+// whitespace-only values take the default.
 const parsePort = (raw) => {
-  if (raw === undefined || raw.trim() === '') return 8080;
-  const text = raw.trim();
+  const text = raw?.trim();
+  if (!text) return 8080;
   const port = /^\d+$/.test(text) ? Number(text) : NaN;
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new Error('PORT must be an integer between 1 and 65535');
   }
   return port;
 };
-
-// Stream URLs live about 21540s, so a longer cache TTL only serves
-// dead URLs; the configured value is clamped to that ceiling. The
-// default keeps a cached answer well inside that lifetime.
-const CACHE_TTL_DEFAULT_MS = 7_200_000;
-const CACHE_TTL_MAX_MS = 21_540_000;
 
 // The proxy and PO-provider URLs are validated at startup: a
 // malformed value must fail loudly here, not degrade silently into
@@ -42,16 +28,30 @@ if (httpsProxy) parseProxyUrl(httpsProxy);
 const potProviderUrl = process.env.POT_PROVIDER_URL?.trim() || null; // optional bgutil PO token provider, e.g. http://127.0.0.1:4416
 if (potProviderUrl) parsePotProviderUrl(potProviderUrl);
 
+// The configured cache TTL is clamped to the stream URL lifetime
+// (url-lifetime.js); the default keeps a cached answer well
+// inside it.
+const CACHE_TTL_DEFAULT_MS = 7_200_000;
+const CACHE_TTL_MAX_MS = MAX_STREAM_URL_LIFETIME_SECONDS * 1_000;
+
 // Floored to whole ms; a value that floors below 1 (e.g. 0.5) is
-// invalid like 0, not a way to disable the cache.
-const parseCacheTtlMs = () => {
-  const v = Math.floor(numEnv('CACHE_TTL_MS', CACHE_TTL_DEFAULT_MS));
-  return v >= 1 ? Math.min(v, CACHE_TTL_MAX_MS) : CACHE_TTL_DEFAULT_MS;
+// invalid like 0, not a way to disable the cache. Overflow to
+// Infinity ("1e999") is a huge number, not malformed: the
+// ceiling clamps it like any other over-long value. A
+// non-numeric spelling is NaN here and rejected with 0.
+const parseCacheTtlMs = (raw) => {
+  const text = raw?.trim();
+  if (!text) return CACHE_TTL_DEFAULT_MS;
+  const v = isNumericText(text) ? Math.floor(Number(text)) : NaN;
+  if (Number.isNaN(v) || v < 1) {
+    throw new Error('CACHE_TTL_MS must be a positive number of milliseconds');
+  }
+  return Math.min(v, CACHE_TTL_MAX_MS);
 };
 
 module.exports = {
   port: parsePort(process.env.PORT),
-  cacheTtlMs: parseCacheTtlMs(),
+  cacheTtlMs: parseCacheTtlMs(process.env.CACHE_TTL_MS),
   cacheMaxEntries: 1_000,
   // Byte budgets beside the entry-count caps: unreachable at normal
   // entry sizes (tens of KB); they bound retained memory when

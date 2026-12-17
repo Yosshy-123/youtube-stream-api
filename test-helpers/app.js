@@ -33,5 +33,4 @@ const okService = {
   getStreams: async () => ({ payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } }, cached: false }),
 };
 
-
 module.exports = { mockRes, bodyCacheFields, okService };

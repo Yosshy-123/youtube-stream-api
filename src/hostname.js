@@ -21,9 +21,13 @@
 // resolve; stream URLs handed to clients stay strict DNS.
 const net = require('net');
 
+// Strip the brackets of an IPv6 literal spelling; any other
+// host passes through unchanged.
+const bareHost = (host) => host.replace(/^\[(.*)\]$/, '$1');
+
 function isWellFormedHostname(hostname, { requireDot = false, allowUnderscore = false } = {}) {
   if (typeof hostname !== 'string' || hostname === '') return false;
-  const host = hostname.replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  const host = bareHost(hostname).replace(/\.$/, '');
   // A colon only names a host as part of a real IPv6 literal:
   // any other colon-bearing string ("a:b", ":::") is not a
   // hostname a client could resolve.
@@ -43,4 +47,4 @@ function isWellFormedHostname(hostname, { requireDot = false, allowUnderscore = 
   );
 }
 
-module.exports = { isWellFormedHostname };
+module.exports = { isWellFormedHostname, bareHost };

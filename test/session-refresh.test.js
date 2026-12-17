@@ -522,4 +522,3 @@ test('a joined background replacement that fails refunds every matching slot thr
     Date.now = realNow;
   }
 });
-

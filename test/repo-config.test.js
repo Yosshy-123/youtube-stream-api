@@ -595,6 +595,12 @@ test('documentation links and anchors resolve, and key constants stay documented
   // The constants a reader plans around stay stated where they
   // are explained; a rewrite that drops one is a spec change
   // hiding as prose.
+  // The module table names every source file; a new module
+  // without a row is documentation drift.
+  const architecture = read('docs/architecture.md');
+  for (const rel of ['server.js', ...fs.readdirSync(path.join(root, 'src')).sort().map((f) => `src/${f}`)]) {
+    assert.ok(architecture.includes(`\`${rel}\``), `docs/architecture.md module table must list ${rel}`);
+  }
   for (const [rel, phrase] of [
     ['docs/architecture.md', '同時実行数は12'],
     ['docs/architecture.md', 'タイムアウトは3秒'],

@@ -10,7 +10,6 @@ const { createTtlCache } = require('../src/cache');
 const { createStreamService } = require('../src/service');
 const { sleep, waitFor } = require('../test-helpers/common');
 const {
-  adaptive,
   okData,
   okBothData,
   sessionOf,
