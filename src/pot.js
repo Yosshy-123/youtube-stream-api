@@ -18,7 +18,7 @@
 // Node.js build may not reach BotGuard through one, depending on
 // the environment.
 
-const { isWellFormedHostname } = require('./hostname');
+const { isWellFormedHostname, bareHost } = require('./hostname');
 
 const FAILURE_SUPPRESS_MS = 30_000;
 // A token is a short credential, not a document: anything longer is
@@ -82,7 +82,7 @@ function parsePotProviderUrl(raw) {
   // normalized exotic IPv4 spellings ("0x7f.1") to dotted
   // decimal, so the loopback test sees the real address.
   if (url.protocol === 'http:') {
-    const host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+    const host = bareHost(url.hostname.toLowerCase()).replace(/\.$/, '');
     const loopback =
       host === 'localhost' ||
       host === '::1' ||

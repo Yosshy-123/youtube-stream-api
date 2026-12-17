@@ -9,7 +9,6 @@ const { httpError } = require('../src/errors');
 const { createTtlCache } = require('../src/cache');
 const { sleep, waitFor } = require('../test-helpers/common');
 const {
-  adaptive,
   okData,
   sessionOf,
   makeService,

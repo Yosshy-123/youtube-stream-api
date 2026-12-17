@@ -8,7 +8,6 @@ const assert = require('node:assert/strict');
 const { httpError } = require('../src/errors');
 const { sleep, waitFor } = require('../test-helpers/common');
 const {
-  adaptive,
   okData,
   okBothData,
   sessionOf,
@@ -736,4 +735,3 @@ test('re-inserting an already-expired failure evicts no live failure entry', asy
   );
   assert.equal(fetchesById.get(idOf(0)), fillerFetches, 'no re-fetch for the oldest gone video');
 });
-

@@ -43,6 +43,8 @@ const VISITOR_KEY = '"VISITOR_DATA"';
 // homepage's spelling of the pair is not ours to dictate, and the
 // keep-overlap scan below accepts the same class.
 const VISITOR_RE = /"VISITOR_DATA"\s*:\s*"((?:\\.|[^"\\])+)"/g;
+// Only an unescaped quote terminates the token.
+const UNESCAPED_QUOTE_RE = /(?:^|[^\\])(?:\\\\)*"/;
 const decodeVisitorToken = (raw) => {
   try {
     const decoded = JSON.parse(`"${raw}"`);
@@ -228,8 +230,7 @@ function fetchSession(agent) {
               const started = valueStartRe.exec(text);
               if (started) {
                 const tokenRest = text.slice(started.index + started[0].length);
-                // Only an unescaped quote terminates the token.
-                const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(tokenRest);
+                const terminated = UNESCAPED_QUOTE_RE.test(tokenRest);
                 if (!terminated) {
                   if (tokenRest.length > MAX_VISITOR_ID_LENGTH * 6) {
                     insideOverlongToken = true;
@@ -271,9 +272,8 @@ function fetchSession(agent) {
                   const tokenRest = rest.slice(valueStart[0].length);
                   // Raw spelling runs to six characters per decoded
                   // character (\uXXXX), so the still-usable bound is
-                  // on raw length at that ratio. Only an unescaped
-                  // quote terminates the token.
-                  const terminated = /(?:^|[^\\])(?:\\\\)*"/.test(tokenRest);
+                  // on raw length at that ratio.
+                  const terminated = UNESCAPED_QUOTE_RE.test(tokenRest);
                   if (tokenRest.length <= MAX_VISITOR_ID_LENGTH * 6 && !terminated) {
                     keepFrom = Math.min(keepFrom, lastKey);
                   }

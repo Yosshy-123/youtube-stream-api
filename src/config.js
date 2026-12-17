@@ -4,27 +4,21 @@
 const { parseProxyUrl } = require('./agent');
 const { parsePotProviderUrl } = require('./pot');
 const { isNumericText } = require('./numeric');
-const { STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
+const { MAX_STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
 
 // A set-but-invalid env var is an operator error: silently
 // running with a different value than the one configured is
 // worse than not starting at all. Unset, empty and
 // whitespace-only values take the default.
 const parsePort = (raw) => {
-  if (raw === undefined || raw.trim() === '') return 8080;
-  const text = raw.trim();
+  const text = raw?.trim();
+  if (!text) return 8080;
   const port = /^\d+$/.test(text) ? Number(text) : NaN;
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new Error('PORT must be an integer between 1 and 65535');
   }
   return port;
 };
-
-// The configured cache TTL is clamped to the stream URL lifetime
-// (url-lifetime.js); the default keeps a cached answer well
-// inside it.
-const CACHE_TTL_DEFAULT_MS = 7_200_000;
-const CACHE_TTL_MAX_MS = STREAM_URL_LIFETIME_SECONDS * 1_000;
 
 // The proxy and PO-provider URLs are validated at startup: a
 // malformed value must fail loudly here, not degrade silently into
@@ -34,15 +28,22 @@ if (httpsProxy) parseProxyUrl(httpsProxy);
 const potProviderUrl = process.env.POT_PROVIDER_URL?.trim() || null; // optional bgutil PO token provider, e.g. http://127.0.0.1:4416
 if (potProviderUrl) parsePotProviderUrl(potProviderUrl);
 
+// The configured cache TTL is clamped to the stream URL lifetime
+// (url-lifetime.js); the default keeps a cached answer well
+// inside it.
+const CACHE_TTL_DEFAULT_MS = 7_200_000;
+const CACHE_TTL_MAX_MS = MAX_STREAM_URL_LIFETIME_SECONDS * 1_000;
+
 // Floored to whole ms; a value that floors below 1 (e.g. 0.5) is
 // invalid like 0, not a way to disable the cache. Overflow to
 // Infinity ("1e999") is a huge number, not malformed: the
-// ceiling above clamps it like any other over-long value.
+// ceiling clamps it like any other over-long value. A
+// non-numeric spelling is NaN here and rejected with 0.
 const parseCacheTtlMs = (raw) => {
-  if (raw === undefined || raw.trim() === '') return CACHE_TTL_DEFAULT_MS;
-  const text = raw.trim();
+  const text = raw?.trim();
+  if (!text) return CACHE_TTL_DEFAULT_MS;
   const v = isNumericText(text) ? Math.floor(Number(text)) : NaN;
-  if (!(v >= 1)) {
+  if (Number.isNaN(v) || v < 1) {
     throw new Error('CACHE_TTL_MS must be a positive number of milliseconds');
   }
   return Math.min(v, CACHE_TTL_MAX_MS);

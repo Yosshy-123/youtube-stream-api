@@ -69,7 +69,6 @@ const okBothData = (clientName, expiresInSeconds = 21540) => ({
   },
 });
 
-
 // Seed a video whose IOS copy stays cached while the VR and
 // VISIONOS failure records lapse, so a later round can arm the
 // cooldown provisionally (both primaries refuse fresh) and then
@@ -115,11 +114,9 @@ const makeCooldownFreshnessService = ({ retryDelaysMs = [0, 0], refreshTo = 'v1'
 };
 
 module.exports = {
-  adaptive,
   okData,
   okBothData,
   sessionOf,
-  makeSession,
   makeService,
   makeCooldownFreshnessService,
 };

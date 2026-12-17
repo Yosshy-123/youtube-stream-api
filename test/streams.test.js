@@ -792,6 +792,12 @@ test('expiresInSeconds overflow caps at 21540; a sub-second lifetime states no u
   // in the payload either (service.js fails such a source).
   assert.equal(buildPayload('ABCDEFGHIJK', [src(0.5)]).expiresInSeconds, null);
   assert.equal(buildPayload('ABCDEFGHIJK', [src(1)]).expiresInSeconds, 1);
+  // JS-only spellings state nothing: the shared numeric check
+  // refuses them here exactly as in config.
+  assert.equal(expiresInSecondsOf(src('Infinity')), null);
+  assert.equal(expiresInSecondsOf(src('-Infinity')), null);
+  assert.equal(expiresInSecondsOf(src('0x10')), null);
+  assert.equal(expiresInSecondsOf(src(-Infinity)), -1);
 });
 
 test('trimPlayerResponse keeps only the fields shaping reads', () => {

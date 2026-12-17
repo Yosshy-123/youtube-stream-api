@@ -21,5 +21,4 @@ const fillBothSlots = async (provider) => {
   return [first, second];
 };
 
-
 module.exports = { stubFetch, flush, fillBothSlots };

@@ -34,12 +34,13 @@ const loadConfig = (env) => {
 test('an invalid CACHE_TTL_MS or PORT is a startup error', () => {
   // Non-numeric, zero, negative and sub-1ms values are operator
   // errors, not a silent default or a way to disable the cache.
+  // JS-only spellings (NaN, Infinity, hex, digit separators) and
+  // a negative overflow are non-numeric here.
   for (const ttl of ['abc', '30m', '0', '-1', '0.5', '-0.5', 'NaN', 'Infinity', '0x10', '1_000', '60000x', '-1e999']) {
     const r = runConfig({ CACHE_TTL_MS: ttl });
     assert.notEqual(r.status, 0, `CACHE_TTL_MS=${ttl} must fail at startup, not silently fall back`);
     assert.ok(r.stderr.includes('CACHE_TTL_MS'));
   }
-  assert.equal(loadConfig({ CACHE_TTL_MS: '   ' }).cacheTtlMs, 7_200_000);
   for (const port of ['xyz', '0', '-1', '65536', '1.5', '8080x']) {
     const r = runConfig({ PORT: port });
     assert.notEqual(r.status, 0, `PORT=${port} must fail at startup, not silently fall back`);
@@ -47,7 +48,7 @@ test('an invalid CACHE_TTL_MS or PORT is a startup error', () => {
   }
 });
 
-test('valid CACHE_TTL_MS / PORT are honored; CACHE_TTL_MS is clamped to a sane range', () => {
+test('valid CACHE_TTL_MS / PORT are honored; CACHE_TTL_MS is clamped to the URL lifetime', () => {
   const c = loadConfig({ CACHE_TTL_MS: '60000', PORT: '18080' });
   assert.equal(c.cacheTtlMs, 60_000);
   assert.equal(c.port, 18080);
@@ -56,6 +57,11 @@ test('valid CACHE_TTL_MS / PORT are honored; CACHE_TTL_MS is clamped to a sane r
   const huge = loadConfig({ CACHE_TTL_MS: '999999999999' });
   assert.equal(huge.cacheTtlMs, 21_540_000);
   assert.equal(loadConfig({ CACHE_TTL_MS: '1500.9' }).cacheTtlMs, 1_500);
+  assert.equal(loadConfig({ CACHE_TTL_MS: '   ' }).cacheTtlMs, 7_200_000);
+  // Overflow to Infinity is a huge number, not malformed: it
+  // clamps to the same ceiling.
+  assert.equal(loadConfig({ CACHE_TTL_MS: '1e999' }).cacheTtlMs, 21_540_000);
+  assert.equal(loadConfig({ CACHE_TTL_MS: '1e309' }).cacheTtlMs, 21_540_000);
 });
 
 test('HTTPS_PROXY is read from the uppercase variable only', async () => {
@@ -105,11 +111,6 @@ test('production constants are pinned', () => {
   assert.equal(c.potSoftTimeoutMs, 800);
   assert.equal(c.httpsProxy, null);
   assert.equal(c.potProviderUrl, null);
-});
-
-test('CACHE_TTL_MS overflowing to Infinity clamps to the ceiling', () => {
-  assert.equal(loadConfig({ CACHE_TTL_MS: '1e999' }).cacheTtlMs, 21_540_000);
-  assert.equal(loadConfig({ CACHE_TTL_MS: '1e309' }).cacheTtlMs, 21_540_000);
 });
 
 test('videoIdRe and apiKey are pinned to their exact values', () => {

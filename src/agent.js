@@ -9,7 +9,7 @@ const https = require('https');
 const net = require('net');
 const tls = require('tls');
 const { abortError } = require('./errors');
-const { isWellFormedHostname } = require('./hostname');
+const { isWellFormedHostname, bareHost } = require('./hostname');
 
 // CONNECT + TLS handshake together get one hard deadline: a proxy
 // that accepts TCP then stalls must not hold a concurrency slot
@@ -37,10 +37,6 @@ const MAX_CONNECT_HEADER_BYTES = 65_536;
 const MAX_CONNECT_RESPONSE_BYTES = 131_072; // 128KiB
 const MAX_IDLE_PROXY_SOCKETS = 16;
 const IDLE_PROXY_SOCKET_MS = 30_000;
-
-// Strip the brackets of an IPv6 literal spelling; any other
-// host passes through unchanged.
-const bareHost = (host) => host.replace(/^\[(.*)\]$/, '$1');
 
 // Validate and normalize an HTTPS_PROXY value. Only http:// proxies
 // are supported (the CONNECT itself is plaintext HTTP), and the port
@@ -805,6 +801,16 @@ function createAgent(proxyUrl) {
   const tlsSessions = new Map(); // agent key -> session buffer
   const TLS_SESSION_CACHE_MAX = 16;
   const destroyAgent = agent.destroy.bind(agent);
+  // Release everything a queued entry retains and hand back its
+  // callback for the error answer.
+  const releaseEntry = (entry) => {
+    const answer = entry.cb;
+    entry.cb = null;
+    entry.options = null;
+    entry.signal = null;
+    entry.onAbort = null;
+    return answer;
+  };
   let destroyed = false;
   agent.destroy = () => {
     if (destroyed) return;
@@ -822,12 +828,7 @@ function createAgent(proxyUrl) {
       entry.dropped = true;
       clearTimeout(entry.timer);
       if (entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
-      const answer = entry.cb;
-      entry.cb = null;
-      entry.options = null;
-      entry.signal = null;
-      entry.onAbort = null;
-      answerSafely(answer, new Error('proxy CONNECT failed: agent destroyed'));
+      answerSafely(releaseEntry(entry), new Error('proxy CONNECT failed: agent destroyed'));
     }
     queue.length = 0;
     queueHead = 0;
@@ -884,12 +885,7 @@ function createAgent(proxyUrl) {
         // selection raced): answer the timeout without starting
         // a CONNECT the deadline would only tear down after one
         // request had already been sent.
-        const answer = entry.cb;
-        entry.cb = null;
-        entry.options = null;
-        entry.signal = null;
-        entry.onAbort = null;
-        answerSafely(answer, new Error('proxy CONNECT timeout'));
+        answerSafely(releaseEntry(entry), new Error('proxy CONNECT timeout'));
         continue;
       }
       entry.started = true;
@@ -1025,11 +1021,7 @@ function createAgent(proxyUrl) {
       husks++;
       clearTimeout(entry.timer);
       if (signal) signal.removeEventListener('abort', entry.onAbort);
-      const answer = entry.cb;
-      entry.cb = null;
-      entry.options = null;
-      entry.signal = null;
-      entry.onAbort = null;
+      const answer = releaseEntry(entry);
       compactQueue();
       answerSafely(answer, err);
     };

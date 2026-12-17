@@ -10,6 +10,11 @@
 // response — is the full format set. When sources carry the same
 // format identity, the higher-priority source's copy wins.
 
+const { isWellFormedHostname } = require('./hostname');
+const { isNumericText } = require('./numeric');
+const { MAX_STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
+
+
 // Numeric fields arrive as strings; "0" is a real value and stays 0,
 // only a missing or unparseable value becomes null. Every numeric
 // field here is a count, size, rate or duration, so a negative value
@@ -21,10 +26,6 @@
 // A numeric string longer than this is not a measurement: it is
 // refused before any trimming or pattern matching touches it, so
 // an absurd upstream string costs a length check, not a scan.
-const { isWellFormedHostname } = require('./hostname');
-const { isNumericText } = require('./numeric');
-const { STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
-
 const MAX_NUMERIC_LENGTH = 64;
 const HEX_BYTE_RE = /^[0-9a-fA-F]{2}$/;
 const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
@@ -661,16 +662,16 @@ const hasVideoAndAudio = (data) => {
   return false;
 };
 
-// The URL lifetime one source states, in seconds (null when it does
-// not state one), capped at the stream URL lifetime
-// (url-lifetime.js). A
-// stated non-positive value is returned as stated: service.js
+// The URL lifetime one source states, in seconds (null when it
+// does not state one), capped at the stream URL lifetime
+// (url-lifetime.js). A stated non-positive value is returned as
+// stated: service.js
 // treats it as a failed fetch, so it must not collapse into the
 // "not stated" null here.
 const expiresInSecondsOf = (data) => {
   const raw = data?.streamingData?.expiresInSeconds;
   const v = numRaw(raw);
-  if (v !== null) return Math.min(v, STREAM_URL_LIFETIME_SECONDS);
+  if (v !== null) return Math.min(v, MAX_STREAM_URL_LIFETIME_SECONDS);
   // A stated magnitude that overflows to Infinity ("1e999", or a
   // JSON number past the double range) is a stated lifetime, not
   // a missing one: a huge positive value caps at the usual
@@ -678,7 +679,7 @@ const expiresInSecondsOf = (data) => {
   // negative one stays a stated non-positive value for
   // service.js's expired-fetch judgement.
   if (typeof raw === 'number') {
-    if (raw === Infinity) return STREAM_URL_LIFETIME_SECONDS;
+    if (raw === Infinity) return MAX_STREAM_URL_LIFETIME_SECONDS;
     if (raw === -Infinity) return -1;
     return null;
   }
@@ -688,7 +689,7 @@ const expiresInSecondsOf = (data) => {
     isNumericText(raw)
   ) {
     const n = Number(raw);
-    if (n === Infinity) return STREAM_URL_LIFETIME_SECONDS;
+    if (n === Infinity) return MAX_STREAM_URL_LIFETIME_SECONDS;
     if (n === -Infinity) return -1;
   }
   return null;

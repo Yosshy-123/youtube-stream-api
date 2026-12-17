@@ -4,6 +4,6 @@
 // would only serve dead URLs, so the configured TTL ceiling
 // derives from the same bound (config.js).
 
-const STREAM_URL_LIFETIME_SECONDS = 21_540;
+const MAX_STREAM_URL_LIFETIME_SECONDS = 21_540;
 
-module.exports = { STREAM_URL_LIFETIME_SECONDS };
+module.exports = { MAX_STREAM_URL_LIFETIME_SECONDS };
