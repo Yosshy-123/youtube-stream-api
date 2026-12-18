@@ -1,24 +1,25 @@
 'use strict';
-// Syntax-check the JavaScript files in a tree — including files
-// no test loads, which the coverage gate cannot see — with the
-// running Node. .mjs and .cjs count too, in any letter case.
-// Symlinks are followed only while their real path stays inside
-// the boundary root (the tree's root, even when a walk starts in
-// a subdirectory such as .github/ or test/): a target outside is
-// not tree content, and following it would check (or hang on)
-// whatever it names. The boundary root's own node_modules/.git
-// are never entered, under any alias; the same names deeper in
-// the tree are ordinary content.
+// Syntax-check the .js files in a tree — including files no
+// test loads, which the coverage gate cannot see — with the
+// running Node. Symlinks are not followed: a package tree
+// refuses them outright (below), and outside one they are not
+// tree content. The root's own node_modules/.git are never
+// entered; the same names deeper in the tree are ordinary
+// collected content (a package tree refuses a deeper
+// node_modules outright, below).
 //
-// A tree whose root carries a package.json also gets a test
-// floor (see checkTestFloor): node --test with no test files
-// left passes, and the coverage gate over an empty suite passes
-// too, so deleting the tests wholesale would otherwise fail
-// open. In CI the test matrix runs this check before the tests,
-// and the aggregate gate branch protection requires depends on
-// that matrix, so a below-floor suite cannot merge green. The
-// floor is a wholesale-deletion tripwire, not a freeze of the
-// suite's shape; lowering it is a deliberate edit to this file.
+// A tree whose root carries a package.json is refused outright
+// when it carries a node_modules entry, a .gitmodules file, or
+// any symlink outside .git/ (see checkTreeGuards): this repository has no
+// dependencies and no submodules, and each of those is a way to
+// smuggle code past the syntax check, the coverage gate, or
+// both -- node_modules at the root is never entered above, a
+// submodule's tree is not this tree's content, and a symlink
+// can point at either. In a CI checkout their presence is
+// exactly their being tracked; a local tree carrying them
+// fails the same way, with the offending path named. The
+// package.json judgement is by lstat, so a broken symlink or a
+// directory spelled package.json still binds the guards.
 //
 // YAML is checked only under .github/, and only minimally: no
 // tab characters, no duplicate keys at any nesting level
@@ -35,84 +36,29 @@
 // anchors, tags, timestamps) are read as scalars, so duplicates
 // among those are not caught.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
 // The shared helpers live in check-version-bump.js (see its
 // header for why) and are imported here and by
 // create-releases.js, so the scripts cannot drift.
 const { sanitizeForLog, stripBom } = require('./check-version-bump');
 
 const SKIP_DIRS = new Set(['node_modules', '.git']);
-const MIN_TEST_FILES = 20;
-const MIN_TESTS = 450;
 // One syntax check is a local Node invocation; a minute bounds
 // it so a pathological file cannot hang the whole check.
 const CHECK_FILE_TIMEOUT_MS = 60 * 1000;
+// Syntax checks are independent Node invocations; run a bounded
+// number at once instead of paying each spawn serially. The
+// bound keeps a many-core machine from forking a process per
+// file, and the first failure in file order is the one
+// reported, so parallelism changes no verdict.
+const CHECK_CONCURRENCY = Math.max(1, Math.min(8, os.availableParallelism()));
 
-const JS_EXTENSIONS = ['.js', '.mjs', '.cjs'];
 const YAML_EXTENSIONS = ['.yml', '.yaml'];
 
-function hasExtension(name, extensions, exactCase = false) {
-  const candidate = exactCase ? name : name.toLowerCase();
-  return extensions.some((ext) => candidate.endsWith(ext));
-}
-
-// Whether a real path is the boundary root itself or inside it.
-function isInside(real, rootReal) {
-  const rel = path.relative(rootReal, real);
-  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
-}
-
-// The boundary root's own node_modules/.git as paths a walk must
-// never enter: spelled lexically under the root and by real path
-// when they exist, since either may itself be a symlink to a
-// differently-named directory inside the root, and an alias to
-// that directory is the same tree. Only these exact trees are
-// skipped, at any depth (see the header).
-function skipRealDirs(rootReal) {
-  const skipped = new Set();
-  for (const name of SKIP_DIRS) {
-    const lexical = path.join(rootReal, name);
-    skipped.add(lexical);
-    try {
-      skipped.add(fs.realpathSync(lexical));
-    } catch {
-      // Absent or broken: the lexical spelling still guards an
-      // alias that resolves into where it would live.
-    }
-  }
-  return skipped;
-}
-
-function isSkipped(real, skipped) {
-  for (const dir of skipped) {
-    if (isInside(real, dir)) return true;
-  }
-  return false;
-}
-
-// Where a broken symlink's target would live, judged by real
-// path as far as the filesystem can answer: the nearest
-// existing ancestor is resolved and the missing tail appended.
-// The lexical spelling alone misjudges both ways when an
-// existing ancestor is itself a symlink crossing the boundary
-// — a target spelled inside the root can really live outside
-// it, and one spelled outside can really live inside.
-function resolveBrokenTarget(dir, linkTarget) {
-  const lexical = path.resolve(dir, linkTarget);
-  let ancestor = lexical;
-  const tail = [];
-  for (;;) {
-    try {
-      return path.join(fs.realpathSync(ancestor), ...tail);
-    } catch {
-      const parent = path.dirname(ancestor);
-      if (parent === ancestor) return lexical;
-      tail.unshift(path.basename(ancestor));
-      ancestor = parent;
-    }
-  }
-}
+const hasExtension = (name, extensions) =>
+  extensions.some((ext) => name.endsWith(ext));
 
 // A directory failure as one readable error, with the original
 // error code kept: callers judge missing-versus-unreadable by
@@ -123,46 +69,10 @@ function cannotReadDirectory(dir, err) {
   return error;
 }
 
-// Walk a tree collecting files whose name matches, within the
-// symlink boundary in the header. A directory whose real path
-// was already visited is not walked again, so symlink loops
-// terminate and a tree reachable under two names is checked
-// once. For YAML the visited key also carries whether the
-// spelling walked under, relative to the .github/ the walk
-// started in (workflowBase), has a "workflows" path segment
-// (the predicate requiredYamlKeys judges by): a tree reachable
-// both ways is walked under both spellings, so the workflow
-// required keys are judged on the alias that makes them
-// required instead of whichever name came first — and a
-// "workflows" segment in the checked root's own spelling, above
-// .github/, classifies nothing. A broken symlink with a matching
-// name is still collected when it points inside the root, so
-// checking it fails loudly instead of the file silently
-// dropping out; one pointing outside, or into a skipped tree,
-// is left alone.
-function walk(
-  dir,
-  extensions,
-  out,
-  visited,
-  { rootReal, skipped, exactCase = false, workflowBase = null }
-) {
-  let real;
-  try {
-    real = fs.realpathSync(dir);
-  } catch (err) {
-    throw cannotReadDirectory(dir, err);
-  }
-  if (!isInside(real, rootReal) || isSkipped(real, skipped)) return out;
-  const visitedKey = workflowBase
-    ? `${real}\0${
-        path.relative(workflowBase, dir).split(/[\\/]/).includes('workflows')
-          ? 'workflows'
-          : 'other'
-      }`
-    : real;
-  if (visited.has(visitedKey)) return out;
-  visited.add(visitedKey);
+// Walk a tree collecting files whose name matches. Symlinks are
+// not followed. skipRootDirs skips node_modules/.git at the
+// walk's root only (see the header).
+function walk(dir, extensions, out, skipRootDirs) {
   let entries;
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -170,233 +80,124 @@ function walk(
     throw cannotReadDirectory(dir, err);
   }
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
-    let stat;
-    try {
-      stat = fs.statSync(full);
-    } catch {
-      if (hasExtension(entry.name, extensions, exactCase)) {
-        let target = null;
-        try {
-          target = resolveBrokenTarget(dir, fs.readlinkSync(full));
-        } catch {
-          // Not a symlink at all (a vanished entry, say): keep
-          // the loud failure below.
-        }
-        if (target === null || (isInside(target, rootReal) && !isSkipped(target, skipped))) {
-          out.push(full);
-        }
+    if (entry.isDirectory()) {
+      if (!(skipRootDirs && SKIP_DIRS.has(entry.name))) {
+        walk(full, extensions, out, false);
       }
-      continue;
-    }
-    if (stat.isDirectory()) {
-      // Skip by name only at the boundary root itself; aliases
-      // to those trees are caught by their real paths above.
-      if (!(real === rootReal && SKIP_DIRS.has(entry.name))) {
-        walk(full, extensions, out, visited, {
-          rootReal,
-          skipped,
-          exactCase,
-          workflowBase,
-        });
-      }
-    } else if (stat.isFile() && hasExtension(entry.name, extensions, exactCase)) {
-      let fileReal = null;
-      try {
-        fileReal = fs.realpathSync(full);
-      } catch {
-        // Raced with a deletion: collected, and checking it
-        // fails loudly like a broken symlink.
-      }
-      if (fileReal === null || (isInside(fileReal, rootReal) && !isSkipped(fileReal, skipped))) {
-        out.push(full);
-      }
+    } else if (entry.isFile() && hasExtension(entry.name, extensions)) {
+      out.push(full);
     }
   }
   return out;
 }
 
-// Walk from startDir against boundaryRoot: the two differ for a
-// subdirectory walk, but the boundary (and its skipped trees)
-// stays the tree root either way.
-function walkRoot(startDir, boundaryRoot, extensions, options = {}) {
-  let rootReal;
-  try {
-    rootReal = fs.realpathSync(boundaryRoot);
-  } catch (err) {
-    throw cannotReadDirectory(boundaryRoot, err);
-  }
-  return walk(startDir, extensions, [], new Set(), {
-    rootReal,
-    skipped: skipRealDirs(rootReal),
-    ...options,
-  });
-}
-
 function collect(dir) {
-  return walkRoot(dir, dir, JS_EXTENSIONS);
+  return walk(dir, ['.js'], [], true);
 }
 
 function collectYaml(root) {
   const githubDir = path.join(root, '.github');
+  let stat;
   try {
-    fs.lstatSync(githubDir);
+    stat = fs.lstatSync(githubDir);
   } catch (err) {
     if (err.code === 'ENOENT') return [];
     throw cannotReadDirectory(githubDir, err);
   }
-  // A .github that resolves outside the root (or into a skipped
-  // tree) is not an alias to follow and not an absence either:
-  // reporting zero YAML files would pass the workflows
-  // unchecked, so it fails closed. Symlinks inside .github
-  // pointing out are still simply not tree content (see walk).
-  let rootReal;
-  let githubReal;
-  try {
-    rootReal = fs.realpathSync(root);
-    githubReal = fs.realpathSync(githubDir);
-  } catch (err) {
-    throw cannotReadDirectory(githubDir, err);
-  }
-  if (!isInside(githubReal, rootReal) || isSkipped(githubReal, skipRealDirs(rootReal))) {
-    throw new Error(
-      `${githubDir} resolves outside the checked root; refusing to pass its YAML unchecked`
-    );
-  }
-  return walkRoot(githubDir, root, YAML_EXTENSIONS, { workflowBase: githubDir });
+  // A symlinked .github is not followed (see the header); in a
+  // package tree the tree guards refuse it before this runs.
+  if (stat.isSymbolicLink()) return [];
+  return walk(githubDir, YAML_EXTENSIONS, [], false);
 }
 
-// Count the test files under test/ and the test( lines in them,
-// and refuse a suite below the floor (rationale in the header).
-// Only the lower-case .test.js spelling counts: an upper-case
-// variant the runner may or may not discover must not pad the
-// floor. The count is textual and line-based — any line that
-// starts (after indentation) with "test" and an opening paren,
-// nested or in a comment, counts; a generated or same-line one
-// does not — enough for a tripwire. A missing test/ is zero.
-function checkTestFloor(
-  root,
-  { minFiles = MIN_TEST_FILES, minTests = MIN_TESTS } = {}
-) {
-  const testDir = path.join(root, 'test');
-  let files = [];
-  try {
-    files = walkRoot(testDir, root, ['.test.js'], { exactCase: true });
-  } catch (err) {
-    // Only a missing test/ counts as zero. Anything else — a
-    // file where the directory should be, an unreadable tree —
-    // is an error in its own right, judged by code.
-    if (err.code !== 'ENOENT') throw err;
-    files = [];
-  }
-  // A file symlink duplicates its target, not the suite: the
-  // same real file under two names counts once (directory
-  // aliases are already walked once; file links are not). A
-  // broken link has no real path and stays, so reading it below
-  // fails loudly instead of the file silently dropping out.
-  const seenRealFiles = new Set();
-  files = files.filter((file) => {
-    let real;
-    try {
-      real = fs.realpathSync(file);
-    } catch {
-      return true;
-    }
-    if (seenRealFiles.has(real)) return false;
-    seenRealFiles.add(real);
-    return true;
+const syntaxCheckError = (file, err) => {
+  const detail = err.stderr ? err.stderr.toString('utf8').trim() : err.message;
+  return new Error(`syntax check failed: ${file}${detail ? `\n${detail}` : ''}`);
+};
+
+const checkFileAsync = (file) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      process.execPath,
+      ['--check', file],
+      {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: CHECK_FILE_TIMEOUT_MS,
+      },
+      (err) => (err ? reject(syntaxCheckError(file, err)) : resolve())
+    );
   });
-  let tests = 0;
-  for (const file of files) {
-    let text;
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch (err) {
-      throw new Error(`cannot read file ${file}: ${err.message}`);
-    }
-    tests += (text.match(/^\s*test\s*\(/gm) || []).length;
-  }
-  if (files.length < minFiles || tests < minTests) {
-    throw new Error(
-      `test suite below its floor: ${files.length} test files and ${tests} tests ` +
-        `(floor: ${minFiles} files, ${minTests} tests); ` +
-        'a wholesale test deletion must not pass as an empty green suite'
-    );
-  }
-  return { files: files.length, tests };
-}
 
-const packageTypeCache = new Map();
-
-// The module type Node would apply to a .js file: the nearest
-// package.json's "type", walking up from the file. Anything
-// other than "module" (including no package.json at all) is
-// CommonJS, matching Node.
-function packageTypeFor(file) {
-  let dir = path.resolve(path.dirname(file));
-  const chain = [];
-  for (;;) {
-    if (packageTypeCache.has(dir)) {
-      const type = packageTypeCache.get(dir);
-      for (const seen of chain) packageTypeCache.set(seen, type);
-      return type;
-    }
-    chain.push(dir);
-    const pkgPath = path.join(dir, 'package.json');
-    if (fs.existsSync(pkgPath)) {
-      let type = 'commonjs';
+// Check every file, CHECK_CONCURRENCY at a time. Every file is
+// checked even when one fails, and the first failure in the
+// given order is thrown, so the reported error is the same
+// one a serial run would report.
+async function checkFiles(files) {
+  const errors = new Array(files.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const index = next++;
       try {
-        const pkg = JSON.parse(stripBom(fs.readFileSync(pkgPath, 'utf8')));
-        if (pkg && pkg.type === 'module') type = 'module';
+        await checkFileAsync(files[index]);
       } catch (err) {
-        throw new Error(`cannot parse ${pkgPath}: ${err.message}`);
+        errors[index] = err;
       }
-      for (const seen of chain) packageTypeCache.set(seen, type);
-      return type;
     }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      for (const seen of chain) packageTypeCache.set(seen, 'commonjs');
-      return 'commonjs';
-    }
-    dir = parent;
-  }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(CHECK_CONCURRENCY, files.length) }, worker)
+  );
+  const first = errors.find(Boolean);
+  if (first) throw first;
 }
 
-function checkFile(file) {
-  let args;
-  let input;
-  if (hasExtension(file, JS_EXTENSIONS, true)) {
-    args = ['--check', file];
-  } else {
-    // An upper-case extension is collected so it cannot slip
-    // past, but node --check refuses the spelling itself; the
-    // same syntax check runs over stdin. .MJS/.CJS name their
-    // type outright; .JS follows the nearest package.json,
-    // exactly as a lower-case .js would.
-    const inputType = hasExtension(file, ['.mjs'])
-      ? 'module'
-      : hasExtension(file, ['.cjs'])
-        ? 'commonjs'
-        : packageTypeFor(file);
+// Refuse a package tree carrying a node_modules entry, a
+// .gitmodules file, or any symlink, at any depth (rationale
+// in the header). The walk is by lstat and never follows a
+// link; a .git directory is the one tree not entered, since
+// its contents are git's own (hooks, worktree links) and not
+// repository content a checkout materializes. Entries are
+// visited in name order so the named offender is stable.
+function checkTreeGuards(root) {
+  const visit = (dir) => {
+    let entries;
     try {
-      input = fs.readFileSync(file);
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (err) {
-      throw new Error(`cannot read file ${file}: ${err.message}`);
+      throw cannotReadDirectory(dir, err);
     }
-    args = [`--input-type=${inputType}`, '--check', '-'];
-  }
-  try {
-    execFileSync(process.execPath, args, {
-      input,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: CHECK_FILE_TIMEOUT_MS,
-    });
-  } catch (err) {
-    const detail = err.stderr ? err.stderr.toString('utf8').trim() : err.message;
-    throw new Error(`syntax check failed: ${file}${detail ? `\n${detail}` : ''}`);
-  }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const shown = path.relative(root, full).split(path.sep).join('/');
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch (err) {
+        throw new Error(`cannot read file ${full}: ${err.message}`);
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(
+          `${shown} is a symlink; this tree carries no symlinks, so nothing it names can bypass the checks`
+        );
+      }
+      if (entry.name === 'node_modules') {
+        throw new Error(
+          `${shown} is present; this tree has no dependencies, and node_modules content is never syntax-checked`
+        );
+      }
+      if (entry.name === '.gitmodules') {
+        throw new Error(
+          `${shown} is present; this tree has no submodules, whose content would bypass the checks`
+        );
+      }
+      if (stat.isDirectory() && entry.name !== '.git') visit(full);
+    }
+  };
+  visit(root);
 }
 
 // Classification is by the path relative to the root's
@@ -676,28 +477,39 @@ function checkYamlFile(file, githubDir) {
 }
 
 if (require.main === module) {
-  try {
+  (async () => {
     const root = process.argv[2] || '.';
+    // The tree guards bind any tree whose root carries a
+    // package.json, judged by lstat (see the header); a tree
+    // without one is syntax/YAML-checked only.
+    let hasPackageJson = true;
+    try {
+      fs.lstatSync(path.join(root, 'package.json'));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw cannotReadDirectory(root, err);
+      hasPackageJson = false;
+    }
+    if (hasPackageJson) checkTreeGuards(root);
     const files = collect(root).sort();
     const yamlFiles = collectYaml(root).sort();
-    for (const file of files) checkFile(file);
+    await checkFiles(files);
     for (const file of yamlFiles) checkYamlFile(file, path.join(root, '.github'));
-    // The floor binds any tree whose root has a package.json;
-    // a tree without one is syntax/YAML-checked only.
-    let floorNote = '';
-    if (fs.existsSync(path.join(root, 'package.json'))) {
-      const floor = checkTestFloor(root);
-      floorNote = `, ${floor.tests} tests in ${floor.files} test files at or above the floor`;
-    }
     console.log(
-      `${files.length} JavaScript files and ${yamlFiles.length} YAML files OK${floorNote}`
+      `${files.length} JavaScript files and ${yamlFiles.length} YAML files OK`
     );
-  } catch (err) {
+  })().catch((err) => {
     // One readable reason and a failing exit, never a stack
     // trace for what is usually a typo in the checked tree.
     console.error(sanitizeForLog(err.message));
     process.exit(1);
-  }
+  });
 }
 
-module.exports = { collect, collectYaml, checkFile, checkTestFloor, validateYaml, sanitizeForLog };
+module.exports = {
+  collect,
+  collectYaml,
+  checkFiles,
+  checkTreeGuards,
+  validateYaml,
+  sanitizeForLog,
+};

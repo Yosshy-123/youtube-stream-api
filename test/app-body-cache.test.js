@@ -4,15 +4,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const zlib = require('zlib');
+const zlib = require('node:zlib');
 const { createHandler } = require('../src/app');
 const { httpError } = require('../src/errors');
 
-const http = require('http');
+const http = require('node:http');
 const { createStreamService } = require('../src/service');
 const { createTtlCache } = require('../src/cache');
-const { sleep } = require('../test-helpers/common');
-const { mockRes, bodyCacheFields, okService } = require('../test-helpers/app');
+const { sleep, listen, waitFor } = require('../test-helpers/common');
+const { mockRes, bodyCacheFields, payloadService } = require('../test-helpers/app');
 
 test('partial payloads are body-cached only inside their window and token', async () => {
   let calls = 0;
@@ -95,8 +95,9 @@ test('body-cache deadline is the service absolute moment: gzip time does not ext
       first
     );
     assert.equal(first.code, 200);
-    // The deadline 300ms out elapsed during the 900ms gzip:
-    // nothing was stored, so the next request asks again.
+    // The plain body was stored before the gzip wait, but the
+    // deadline 300ms out elapsed during the 900ms gzip, so it
+    // is already expired and the next request asks again.
     const second = mockRes();
     await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, second);
     assert.equal(calls, 2);
@@ -169,8 +170,8 @@ test('a stored-body hit re-checks expiry and partial token after waiting for gzi
 });
 
 test('real HTTP HEAD gets 405 headers and no body', async (t) => {
-  const server = http.createServer(createHandler(okService));
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const server = http.createServer(createHandler(payloadService));
+  await listen(server);
   t.after(() => server.close());
   const { status, headers, body } = await new Promise((resolve, reject) => {
     const req = http.request(
@@ -282,24 +283,23 @@ test('pruneBodies actually deletes expired bodies before any live entry is evict
   assert.deepEqual(asked, ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC', 'DDDDDDDDDDD']);
 });
 
-test('an older payload finishing serialization late never overwrites a newer stored body', async () => {
+test('a gzip-first request stores the plain body before gzip finishes', async () => {
   let calls = 0;
-  const handle = createHandler(
-    {
-      getStreams: async () => {
-        calls++;
-        return {
-          payload: { id: 'ABCDEFGHIJK', version: calls, data: 'x'.repeat(5_000) },
-          cached: false,
-          complete: true,
-          bodyCacheUntil: Date.now() + 60_000,
-          roundSeq: calls, // the round's sequence, fixed by the service
-        };
-      },
-    }
-  );
-  // Hold the first payload's gzip so its store lands after the
-  // second payload's, even though it was handed over first.
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      return {
+        payload: { id: 'ABCDEFGHIJK', version: calls, data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: true,
+        bodyCacheUntil: Date.now() + 60_000,
+        roundSeq: calls,
+      };
+    },
+  });
+  // Hold the first payload's gzip: while it is still running, a
+  // repeat request must already be a body-cache hit on the
+  // stored plain body, not a second round for the same video.
   const originalGzip = zlib.gzip;
   let releaseGzip = null;
   zlib.gzip = (buf, options, cb) => {
@@ -311,25 +311,218 @@ test('an older payload finishing serialization late never overwrites a newer sto
       { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
       firstRes
     );
-    const deadline = Date.now() + 10_000;
-    while (!releaseGzip && Date.now() < deadline) await sleep(5);
-    assert.ok(releaseGzip, 'first payload is held in gzip');
-    // A newer payload for the same video stores first (plain: no gzip wait).
+    await waitFor(() => releaseGzip, 'the gzip to start and be held');
     const secondRes = mockRes();
     await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, secondRes);
-    assert.equal(JSON.parse(secondRes.body.toString()).version, 2);
+    assert.equal(secondRes.headers['X-Cache'], 'HIT');
+    assert.equal(JSON.parse(secondRes.body.toString()).version, 1);
+    assert.equal(calls, 1, 'no second round while the first gzip is held');
     releaseGzip();
     await first;
     assert.equal(JSON.parse(zlib.gunzipSync(firstRes.body).toString()).version, 1);
   } finally {
     zlib.gzip = originalGzip;
   }
-  // The stored body is still the newer one.
+});
+
+test('a body replaced during the lazy gzip wait is not served stale', async () => {
+  // A partial body is stored; a gzip hit waits on its lazy
+  // compression while the partial token is invalidated and a
+  // plain request stores a newer body in its place. When the
+  // compression lands, the waiting hit must not answer with
+  // the superseded body: it falls through to the service.
+  let calls = 0;
+  let tokenCurrent = true;
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      return {
+        payload: { id: 'ABCDEFGHIJK', version: calls, data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: false,
+        ...bodyCacheFields(),
+        partialToken: calls,
+      };
+    },
+    isPartialCacheCurrent: (token) => token !== 1 || tokenCurrent,
+  });
+  const first = mockRes();
+  await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, first);
+  assert.equal(JSON.parse(first.body.toString()).version, 1);
+
+  const originalGzip = zlib.gzip;
+  let releaseGzip = null;
+  zlib.gzip = (buf, options, cb) => {
+    // Only the lazy compression of the stored body is held;
+    // any later compression runs for real.
+    if (releaseGzip) return originalGzip(buf, options, cb);
+    releaseGzip = () => originalGzip(buf, options, cb);
+  };
+  try {
+    const waitingRes = mockRes();
+    const waiting = handle(
+      { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
+      waitingRes
+    );
+    await waitFor(() => releaseGzip, 'the lazy gzip to start and be held');
+    // Invalidate the partial token; a plain request drops the
+    // stored body and stores the newer round's body instead.
+    tokenCurrent = false;
+    const plainRes = mockRes();
+    await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, plainRes);
+    assert.equal(JSON.parse(plainRes.body.toString()).version, 2);
+    releaseGzip();
+    await waiting;
+    const served = JSON.parse(zlib.gunzipSync(waitingRes.body).toString());
+    assert.notEqual(served.version, 1, 'the superseded body is not served');
+    assert.equal(served.version, 3, 'the waiting hit fell through to the service');
+  } finally {
+    zlib.gzip = originalGzip;
+  }
+});
+
+test('a body evicted during the lazy gzip wait falls through to the service', async () => {
+  // The stored body is still inside its deadline when the lazy
+  // compression lands, but another video's body evicted it from
+  // the one-entry cache meanwhile. The waiting hit does not
+  // serve the detached entry: it falls through to the service,
+  // exactly as a replaced body does.
+  let calls = 0;
+  const handle = createHandler(
+    {
+      getStreams: async (id) => {
+        calls++;
+        return {
+          payload: { id, version: calls, data: 'x'.repeat(5_000) },
+          cached: false,
+          complete: true,
+          ...bodyCacheFields(),
+        };
+      },
+    },
+    { bodyCacheMaxEntries: 1 }
+  );
+  const first = mockRes();
+  await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, first);
+  assert.equal(JSON.parse(first.body.toString()).version, 1);
+
+  const originalGzip = zlib.gzip;
+  let releaseGzip = null;
+  zlib.gzip = (buf, options, cb) => {
+    // Only the lazy compression of the stored body is held;
+    // any later compression runs for real.
+    if (releaseGzip) return originalGzip(buf, options, cb);
+    releaseGzip = () => originalGzip(buf, options, cb);
+  };
+  try {
+    const waitingRes = mockRes();
+    const waiting = handle(
+      { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
+      waitingRes
+    );
+    await waitFor(() => releaseGzip, 'the lazy gzip to start and be held');
+    // Storing another video's body evicts the waiting hit's
+    // entry from the one-entry cache.
+    const otherRes = mockRes();
+    await handle({ method: 'GET', url: '/api/stream?id=BBBBBBBBBBB', headers: {} }, otherRes);
+    assert.equal(JSON.parse(otherRes.body.toString()).version, 2);
+    releaseGzip();
+    await waiting;
+    assert.equal(calls, 3, 'the waiting hit fell through to the service');
+    assert.equal(waitingRes.headers['X-Cache'], 'MISS');
+    const served = JSON.parse(zlib.gunzipSync(waitingRes.body).toString());
+    assert.equal(served.version, 3, 'the evicted body is not served');
+  } finally {
+    zlib.gzip = originalGzip;
+  }
+});
+
+test('an older round returning late never overwrites a newer stored body', async () => {
+  let calls = 0;
+  let releaseFirst = null;
+  const firstGate = new Promise((r) => (releaseFirst = r));
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      const version = calls;
+      // The first round returns after the second has stored.
+      if (version === 1) await firstGate;
+      return {
+        payload: { id: 'ABCDEFGHIJK', version, data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: true,
+        bodyCacheUntil: Date.now() + 60_000,
+        roundSeq: version, // the round's sequence, fixed by the service
+      };
+    },
+  });
+  const firstRes = mockRes();
+  const first = handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, firstRes);
+  await waitFor(() => calls === 1, 'the first round to start');
+  const secondRes = mockRes();
+  await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, secondRes);
+  assert.equal(JSON.parse(secondRes.body.toString()).version, 2);
+  releaseFirst();
+  await first;
+  assert.equal(JSON.parse(firstRes.body.toString()).version, 1);
+  // The stored body is still the newer one: the older round's
+  // late store was refused by the sequence guard.
   const thirdRes = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, thirdRes);
   assert.equal(thirdRes.headers['X-Cache'], 'HIT');
   assert.equal(JSON.parse(thirdRes.body.toString()).version, 2, 'older store did not overwrite');
   assert.equal(calls, 2);
+});
+
+test('a failed gzip is recorded: later hits serve plain without retrying compression', async () => {
+  let calls = 0;
+  let gzipCalls = 0;
+  const handle = createHandler({
+    getStreams: async () => {
+      calls++;
+      return {
+        payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
+        cached: false,
+        complete: true,
+        bodyCacheUntil: Date.now() + 60_000,
+        roundSeq: calls,
+      };
+    },
+  });
+  const originalGzip = zlib.gzip;
+  zlib.gzip = (buf, options, cb) => {
+    gzipCalls++;
+    cb(new Error('compression exploded'));
+  };
+  try {
+    // First request plain: stored without compression.
+    const first = mockRes();
+    await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, first);
+    assert.equal(first.code, 200);
+    // A gzip hit attempts the lazy compression once, fails,
+    // and serves the plain body.
+    const second = mockRes();
+    await handle(
+      { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
+      second
+    );
+    assert.equal(second.headers['X-Cache'], 'HIT');
+    assert.equal(second.headers['Content-Encoding'], undefined);
+    assert.equal(gzipCalls, 1);
+    // Later gzip hits serve plain at once: the failure is
+    // recorded on the entry, not retried per hit.
+    const third = mockRes();
+    await handle(
+      { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
+      third
+    );
+    assert.equal(third.headers['X-Cache'], 'HIT');
+    assert.equal(third.headers['Content-Encoding'], undefined);
+    assert.equal(gzipCalls, 1, 'compression not retried after a recorded failure');
+    assert.equal(calls, 1);
+  } finally {
+    zlib.gzip = originalGzip;
+  }
 });
 
 test('the body deadline is stored as given: handover delay does not extend it', async () => {
@@ -356,7 +549,7 @@ test('the body deadline is stored as given: handover delay does not extend it', 
 });
 
 test('integration: a complete set stays body-cached after the background replacement lands', async () => {
-  // VISIONOS refuses (403) while IOS + VR answer whole: the set
+  // VISIONOS refuses (403) while IOS + ANDROID_VR answer whole: the set
   // is complete and its body is cached. The background session
   // replacement then lands and deletes the VISIONOS failure
   // entry — but a complete body is not dropped for that, so the
@@ -386,16 +579,16 @@ test('integration: a complete set stays body-cached after the background replace
     },
     cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100 }),
     session: {
-      get: async () => ({ visitorId: 'v1', cookie: 'VISITOR_INFO1_LIVE=v1' }),
+      get: async () => ({ visitorId: 'v1' }),
       refresh: async () => {
         await replacementGate; // lands only when released below
         replacementLanded = true;
-        return { visitorId: 'v2', cookie: 'VISITOR_INFO1_LIVE=v2' };
+        return { visitorId: 'v2' };
       },
     },
     retryDelaysMs: [0, 0],
     refusalCooldownMs: 0,
-    negativeCacheMs: 15_000,
+    failureCacheMs: 15_000,
     goneCacheMs: 60_000,
     bodyCacheTtlMs: 60_000,
   });
@@ -408,12 +601,9 @@ test('integration: a complete set stays body-cached after the background replace
   // Let the background replacement land (deleting the VISIONOS
   // failure entry), then ask again.
   releaseReplacement();
-  const deadline = Date.now() + 10_000;
-  while (!replacementLanded && Date.now() < deadline) {
-    await sleep(5);
-  }
+  await waitFor(() => replacementLanded, 'the background replacement to land');
   assert.ok(replacementLanded, 'background replacement landed');
-  await sleep(30); // deletion settles
+  await new Promise((r) => setImmediate(r)); // the deletion lands with the replacement
   const fetchesBefore = fetches.length;
   const second = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, second);
@@ -423,83 +613,35 @@ test('integration: a complete set stays body-cached after the background replace
   assert.equal(second.body.toString(), first.body.toString());
 });
 
-test('absolute-form request target routes by its pathname and query; asterisk-form is 404', async () => {
-  const handle = createHandler(okService);
+test('only the plain origin-form request target routes; other forms are 404', async () => {
+  const handle = createHandler(payloadService);
+  const ok = mockRes();
+  await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, ok);
+  assert.equal(ok.code, 200);
+  assert.equal(JSON.parse(ok.body.toString()).id, 'ABCDEFGHIJK');
+  // Absolute-form, asterisk-form, dot segments and a fragment
+  // in the path are all unknown paths: 404, never routed.
   for (const url of [
     'http://localhost:8080/api/stream?id=ABCDEFGHIJK',
-    'https://example.com/api/stream?id=ABCDEFGHIJK&extra=1',
-    'http://user:pass@proxy.example.com:3128/api/stream?id=ABCDEFGHIJK',
-  ]) {
-    const res = mockRes();
-    await handle({ method: 'GET', url, headers: {} }, res);
-    assert.equal(res.code, 200, url);
-    assert.equal(JSON.parse(res.body.toString()).id, 'ABCDEFGHIJK');
-  }
-  // Absolute-form naming another path, a malformed absolute-form,
-  // and asterisk-form are all unknown paths: 404, never routed.
-  for (const url of [
-    'http://localhost:8080/nope?id=ABCDEFGHIJK',
-    'http://localhost:8080/api/stream/?id=ABCDEFGHIJK',
-    'http://[::1/api/stream?id=ABCDEFGHIJK',
-    '*',
-  ]) {
-    const res = mockRes();
-    await handle({ method: 'GET', url, headers: {} }, res);
-    assert.equal(res.code, 404, url);
-  }
-  // Only http/https name the endpoint in absolute form: another
-  // scheme is an unknown path even when its path matches, while
-  // the scheme's letter case does not matter.
-  for (const url of [
+    'https://example.com/api/stream?id=ABCDEFGHIJK',
     'ftp://localhost:8080/api/stream?id=ABCDEFGHIJK',
-    'ws://localhost:8080/api/stream?id=ABCDEFGHIJK',
-    'file:///api/stream?id=ABCDEFGHIJK',
-  ]) {
-    const res = mockRes();
-    await handle({ method: 'GET', url, headers: {} }, res);
-    assert.equal(res.code, 404, url);
-  }
-  const upper = mockRes();
-  await handle({ method: 'GET', url: 'HTTP://localhost:8080/api/stream?id=ABCDEFGHIJK', headers: {} }, upper);
-  assert.equal(upper.code, 200, 'scheme case is not significant');
-  // A fragment is not part of a request target: both forms refuse
-  // it the same way (404), wherever it sits, instead of the
-  // absolute form dropping it and the origin form routing on it.
-  for (const url of [
-    '/api/stream?id=ABCDEFGHIJK#frag',
+    '*',
+    '/x/../api/stream?id=ABCDEFGHIJK',
+    '/./api/stream?id=ABCDEFGHIJK',
+    '/api/./stream?id=ABCDEFGHIJK',
     '/api/stream#frag?id=ABCDEFGHIJK',
-    'http://localhost:8080/api/stream?id=ABCDEFGHIJK#frag',
-    'http://localhost:8080/api/stream#frag?id=ABCDEFGHIJK',
+    '/api/stream/?id=ABCDEFGHIJK',
   ]) {
     const res = mockRes();
     await handle({ method: 'GET', url, headers: {} }, res);
     assert.equal(res.code, 404, url);
   }
-  // A dot segment in the absolute form's raw path is an unknown
-  // path, even though the URL parser would normalize it onto the
-  // endpoint: every spelling, "%2e" included, answers 404 like
-  // the same path in origin form.
-  for (const url of [
-    'http://localhost:8080/x/../api/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/./api/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/api/./stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/%2e%2e/api/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/%2E/api/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/api/%2e/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/x/.%2e/api/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080/x/%2e./api/stream?id=ABCDEFGHIJK',
-    'http://localhost:8080\\..\\api\\stream?id=ABCDEFGHIJK',
-  ]) {
-    const res = mockRes();
-    await handle({ method: 'GET', url, headers: {} }, res);
-    assert.equal(res.code, 404, url);
-  }
-  // Method is still judged after the path, absolute-form included.
+  // Method is still judged after the path.
   const res405 = mockRes();
-  await handle({ method: 'POST', url: 'http://localhost:8080/api/stream?id=ABCDEFGHIJK', headers: {} }, res405);
+  await handle({ method: 'POST', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res405);
   assert.equal(res405.code, 405);
   const res400 = mockRes();
-  await handle({ method: 'GET', url: 'http://localhost:8080/api/stream?id=short', headers: {} }, res400);
+  await handle({ method: 'GET', url: '/api/stream?id=short', headers: {} }, res400);
   assert.equal(res400.code, 400);
 });
 
@@ -530,17 +672,17 @@ test('a GET carrying an unread body closes the connection after the response', a
   // bytes would be parsed as the next request. The response
   // therefore carries Connection: close and the socket is not
   // kept alive — on the success path and on errors alike.
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   for (const headers of [{ 'content-length': '5' }, { 'transfer-encoding': 'chunked' }]) {
     const res = mockRes();
-    await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers }, res);
+    await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers, on() {} }, res);
     assert.equal(res.code, 200);
     assert.equal(res.headers.Connection, 'close');
     assert.equal(res.shouldKeepAlive, false);
   }
   const errRes = mockRes();
   await handle(
-    { method: 'GET', url: '/nope', headers: { 'content-length': '5' } },
+    { method: 'GET', url: '/nope', headers: { 'content-length': '5' }, on() {} },
     errRes
   );
   assert.equal(errRes.code, 404);
@@ -609,9 +751,9 @@ test('a body larger than the whole byte budget is served but not stored', async 
   assert.equal(calls, 2, 'the oversized body is never replayed from cache');
 });
 
-test('abnormally long Accept-Encoding and request target are not parsed', async () => {
+test('abnormally long Accept-Encoding is not parsed; an over-long query is 400', async () => {
   const big = { data: 'x'.repeat(5_000) };
-  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: true }) });
+  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: true, complete: false, bodyCacheUntil: null, roundSeq: 1 }) });
   const res = mockRes();
   await handle(
     {
@@ -628,5 +770,5 @@ test('abnormally long Accept-Encoding and request target are not parsed', async 
     { method: 'GET', url: `/api/stream?id=ABCDEFGHIJK&x=${'y'.repeat(3_000)}`, headers: {} },
     resLong
   );
-  assert.equal(resLong.code, 404, 'over-long request target names no endpoint');
+  assert.equal(resLong.code, 400, 'the query is not the plain id form');
 });

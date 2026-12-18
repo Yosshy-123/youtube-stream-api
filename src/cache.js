@@ -20,7 +20,8 @@
 // a timer.
 //
 // A per-entry TTL can only shorten the cache-wide TTL. An
-// explicit store time ages the entry from that moment.
+// explicit store time ages the entry from that moment. Bounds
+// and per-entry values are the caller's validated numbers.
 
 // Retained-size estimate: strings at two bytes per code unit
 // (the UTF-16 worst case) plus fixed allowances per string,
@@ -75,25 +76,7 @@ function estimateBytes(value) {
   return total;
 }
 
-const finitePositive = (v) =>
-  typeof v === 'number' && Number.isFinite(v) && v > 0;
-
-function createTtlCache({ ttlMs: configuredTtlMs, maxEntries: configuredMaxEntries, maxBytes: configuredMaxBytes = Infinity }) {
-  // Invalid bounds fail closed: a NaN or non-positive TTL
-  // expires entries at once, a bad count cap stores nothing, a
-  // bad byte budget is zero. Infinity is asymmetric by design:
-  // an infinite byte budget is unlimited, while an infinite TTL
-  // or count cap fails closed like any other invalid value.
-  const ttlMs = finitePositive(configuredTtlMs) ? configuredTtlMs : 0;
-  const maxEntries = finitePositive(configuredMaxEntries)
-    ? Math.floor(configuredMaxEntries)
-    : 0;
-  const maxBytes =
-    configuredMaxBytes === Infinity
-      ? Infinity
-      : finitePositive(configuredMaxBytes)
-        ? configuredMaxBytes
-        : 0;
+function createTtlCache({ ttlMs, maxEntries, maxBytes = Infinity }) {
   const entries = new Map(); // key -> { at, ttlMs, value, bytes }
   let totalBytes = 0;
   // Earliest entry expiry, gating the expired-entry sweep.
@@ -127,18 +110,10 @@ function createTtlCache({ ttlMs: configuredTtlMs, maxEntries: configuredMaxEntri
     // Stores the entry and reports its expiry. The report is the
     // would-be expiry even when the entry is not retained
     // (over-budget, or evicted by its own insert). A per-entry TTL
-    // above the cache-wide one is capped at it; a non-finite or
-    // non-number per-entry TTL means the cache-wide one, a
-    // negative one means zero.
+    // above the cache-wide one is capped at it.
     set(key, value, { ttlMs: entryTtlMs, at } = {}) {
-      // A non-finite store time is judged as now; a finite one is
-      // taken as given, past or future, and expiry is at + ttlMs.
-      const storedAt =
-        typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
-      const effectiveTtlMs =
-        typeof entryTtlMs === 'number' && Number.isFinite(entryTtlMs)
-          ? Math.max(0, Math.min(ttlMs, entryTtlMs))
-          : ttlMs;
+      const storedAt = at ?? Date.now();
+      const effectiveTtlMs = Math.min(ttlMs, entryTtlMs ?? ttlMs);
       const bytes = estimateBytes(value);
       // Over-budget (or estimated at Infinity, which no budget
       // admits): not stored, evicts nothing -- a live

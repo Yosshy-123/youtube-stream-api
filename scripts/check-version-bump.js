@@ -2,7 +2,7 @@
 // Verify that a pull request raises package.json's version above
 // the base branch's. Usage:
 //
-//   node scripts/check-version-bump.js <base-package.json> <head-package.json> [author] [sender] [changed-files]
+//   node scripts/check-version-bump.js <base-package.json> <head-package.json> [author] [changed-files]
 //
 // changed-files, when given, is a file listing the pull request's
 // changed paths, one per line.
@@ -28,17 +28,15 @@
 // drift from the copy that judges pull requests.
 //
 // Dependabot pull requests are exempt from raising the version:
-// they only bump the workflows' action pins, and a raise for that
-// would mint a release of unchanged code. The author must be
-// Dependabot either way. When a changed-file list is given it
-// decides alone — the exemption holds only for a non-empty list
-// whose every path, after normalization, lives under .github/,
-// so an empty list or a maintainer's push reaching outside
-// .github/ closes it, whoever the sender is. Only callers that
-// cannot list the files fall back to requiring the sender to be
-// Dependabot too. Even an exempt pull request must carry a valid
-// version, and may not lower it.
-const fs = require('fs');
+// Dependabot here only updates the GitHub Actions pins under
+// .github/, and a raise for that would mint a release of
+// unchanged code. The author must be Dependabot, and the
+// changed-file list decides: the exemption holds only for a
+// non-empty list whose every path, after normalization, lives
+// under .github/, so an empty or absent list, or a maintainer
+// commit reaching outside .github/, closes it. Even an exempt
+// pull request must carry a valid version, and may not lower it.
+const fs = require('node:fs');
 
 const MAX_VERSION_LENGTH = 249;
 
@@ -133,17 +131,16 @@ function isUnderGithubDir(file) {
   return normalized !== null && normalized.startsWith('.github/');
 }
 
-function checkVersionBump(baseVersion, headVersion, author, sender, changedFiles) {
+function checkVersionBump(baseVersion, headVersion, author, changedFiles) {
   const base = parseSemver(baseVersion);
   const head = parseSemver(headVersion);
   if (!base) return { ok: false, message: `base version is not valid semver: ${baseVersion}` };
   if (!head) return { ok: false, message: `head version is not valid semver: ${headVersion}` };
-  // Exemption arms: see the header.
   const dependabotExempt =
     author === 'dependabot[bot]' &&
-    (Array.isArray(changedFiles)
-      ? changedFiles.length > 0 && changedFiles.every(isUnderGithubDir)
-      : sender === 'dependabot[bot]');
+    Array.isArray(changedFiles) &&
+    changedFiles.length > 0 &&
+    changedFiles.every(isUnderGithubDir);
   if (dependabotExempt) {
     // Exempt from raising, not from sanity: a lowered version
     // would mint no release for the code that follows it.
@@ -165,14 +162,23 @@ function checkVersionBump(baseVersion, headVersion, author, sender, changedFiles
 }
 
 if (require.main === module) {
-  const [baseFile, headFile, author, sender, changedFilesFile] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const [baseFile, headFile, author, changedFilesFile] = args;
   try {
+    // An argument past the documented four is a caller error,
+    // not something to silently ignore: it usually means the
+    // arguments shifted and the ones being judged are not the
+    // ones the caller meant.
+    if (args.length > 4) {
+      throw new Error(
+        'usage: node scripts/check-version-bump.js <base-package.json> <head-package.json> [author] [changed-files]'
+      );
+    }
     const readText = (file) => stripBom(fs.readFileSync(file, 'utf8'));
     const readVersion = (file) => JSON.parse(readText(file)).version;
-    // An absent changed-files argument falls back to the sender
-    // arm of the exemption; an empty-string argument is a given
-    // argument naming no file, and reading it fails closed
-    // instead of silently taking that fallback.
+    // An absent changed-files argument closes the exemption;
+    // an empty-string argument names no file, and reading it
+    // fails closed.
     const changedFiles =
       changedFilesFile !== undefined
         ? readText(changedFilesFile)
@@ -184,7 +190,6 @@ if (require.main === module) {
       readVersion(baseFile),
       readVersion(headFile),
       author,
-      sender,
       changedFiles
     );
     console.log(sanitizeForLog(result.message));

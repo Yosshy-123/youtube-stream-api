@@ -4,17 +4,16 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const zlib = require('zlib');
+const zlib = require('node:zlib');
 const { createHandler } = require('../src/app');
 const { httpError } = require('../src/errors');
-const { EventEmitter } = require('events');
-const http = require('http');
+const { EventEmitter } = require('node:events');
 
-const { sleep } = require('../test-helpers/common');
-const { mockRes, bodyCacheFields, okService } = require('../test-helpers/app');
+const { sleep, waitFor, waitForImmediate, raceTimeout } = require('../test-helpers/common');
+const { mockRes, bodyCacheFields, payloadService } = require('../test-helpers/app');
 
 test('unknown path -> 404 JSON error', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res = mockRes();
   await handle({ method: 'GET', url: '/nope?id=ABCDEFGHIJK', headers: {} }, res);
   assert.equal(res.code, 404);
@@ -22,7 +21,7 @@ test('unknown path -> 404 JSON error', async () => {
 });
 
 test('missing id -> 400, malformed id -> 400', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res1 = mockRes();
   await handle({ method: 'GET', url: '/api/stream', headers: {} }, res1);
   assert.equal(res1.code, 400);
@@ -32,7 +31,7 @@ test('missing id -> 400, malformed id -> 400', async () => {
 });
 
 test('happy path -> 200 with X-Cache and content type', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res);
   assert.equal(res.code, 200);
@@ -43,7 +42,7 @@ test('happy path -> 200 with X-Cache and content type', async () => {
 
 test('large payload + Accept-Encoding: gzip -> gzipped body', async () => {
   const big = { data: 'x'.repeat(5_000) };
-  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: true }) });
+  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: true, complete: false, bodyCacheUntil: null, roundSeq: 1 }) });
   for (const header of ['gzip', 'GZIP', 'GZip', 'br, GZIP;q=0.5', '*']) {
     const res = mockRes();
     await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': header } }, res);
@@ -81,7 +80,7 @@ test('service errors propagate their status code', async () => {
 });
 
 test('non-GET method -> 405', async () => {
-  const handle = createHandler(okService);
+  const handle = createHandler(payloadService);
   const res = mockRes();
   await handle({ method: 'POST', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res);
   assert.equal(res.code, 405);
@@ -90,7 +89,7 @@ test('non-GET method -> 405', async () => {
 
 test('gzip;q=0 is honored: identity body', async () => {
   const big = { data: 'x'.repeat(5_000) };
-  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: false }) });
+  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 }) });
   const res = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'GZIP;Q=0' } }, res);
   assert.equal(res.code, 200);
@@ -224,22 +223,20 @@ test('client disconnect aborts the signal handed to the service', async () => {
   res.end = () => {};
   const pending = handle(req, res);
   pending.catch(() => {});
-  const deadline = Date.now() + 10_000;
-  while (!seenSignal && Date.now() < deadline) await sleep(5);
+  await waitFor(() => seenSignal, 'the service to receive an AbortSignal');
   assert.ok(seenSignal instanceof AbortSignal, 'service receives an AbortSignal');
   assert.equal(seenSignal.aborted, false);
   req.emit('aborted');
   req.emit('close');
   req.socket.emit('close');
   res.emit('close');
-  const abortDeadline = Date.now() + 10_000;
-  while (!seenSignal.aborted && Date.now() < abortDeadline) await sleep(5);
+  await waitFor(() => seenSignal.aborted, 'the disconnect to propagate to the upstream round');
   assert.equal(seenSignal.aborted, true, 'disconnect propagates to the upstream round');
-  await Promise.race([pending, new Promise((r) => setTimeout(r, 1_000))]);
+  await raceTimeout(pending, 1_000, undefined);
 });
 
 test('gzip q-value with spaces is honored and internal errors are generic', async () => {
-  const big = { getStreams: async () => ({ payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) }, cached: false, complete: false }) };
+  const big = { getStreams: async () => ({ payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) }, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 }) };
   const handle = createHandler(big);
   const res = mockRes();
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip; q = 0' } }, res);
@@ -254,7 +251,7 @@ test('gzip q-value with spaces is honored and internal errors are generic', asyn
 
 test('Accept-Encoding: duplicate tokens resolve to the last, malformed q is ignored', async () => {
   const big = { data: 'x'.repeat(5_000) };
-  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: false }) });
+  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 }) });
   const cases = [
     ['gzip;q=0, gzip', true], // last duplicate wins
     ['gzip, gzip;q=0', false],
@@ -289,7 +286,7 @@ test('gzip threshold boundary: 1024 bytes compresses, 1023 does not', async () =
   for (const [filler, gzipped] of [[1013, true], [1012, false]]) {
     const payload = { data: 'x'.repeat(filler) };
     assert.equal(Buffer.byteLength(JSON.stringify(payload)), filler + 11);
-    const handle = createHandler({ getStreams: async () => ({ payload, cached: false }) });
+    const handle = createHandler({ getStreams: async () => ({ payload, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 }) });
     const res = mockRes();
     await handle(
       { method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: { 'accept-encoding': 'gzip' } },
@@ -305,7 +302,7 @@ test('a plain response does not wait for gzip; concurrent gzip shares one compre
   // work; the gzip caller still gets the compressed body.
   const payload = { id: 'ABCDEFGHIJK', data: 'x'.repeat(200_000) };
   const handle = createHandler({
-    getStreams: async () => ({ payload, cached: false, complete: false }),
+    getStreams: async () => ({ payload, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 }),
   });
   const plainRes = mockRes();
   const gzipRes = mockRes();
@@ -367,10 +364,7 @@ test('a gzipped form landing after a plain-first store joins the byte charge', a
         headers: { 'accept-encoding': 'gzip' },
       };
       const waitForGzipStart = async () => {
-        const deadline = Date.now() + 10_000;
-        while (!releaseGzip && Date.now() < deadline) {
-          await new Promise((r) => setImmediate(r));
-        }
+        await waitForImmediate(() => releaseGzip, 'the gzip to start and be held');
         assert.ok(releaseGzip, 'compression started');
       };
       const first = gzipFirst ? handle(gzipReq, gzipRes) : handle(plainReq, plainRes);
@@ -415,6 +409,8 @@ test('a failing error response does not escape as an unhandled rejection', async
   };
   // Resolves (with no answer written) instead of rejecting.
   await handle({ method: 'GET', url: '/api/stream?id=ABCDEFGHIJK', headers: {} }, res);
+  assert.equal(res.code, null, 'no status was written');
+  assert.equal(res.body, null, 'no body was written');
 });
 
 test('a failing error response destroys the connection instead of leaving it', async () => {
@@ -449,7 +445,7 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
   const handle = createHandler({
     getStreams: async (id) => {
       seenIds.push(id);
-      return { payload: { id, streams: { video: [], audio: [] } }, cached: false, complete: false };
+      return { payload: { id, streams: { video: [], audio: [] } }, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 };
     },
   });
   const call = async (method, url, headers = {}) => {
@@ -473,12 +469,18 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
   assert.equal((await call('GET', '/api/stream?id=ABCDEFGHIJ')).code, 400); // 10 chars
   assert.equal((await call('GET', '/api/stream?id=ABCDEFGHIJKL')).code, 400); // 12 chars
 
-  // Extra query parameters are ignored; a repeated id keeps the first.
-  const extra = await call('GET', '/api/stream?foo=bar&id=ABCDEFGHIJK&quality=720p');
-  assert.equal(extra.code, 200);
-  const dup = await call('GET', '/api/stream?id=ABCDEFGHIJK&id=LMNOPQRSTUV');
-  assert.equal(dup.code, 200);
-  assert.deepEqual(seenIds, ['ABCDEFGHIJK', 'ABCDEFGHIJK'], 'first id wins, extras ignored');
+  // The query is exactly id=<11-character id>: extra parameters,
+  // a repeated id and a percent-encoded id are all 400.
+  for (const url of [
+    '/api/stream?foo=bar&id=ABCDEFGHIJK&quality=720p',
+    '/api/stream?id=ABCDEFGHIJK&quality=720p',
+    '/api/stream?id=ABCDEFGHIJK&id=LMNOPQRSTUV',
+    '/api/stream?id=%41BCDEFGHIJK',
+    '/api/stream?id=ABCDEFGHIJK#frag',
+  ]) {
+    assert.equal((await call('GET', url)).code, 400, url);
+  }
+  assert.deepEqual(seenIds, [], 'no malformed query reached the service');
 
   // The full header set on success, and no CORS headers anywhere.
   const ok = await call('GET', '/api/stream?id=ABCDEFGHIJK');
@@ -504,7 +506,7 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
 
 test('Accept-Encoding: a malformed q parameter invalidates the entry', async () => {
   const big = { data: 'x'.repeat(5_000) };
-  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: false }) });
+  const handle = createHandler({ getStreams: async () => ({ payload: big, cached: false, complete: false, bodyCacheUntil: null, roundSeq: 1 }) });
   const cases = [
     ['gzip;q', false], // bare q, no value: not an unweighted acceptance
     ['gzip;q=', false],

@@ -19,16 +19,15 @@
 // server lifecycle (listen, timeouts, warmup, shutdown); the
 // module map is in docs/architecture.md.
 
-const http = require('http');
+const http = require('node:http');
 const config = require('./src/config');
 const { createAgent } = require('./src/agent');
 const { createPlayerClient } = require('./src/player');
 const { createSessionProvider } = require('./src/session');
-const { createPotProvider } = require('./src/pot');
 const { limitConcurrency } = require('./src/limit');
 const { createTtlCache } = require('./src/cache');
 const { createStreamService } = require('./src/service');
-const { createHandler } = require('./src/app');
+const { createHandler, jsonResponseHeaders } = require('./src/app');
 
 const agent = createAgent(config.httpsProxy);
 const limitedPlayer = limitConcurrency(
@@ -46,15 +45,13 @@ const fetchPlayer = (id, client, resolveSession, { signal, priority }) =>
   limitedPlayer([id, client, resolveSession, signal], { signal, priority });
 const cache = createTtlCache({ ttlMs: config.cacheTtlMs, maxEntries: config.cacheMaxEntries, maxBytes: config.cacheMaxBytes });
 const session = createSessionProvider({ agent, poolSize: config.sessionPoolSize, maxAgeMs: config.sessionMaxAgeMs });
-const pot = createPotProvider({ url: config.potProviderUrl, timeoutMs: config.potTimeoutMs, softTimeoutMs: config.potSoftTimeoutMs });
 const service = createStreamService({
   fetchPlayer,
   cache,
   session,
-  pot,
   retryDelaysMs: config.retryDelaysMs,
   refusalCooldownMs: config.refusalCooldownMs,
-  negativeCacheMs: config.negativeCacheMs,
+  failureCacheMs: config.failureCacheMs,
   goneCacheMs: config.goneCacheMs,
   bodyCacheTtlMs: config.cacheTtlMs,
 });
@@ -98,7 +95,23 @@ function trackInFlight(socket, emitter, event = 'close') {
 }
 function handleRequest(req, res) {
   trackInFlight(req.socket, res);
-  handler(req, res);
+  // The handler answers its own failures; this is only the
+  // last resort for a rejection escaping it, so one such
+  // request destroys its connection instead of surfacing as
+  // an unhandled rejection that can take the process down.
+  const destroyConnection = () => {
+    try {
+      res.destroy();
+    } catch {
+      // Destroying a dead response is best-effort only.
+    }
+    req.socket?.destroy();
+  };
+  try {
+    handler(req, res).catch(destroyConnection);
+  } catch {
+    destroyConnection();
+  }
 }
 // maxHeaderSize is pinned to the documented 16KiB: left to the
 // runtime default, an operator's NODE_OPTIONS could silently
@@ -129,19 +142,19 @@ server.on('connect', (req, socket) => {
   const startedAt = process.hrtime.bigint();
   const body = JSON.stringify({ error: 'method not allowed' });
   socket.on('error', () => {});
+  // The same headers the handler's JSON responses carry
+  // (app.js), spelled onto the raw socket: there is no
+  // ServerResponse here to writeHead on, and no Date header
+  // is added for us.
+  const headers = jsonResponseHeaders(startedAt, Buffer.byteLength(body), {
+    closeConnection: true,
+    extraHeaders: { Allow: 'GET' },
+  });
   socket.end(
     [
       'HTTP/1.1 405 Method Not Allowed',
-      'Content-Type: application/json; charset=utf-8',
-      'Cache-Control: no-store',
-      'X-Content-Type-Options: nosniff',
-      'X-Cache: MISS',
-      'Vary: Accept-Encoding',
-      `X-Response-Time: ${(Number(process.hrtime.bigint() - startedAt) / 1e6).toFixed(1)}ms`,
-      'Allow: GET',
-      `Content-Length: ${Buffer.byteLength(body)}`,
+      ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
       `Date: ${new Date().toUTCString()}`,
-      'Connection: close',
       '',
       body,
     ].join('\r\n')

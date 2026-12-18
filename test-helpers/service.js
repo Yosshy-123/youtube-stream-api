@@ -15,7 +15,17 @@ const okData = (clientName) => ({
   streamingData: adaptive(clientName === 'ANDROID_VR' ? 248 : clientName === 'IOS_PRODUCER' ? 299 : 137), // distinct itags so tests can tell sources apart
 });
 
-const sessionOf = (visitorId) => ({ visitorId, cookie: `VISITOR_INFO1_LIVE=${visitorId}` });
+// Sessions carry a generation, as the real provider stamps
+// them. Test visitor ids are spelled v<generation>, and the
+// generation is read back out of the id: stable per id with no
+// shared state between tests, so a mock refresh handing back
+// the same id reads as the same session (nowhere better to
+// go), and a different id as its replacement.
+const sessionOf = (visitorId) => {
+  const match = /^v(\d+)$/.exec(visitorId);
+  if (!match) throw new TypeError(`test visitor id must be v<generation>: ${visitorId}`);
+  return { visitorId, generation: Number(match[1]) };
+};
 const makeSession = () => {
   let n = 0;
   return {
@@ -34,19 +44,19 @@ const makeService = (fetchPlayer, extra = {}) =>
     // Like the production player client: the session resolver is
     // called when the fetch starts, and the mock receives the
     // resolved session.
-    fetchPlayer: async (id, client, resolveSession, { signal, priority }) =>
+    fetchPlayer: async (id, client, resolveSession, options) =>
       fetchPlayer(
         id,
         client,
-        typeof resolveSession === 'function' ? await resolveSession() : resolveSession,
-        signal,
-        { priority }
+        await resolveSession(),
+        options?.signal,
+        options
       ),
     cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100 }),
     session: makeSession(),
     retryDelaysMs: [0, 0], // no real backoff in tests
     refusalCooldownMs: 0,
-    negativeCacheMs: 15_000,
+    failureCacheMs: 15_000,
     goneCacheMs: 60_000,
     bodyCacheTtlMs: 60_000, // matches the harness source cache (production: cacheTtlMs)
     ...extra,
@@ -69,7 +79,7 @@ const okBothData = (clientName, expiresInSeconds = 21540) => ({
   },
 });
 
-// Seed a video whose IOS copy stays cached while the VR and
+// Seed a video whose IOS copy stays cached while the ANDROID_VR and
 // VISIONOS failure records lapse, so a later round can arm the
 // cooldown provisionally (both primaries refuse fresh) and then
 // succeed from the cached IOS copy alone.
@@ -97,7 +107,7 @@ const makeCooldownFreshnessService = ({ retryDelaysMs = [0, 0], refreshTo = 'v1'
         if (name === 'VISIONOS') {
           return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
         }
-        return okBothData(name, 0.05); // sub-second lifetime: a failed fetch, failure-recorded (50ms), no success cached
+        return okBothData(name, 0.15); // sub-second lifetime: a failed fetch, failure-recorded (150ms), no success cached
       }
       if (sess?.visitorId === 'v2') return okBothData(name);
       state.refusePrimaries++;
@@ -107,7 +117,7 @@ const makeCooldownFreshnessService = ({ retryDelaysMs = [0, 0], refreshTo = 'v1'
       session,
       retryDelaysMs,
       refusalCooldownMs: 60_000,
-      negativeCacheMs: 50,
+      failureCacheMs: 150,
     }
   );
   return { svc, state };

@@ -1,15 +1,17 @@
 'use strict';
 // Shared harness for the app tests.
 
-// an EventEmitter and has no close/destroyed/writableEnded/
-// shouldKeepAlive, so disconnect and socket behavior are judged
-// with EventEmitter or real-HTTP responses in their own tests,
-// never through this mock.
+// A minimal response double: it records the status, headers
+// and body the handler sends. Its on() records nothing, so
+// disconnect behavior is judged with EventEmitter or real-HTTP
+// responses in their own tests, never through this mock.
 function mockRes() {
   return {
     code: null,
     headers: null,
     body: null,
+    writableEnded: false,
+    on() {},
     writeHead(code, headers) {
       this.code = code;
       this.headers = headers;
@@ -29,8 +31,17 @@ const bodyCacheFields = (spanMs = 60_000) => ({
   roundSeq: ++nextMockRoundSeq,
 });
 
-const okService = {
-  getStreams: async () => ({ payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } }, cached: false }),
+const payloadService = {
+  // The body-cache fields are minted inside getStreams, per
+  // call: a deadline fixed at module load would expire under
+  // a long test run and quietly change what later calls store.
+  getStreams: async () => ({
+    payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } },
+    cached: false,
+    complete: true,
+    ...bodyCacheFields(),
+  }),
+  isPartialCacheCurrent: () => false,
 };
 
-module.exports = { mockRes, bodyCacheFields, okService };
+module.exports = { mockRes, bodyCacheFields, payloadService };

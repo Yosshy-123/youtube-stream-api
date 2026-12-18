@@ -16,10 +16,10 @@
 // resolver with search domains could expand into an internal name
 // the URL never spelled.
 //
-// allowUnderscore is for operator-configured destinations (proxy /
-// PO provider), where a local name like "my_proxy" can legitimately
-// resolve; stream URLs handed to clients stay strict DNS.
-const net = require('net');
+// allowUnderscore is for the operator-configured proxy, where a
+// local name like "my_proxy" can legitimately resolve; stream
+// URLs handed to clients stay strict DNS.
+const net = require('node:net');
 
 // Strip the brackets of an IPv6 literal spelling; any other
 // host passes through unchanged.

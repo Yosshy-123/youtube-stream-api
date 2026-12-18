@@ -65,9 +65,9 @@ jobs:
       # what "check" or "test" means and pass its own gate.
       - run: node scripts/check-syntax.js
       - if: matrix.coverage
-        run: node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
+        run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
       - if: "!matrix.coverage"
-        run: node --test
+        run: node --test --test-timeout=60000
 
   coverage:
     name: coverage
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
+      - run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
 
   # One stable check name standing for the whole matrix plus the
   # coverage gate, so branch protection can require all of it
@@ -158,9 +158,13 @@ jobs:
           # for the API call — and only it can be stopped by
           # the call failing. Renames list both paths, so
           # moving a source file under .github/ does not count
-          # as a workflow-only change. The API caps the list at
-          # 3000 files; a list that long gets a sentinel that
-          # closes the exemption instead of hiding its tail.
+          # as a workflow-only change. The API returns at most
+          # 3000 files, and renames make the line count run
+          # ahead of the file count, so 3000 lines is a
+          # conservative threshold: at or past it the list may
+          # be truncated (or merely rename-inflated), and a
+          # sentinel closes the exemption instead of trusting
+          # a tail that may not be there.
           : > "$RUNNER_TEMP/changed-files.txt"
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
@@ -173,11 +177,10 @@ jobs:
       - name: Compare package.json version with the base branch
         env:
           AUTHOR: ${{ github.event.pull_request.user.login }}
-          SENDER: ${{ github.event.sender.login }}
         run: |
           node "$RUNNER_TEMP/check-version-bump.js" \
             "$RUNNER_TEMP/base-package.json" package.json \
-            "$AUTHOR" "$SENDER" "$RUNNER_TEMP/changed-files.txt"
+            "$AUTHOR" "$RUNNER_TEMP/changed-files.txt"
 
   # Releases are cut from this workflow, after the full matrix
   # and the coverage gate pass on main, so a platform-specific
@@ -189,6 +192,13 @@ jobs:
   # recovered without waiting for the next push; the script
   # scans the whole version history, so any of these runs
   # creates whatever releases are missing.
+  #
+  # This job deliberately does not wait for CodeQL: that is a
+  # separate workflow, and the merge itself is already gated
+  # by the pull request's required checks (CodeQL included),
+  # so code reaching main has passed it. Waiting here would
+  # only couple release recovery (dispatch/schedule) to a
+  # workflow whose verdict cannot change what merged.
   release:
     name: release
     needs: [test, coverage]

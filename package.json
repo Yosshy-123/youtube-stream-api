@@ -1,8 +1,8 @@
 {
   "name": "youtube-stream-api",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
-  "description": "Speed-first API: video ID in, googlevideo stream URLs out (JSON)",
+  "description": "Speed-first API: video ID in, adaptive stream URLs out (JSON)",
   "main": "server.js",
   "type": "commonjs",
   "license": "AGPL-3.0-only",
@@ -28,8 +28,8 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test",
-    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5",
+    "test": "node --test --test-timeout=60000",
+    "test:coverage": "node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5",
     "check": "node scripts/check-syntax.js"
   },
   "author": "Yosshy-123"

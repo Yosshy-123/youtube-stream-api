@@ -1,8 +1,13 @@
 'use strict';
 // Version-bump checker tests: semver parsing/precedence, the bump
 // requirement and its Dependabot exemption, and log sanitizing.
-const { test } = require('node:test');
+const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { childEnv } = require('../test-helpers/common');
 const {
   parseSemver,
   compareSemver,
@@ -52,16 +57,16 @@ test('a pull request must raise the version above the base', () => {
 
 test('only Dependabot is exempt from the version bump', () => {
   assert.equal(
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'dependabot[bot]').ok,
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', ['.github/workflows/ci.yml']).ok,
     true
   );
-  // A human pushing onto the Dependabot branch, or reopening the
-  // pull request, loses the exemption.
+  // Without a changed-file list there is no exemption, and no
+  // other author gets one.
+  assert.equal(checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]').ok, false);
   assert.equal(
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer').ok,
+    checkVersionBump('1.1.0', '1.1.0', 'github-actions[bot]', ['.github/workflows/ci.yml']).ok,
     false
   );
-  assert.equal(checkVersionBump('1.1.0', '1.1.0', 'github-actions[bot]').ok, false);
   assert.equal(checkVersionBump('1.1.0', '1.1.0', undefined).ok, false);
 });
 
@@ -127,11 +132,7 @@ test('unverified strings cannot inject a workflow command into the log', () => {
   assert.equal(sanitizeForLog('plain\ttext'), 'plain text');
   // End to end: the CLI prints the hostile head version escaped,
   // on one line, and still fails the check.
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-hostile-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-hostile-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -140,6 +141,8 @@ test('unverified strings cannot inject a workflow command into the log', () => {
     const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
     const result = spawnSync(process.execPath, [script, base, head, 'someone'], {
       encoding: 'utf8',
+      env: childEnv(),
+      timeout: 10_000,
     });
     assert.equal(result.status, 1);
     assert.ok(!/^::/m.test(result.stdout + result.stderr), result.stdout + result.stderr);
@@ -149,10 +152,10 @@ test('unverified strings cannot inject a workflow command into the log', () => {
   }
 });
 
-test('Dependabot exemption survives a maintainer branch update only for workflow-only changes', () => {
+test('Dependabot exemption holds only for workflow-only changes', () => {
   const workflowsOnly = ['.github/workflows/ci.yml'];
   assert.equal(
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer', workflowsOnly).ok,
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', workflowsOnly).ok,
     true
   );
   assert.equal(
@@ -160,32 +163,27 @@ test('Dependabot exemption survives a maintainer branch update only for workflow
       '1.1.0',
       '1.1.0',
       'dependabot[bot]',
-      'maintainer',
       [...workflowsOnly, 'src/app.js']
     ).ok,
     false
   );
   assert.equal(
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer', []).ok,
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', []).ok,
     false
   );
   // The exemption never covers lowering or breaking the version.
   assert.equal(
-    checkVersionBump('1.1.0', '1.0.0', 'dependabot[bot]', 'dependabot[bot]').ok,
+    checkVersionBump('1.1.0', '1.0.0', 'dependabot[bot]', workflowsOnly).ok,
     false
   );
   assert.equal(
-    checkVersionBump('1.1.0', 'oops', 'dependabot[bot]', 'dependabot[bot]').ok,
+    checkVersionBump('1.1.0', 'oops', 'dependabot[bot]', workflowsOnly).ok,
     false
   );
 });
 
 test('the CLI fails closed with a readable message on malformed input', () => {
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -194,6 +192,8 @@ test('the CLI fails closed with a readable message on malformed input', () => {
     const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
     const bad = spawnSync(process.execPath, [script, base, head, 'someone'], {
       encoding: 'utf8',
+      env: childEnv(),
+      timeout: 10_000,
     });
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /version check failed/);
@@ -202,6 +202,8 @@ test('the CLI fails closed with a readable message on malformed input', () => {
     fs.writeFileSync(head, '{"version":"1.2.0"}');
     const good = spawnSync(process.execPath, [script, base, head, 'someone'], {
       encoding: 'utf8',
+      env: childEnv(),
+      timeout: 10_000,
     });
     assert.equal(good.status, 0);
     assert.match(good.stdout, /version raised/);
@@ -210,16 +212,16 @@ test('the CLI fails closed with a readable message on malformed input', () => {
   }
 });
 
-test('a Dependabot sender does not exempt changes outside .github/', () => {
+test('changes outside .github/ close the Dependabot exemption', () => {
   assert.equal(
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'dependabot[bot]', [
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', [
       '.github/workflows/ci.yml',
       'src/app.js',
     ]).ok,
     false
   );
   assert.equal(
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'dependabot[bot]', [
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', [
       '.github/workflows/ci.yml',
     ]).ok,
     true
@@ -228,7 +230,7 @@ test('a Dependabot sender does not exempt changes outside .github/', () => {
 
 test('changed paths are normalized before the .github/ exemption is judged', () => {
   const exempt = (files) =>
-    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', 'maintainer', files).ok;
+    checkVersionBump('1.1.0', '1.1.0', 'dependabot[bot]', files).ok;
   assert.equal(exempt(['.github/workflows/ci.yml']), true);
   assert.equal(exempt(['./.github/workflows/ci.yml']), true);
   assert.equal(exempt(['.github//workflows/ci.yml']), true);
@@ -247,11 +249,7 @@ test('changed paths are normalized before the .github/ exemption is judged', () 
 });
 
 test('the CLI tolerates a UTF-8 BOM in package.json and the changed-file list', () => {
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-bom-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-bom-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -262,8 +260,8 @@ test('the CLI tolerates a UTF-8 BOM in package.json and the changed-file list', 
     const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
     const result = spawnSync(
       process.execPath,
-      [script, base, head, 'dependabot[bot]', 'maintainer', changed],
-      { encoding: 'utf8' }
+      [script, base, head, 'dependabot[bot]', changed],
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
     );
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Dependabot/);
@@ -280,15 +278,10 @@ test('stripBom drops exactly one leading BOM', () => {
 });
 
 test('an empty changed-files argument is not an absent one', () => {
-  // Absent: a Dependabot author and sender are exempt. Given as
+  // Absent: no exemption, so the version must rise. Given as
   // an empty string (an unset shell variable, say): it names no
-  // file, and the CLI fails closed instead of taking the
-  // sender fallback the caller did not ask for.
-  const { spawnSync } = require('child_process');
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'version-check-empty-arg-'));
+  // file, and the CLI fails closed.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-empty-arg-'));
   try {
     const base = path.join(dir, 'base.json');
     const head = path.join(dir, 'head.json');
@@ -297,18 +290,40 @@ test('an empty changed-files argument is not an absent one', () => {
     const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
     const absent = spawnSync(
       process.execPath,
-      [script, base, head, 'dependabot[bot]', 'dependabot[bot]'],
-      { encoding: 'utf8' }
+      [script, base, head, 'dependabot[bot]'],
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
     );
-    assert.equal(absent.status, 0, absent.stderr);
+    assert.equal(absent.status, 1);
+    assert.match(absent.stdout, /must be raised/);
     const empty = spawnSync(
       process.execPath,
-      [script, base, head, 'dependabot[bot]', 'dependabot[bot]', ''],
-      { encoding: 'utf8' }
+      [script, base, head, 'dependabot[bot]', ''],
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
     );
     assert.equal(empty.status, 1);
     assert.match(empty.stderr, /version check failed/);
     assert.doesNotMatch(empty.stdout, /not required/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an extra CLI argument fails instead of being ignored', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-version-bump-extra-arg-'));
+  try {
+    const base = path.join(dir, 'base.json');
+    const head = path.join(dir, 'head.json');
+    fs.writeFileSync(base, '{"version":"1.1.0"}');
+    fs.writeFileSync(head, '{"version":"1.2.0"}');
+    const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
+    const result = spawnSync(
+      process.execPath,
+      [script, base, head, 'someone', 'changed.txt', 'extra'],
+      { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /usage: node scripts\/check-version-bump\.js/);
+    assert.doesNotMatch(result.stdout, /version raised/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

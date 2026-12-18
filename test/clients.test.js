@@ -40,7 +40,7 @@ test('client definitions are pinned to their exact values', () => {
         gl: 'US',
       },
     },
-    producer: {
+    ios_producer: {
       clientIdHeader: '92',
       context: {
         clientName: 'IOS_PRODUCER',
@@ -54,7 +54,7 @@ test('client definitions are pinned to their exact values', () => {
         gl: 'US',
       },
     },
-    vr: {
+    android_vr: {
       clientIdHeader: '28',
       context: {
         clientName: 'ANDROID_VR',

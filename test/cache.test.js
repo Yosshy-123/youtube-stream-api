@@ -1,10 +1,11 @@
 'use strict';
-// TTL cache tests: expiry, least-recently-used eviction under the
-// entry-count and byte budgets (overflow evicts the oldest entries
-// only, expired ones first), and invalid bounds failing closed.
+// TTL cache tests: expiry and least-recently-used eviction under
+// the entry-count and byte budgets (overflow evicts the oldest
+// entries only, expired ones first).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { waitFor } = require('../test-helpers/common');
 const { createTtlCache } = require('../src/cache');
 
 const get = (cache, key) => cache.getEntry(key)?.value;
@@ -13,10 +14,7 @@ const get = (cache, key) => cache.getEntry(key)?.value;
 // the expiry set() reported -- condition polling, not a fixed
 // sleep that must land inside a window between two expiries.
 const waitPastExpiry = async (stored) => {
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < stored.expiresAt && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  await waitFor(() => Date.now() >= stored.expiresAt, 'the stored entry to expire');
   assert.ok(Date.now() >= stored.expiresAt, 'entry expiry reached');
 };
 
@@ -24,10 +22,7 @@ test('set/getEntry round-trip and TTL expiry', async () => {
   const cache = createTtlCache({ ttlMs: 20, maxEntries: 10 });
   cache.set('a', 1);
   assert.equal(get(cache, 'a'), 1);
-  const deadline = Date.now() + 10_000;
-  while (get(cache, 'a') !== undefined && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  await waitFor(() => get(cache, 'a') === undefined, 'the entry to expire');
   assert.equal(get(cache, 'a'), undefined);
 });
 
@@ -52,7 +47,7 @@ test('a lookup refreshes recency: the untouched entry is evicted first', () => {
   assert.equal(get(cache, 'a'), 1);
   assert.equal(get(cache, 'b'), undefined);
   assert.equal(get(cache, 'c'), 3);
-  cache.delete('c'); // explicit invalidation (service evicts empty answers this way)
+  cache.delete('c'); // explicit invalidation
   assert.equal(get(cache, 'c'), undefined);
   cache.delete('c'); // deleting an absent key is a no-op, not an error
 });
@@ -79,10 +74,7 @@ test('a per-entry TTL can only shorten the cache TTL; getEntry reports store tim
   assert.equal(entry.value, 3);
   assert.ok(entry.at >= before && entry.at <= Date.now());
   assert.equal(cache.getEntry('missing'), undefined);
-  const deadline = Date.now() + 10_000;
-  while (get(cache, 'short') !== undefined && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  await waitFor(() => get(cache, 'short') === undefined, 'the short entry to expire');
   assert.equal(get(cache, 'short'), undefined, 'short per-entry TTL expires first');
   assert.equal(get(cache, 'long'), 2);
   assert.equal(get(cache, 'plain'), 3);
@@ -173,26 +165,6 @@ test('normal-sized entries are unaffected by the production byte budget', () => 
   for (let i = 0; i < 1_000; i++) cache.set(`k${i}`, normal);
   assert.equal(get(cache, 'k0'), normal, 'the count cap binds first at normal sizes');
   assert.equal(get(cache, 'k999'), normal);
-});
-
-test('invalid cache bounds fail closed instead of storing forever', () => {
-  // A NaN TTL: the entry expires at once, never immortal.
-  const nanTtl = createTtlCache({ ttlMs: NaN, maxEntries: 10 });
-  const stored = nanTtl.set('a', 1);
-  assert.equal(stored.expiresAt, stored.at);
-  assert.equal(get(nanTtl, 'a'), undefined);
-  // A NaN entry cap stores nothing; a NaN byte budget likewise.
-  const nanEntries = createTtlCache({ ttlMs: 60_000, maxEntries: NaN });
-  nanEntries.set('a', 1);
-  assert.equal(get(nanEntries, 'a'), undefined);
-  const nanBytes = createTtlCache({ ttlMs: 60_000, maxEntries: 10, maxBytes: NaN });
-  nanBytes.set('a', 1);
-  assert.equal(get(nanBytes, 'a'), undefined);
-  // A non-finite store time is judged as now, not as immortal.
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 10 });
-  const at = cache.set('a', 1, { at: NaN });
-  assert.ok(Number.isFinite(at.at) && at.expiresAt > at.at);
-  assert.equal(get(cache, 'a'), 1);
 });
 
 test('a value wider than the estimate node cap is over-budget by length alone', () => {

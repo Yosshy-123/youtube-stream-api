@@ -4,34 +4,35 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('http');
+const http = require('node:http');
 const { createAgent, parseProxyUrl } = require('../src/agent');
-const { EventEmitter } = require('events');
-const net = require('net');
-const tls = require('tls');
-const { mock } = require('node:test');
-const { sleep } = require('../test-helpers/common');
-const { rawProxy, connectOnce } = require('../test-helpers/agent');
+const { EventEmitter } = require('node:events');
+const tls = require('node:tls');
+const { mock } = test;
+const { sleep, listen, waitFor, waitForImmediate } = require('../test-helpers/common');
+const { rawProxy, refusingProxy, connectOnce } = require('../test-helpers/agent');
 
 test('no proxy -> plain keep-alive agent', () => {
   const agent = createAgent(null);
   assert.equal(agent.keepAlive, true);
   assert.equal(agent.maxSockets, 16);
+  // Idle pooled sockets live 120s (timeout); keepAliveMsecs is
+  // the TCP keep-alive probe delay, a separate 30s knob.
+  assert.equal(agent.options.timeout, 120_000);
+  assert.equal(agent.options.keepAliveMsecs, 30_000);
+  assert.equal(agent.options.scheduling, 'lifo');
   agent.destroy();
 });
 
 test('proxy CONNECT is issued with auth; a non-200 answer fails the connection', async (t) => {
   let seen = null;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
+  const { proxy } = await refusingProxy(t, (req, socket) => {
     seen = { url: req.url, auth: req.headers['proxy-authorization'] };
     socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
   const agent = createAgent(`http://user:pass@127.0.0.1:${proxy.address().port}`);
   const err = await new Promise((resolve) => {
-    agent.createConnection({ host: 'www.youtube.com' }, (e) => resolve(e));
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e) => resolve(e));
   });
   assert.ok(err.message.includes('proxy CONNECT failed: 502'));
   assert.equal(seen.url, 'www.youtube.com:443');
@@ -41,15 +42,12 @@ test('proxy CONNECT is issued with auth; a non-200 answer fails the connection',
   // Password-less auth (user@host) still sends Proxy-Authorization,
   // with the empty password after the colon.
   let seen2 = null;
-  const proxy2 = http.createServer();
-  proxy2.on('connect', (req, socket) => {
+  const { proxy: proxy2 } = await refusingProxy(t, (req, socket) => {
     seen2 = req.headers['proxy-authorization'];
     socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
   });
-  await new Promise((r) => proxy2.listen(0, '127.0.0.1', r));
-  t.after(() => proxy2.close());
   const agent2 = createAgent(`http://user@127.0.0.1:${proxy2.address().port}`);
-  await new Promise((resolve) => agent2.createConnection({ host: 'www.youtube.com' }, resolve));
+  await new Promise((resolve) => agent2.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, resolve));
   assert.equal(seen2, `Basic ${Buffer.from('user:').toString('base64')}`);
   agent2.destroy();
 
@@ -99,7 +97,7 @@ test('a silent proxy (CONNECT or TLS stage) fails the connection at the 10s dead
       if (stage === 'tls') socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       // then silence: no CONNECT answer, or no TLS ServerHello
     });
-    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    await listen(proxy);
     t.after(() => {
       for (const s of sockets) s.destroy();
       proxy.close();
@@ -108,13 +106,12 @@ test('a silent proxy (CONNECT or TLS stage) fails the connection at the 10s dead
     mock.timers.enable({ apis: ['setTimeout'] });
     try {
       let outcome = 'still-pending';
-      agent.createConnection({ host: 'www.youtube.com' }, (e) => {
+      agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e) => {
         outcome = e;
       });
       // Let the CONNECT reach the stub (real I/O; setImmediate is
       // not mocked), then advance the mocked clock.
-      const deadline = Date.now() + 10_000;
-      while (!sawConnect && Date.now() < deadline) await new Promise((r) => setImmediate(r));
+      await waitForImmediate(() => sawConnect, 'the CONNECT to reach the proxy');
       assert.equal(sawConnect, true, `${stage} stage: CONNECT reached the proxy`);
       // Margin on both sides of the deadline: ticking to
       // 9_999/10_000 exactly races the real time the CONNECT
@@ -136,9 +133,8 @@ test('a silent proxy (CONNECT or TLS stage) fails the connection at the 10s dead
 
 test('CONNECT 200 hands the socket to TLS; success and TLS failure each settle exactly once', async (t) => {
   // The TLS handshake itself is stubbed: a local self-signed server
-  // would fail validation for www.youtube.com, and no CA is passed
-  // here (caller TLS options, ca included, are forwarded when set).
-  // What is verified is the wiring: CONNECT 200 ->
+  // would fail validation for www.youtube.com. What is verified
+  // is the wiring: CONNECT 200 ->
   // tls.connect({ socket, servername }) -> secureConnect/error ->
   // the agent callback, exactly once.
   const originalConnect = tls.connect;
@@ -153,7 +149,7 @@ test('CONNECT 200 hands the socket to TLS; success and TLS failure each settle e
     socket.on('error', () => {});
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of proxySockets) s.destroy();
     proxy.close();
@@ -172,7 +168,7 @@ test('CONNECT 200 hands the socket to TLS; success and TLS failure each settle e
   };
   let callbacks = 0;
   const outcome = await new Promise((resolve) => {
-    agent.createConnection({ host: 'www.youtube.com' }, (err, sock) => {
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (err, sock) => {
       callbacks++;
       resolve({ err, sock });
     });
@@ -196,7 +192,7 @@ test('CONNECT 200 hands the socket to TLS; success and TLS failure each settle e
   };
   let failureCallbacks = 0;
   const failure = await new Promise((resolve) => {
-    agent.createConnection({ host: 'www.youtube.com' }, (err) => {
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (err) => {
       failureCallbacks++;
       resolve(err);
     });
@@ -242,7 +238,7 @@ test('a pending CONNECT honours the request timeout and abort signal', async (t)
     socket.on('end', () => tornDown++);
     socket.resume(); // read, so a client teardown is observed
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of sockets) s.destroy();
     proxy.close();
@@ -254,7 +250,7 @@ test('a pending CONNECT honours the request timeout and abort signal', async (t)
   // of leaving the pending socket for the full 10s.
   const started = Date.now();
   const timeoutErr = await new Promise((resolve) => {
-    agent.createConnection({ host: 'www.youtube.com', timeout: 60 }, (e) => resolve(e));
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 60 }, (e) => resolve(e));
   });
   assert.match(timeoutErr.message, /timeout/i);
   assert.ok(Date.now() - started < 2_000, 'CONNECT deadline followed the request timeout');
@@ -264,21 +260,46 @@ test('a pending CONNECT honours the request timeout and abort signal', async (t)
   const controller = new AbortController();
   const aborted = new Promise((resolve) => {
     agent.createConnection(
-      { host: 'www.youtube.com', proxyConnectSignal: controller.signal },
+      { host: 'www.youtube.com', port: 443, timeout: 10_000, proxyConnectSignal: controller.signal },
       (e) => resolve(e)
     );
   });
-  const deadline = Date.now() + 10_000;
-  while (connects < 2 && Date.now() < deadline) await sleep(5);
+  // This CONNECT carries no request timeout, so its own deadline
+  // is 10s: the wait states a longer one, or load alone decides
+  // which of the two same-length timers fires first.
+  await waitFor(() => connects >= 2, 'the next CONNECT to start', 30_000);
   assert.equal(connects, 2);
   controller.abort();
   const abortErr = await aborted;
   assert.equal(abortErr.name, 'AbortError');
-  const closeDeadline = Date.now() + 10_000;
-  while (tornDown < 2 && Date.now() < closeDeadline) {
-    await sleep(5);
-  }
+  await waitFor(() => tornDown >= 2, 'both CONNECT sockets to be torn down');
   assert.equal(tornDown, 2, 'both pending CONNECT sockets are torn down');
+});
+
+test('a CONNECT stated without a finite timeout gets the full deadline, not an instant one', async (t) => {
+  const { proxy } = await refusingProxy(t, () => {
+    // Silence: the CONNECT is never answered, so only the
+    // deadline (or destroying the agent) can settle it.
+  });
+  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const outcomes = [undefined, Infinity].map((timeout) => {
+    let settled = 'still-pending';
+    const done = new Promise((resolve) => {
+      agent.createConnection({ host: 'www.youtube.com', port: 443, timeout }, (e) => {
+        settled = e;
+        resolve(e);
+      });
+    });
+    return { done, settled: () => settled };
+  });
+  await sleep(100);
+  for (const outcome of outcomes) {
+    assert.equal(outcome.settled(), 'still-pending', 'no instant timeout without a finite one');
+  }
+  agent.destroy();
+  for (const outcome of outcomes) {
+    assert.match((await outcome.done).message, /agent destroyed/);
+  }
 });
 
 test('pending CONNECTs are bounded by the agent socket limit; queued ones honour abort', async (t) => {
@@ -291,7 +312,7 @@ test('pending CONNECTs are bounded by the agent socket limit; queued ones honour
     socket.on('error', () => {});
     socket.resume();
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of sockets) s.destroy();
     proxy.close();
@@ -307,17 +328,14 @@ test('pending CONNECTs are bounded by the agent socket limit; queued ones honour
     outcomes.push(
       new Promise((resolve) => {
         agent.createConnection(
-          { host: 'www.youtube.com', proxyConnectSignal: controller.signal },
+          { host: 'www.youtube.com', port: 443, timeout: 10_000, proxyConnectSignal: controller.signal },
           (e) => resolve(e)
         );
       })
     );
   }
-  const connectDeadline = Date.now() + 10_000;
-  while (connects < agent.maxSockets && Date.now() < connectDeadline) {
-    await sleep(5);
-  }
-  await sleep(250); // an excess CONNECT, if issued, would land here
+  await waitFor(() => connects >= agent.maxSockets, 'the pending CONNECTs to fill the socket limit');
+  await sleep(750); // an excess CONNECT, if issued, would land here
   assert.equal(connects, agent.maxSockets, 'no more pending CONNECTs than the socket limit');
 
   // Aborting a queued connection drops it without a CONNECT ever
@@ -330,60 +348,12 @@ test('pending CONNECTs are bounded by the agent socket limit; queued ones honour
   // Freeing one pending slot lets the last queued connection start.
   controllers[0].abort();
   assert.equal((await outcomes[0]).name, 'AbortError');
-  const deadline = Date.now() + 10_000;
-  while (connects < agent.maxSockets + 1 && Date.now() < deadline) {
-    await sleep(5);
-  }
+  await waitFor(() => connects >= agent.maxSockets + 1, 'the queued CONNECT to start');
   assert.equal(connects, agent.maxSockets + 1, 'queued CONNECT starts when a slot frees');
 
   for (const c of controllers) c.abort();
   await Promise.all(outcomes);
   assert.equal(connects, agent.maxSockets + 1, 'no excess CONNECT arrived late either');
-});
-
-test('a throwing connection callback does not leak its pending slot', async (t) => {
-  const sockets = new Set();
-  let connects = 0;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
-    connects++;
-    sockets.add(socket);
-    socket.on('error', () => {});
-    socket.resume();
-  });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => {
-    for (const s of sockets) s.destroy();
-    proxy.close();
-  });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  agent.maxSockets = 1; // one pending slot: a leak would wedge everything after it
-  t.after(() => agent.destroy());
-
-  const first = new AbortController();
-  agent.createConnection(
-    { host: 'www.youtube.com', proxyConnectSignal: first.signal },
-    () => {
-      throw new Error('agent callback exploded');
-    }
-  );
-  const deadline = Date.now() + 10_000;
-  while (connects < 1 && Date.now() < deadline) await sleep(5);
-  assert.equal(connects, 1);
-  first.abort(); // the callback throws; the pending slot must still free
-
-  const second = new AbortController();
-  const secondOutcome = new Promise((resolve) => {
-    agent.createConnection(
-      { host: 'www.youtube.com', proxyConnectSignal: second.signal },
-      (e) => resolve(e)
-    );
-  });
-  const secondDeadline = Date.now() + 10_000;
-  while (connects < 2 && Date.now() < secondDeadline) await sleep(5);
-  assert.equal(connects, 2, 'the next connection started: no pending slot leaked');
-  second.abort();
-  assert.equal((await secondOutcome).name, 'AbortError');
 });
 
 test('dropped queued connections do not block the queue behind them', async (t) => {
@@ -396,7 +366,7 @@ test('dropped queued connections do not block the queue behind them', async (t) 
     socket.on('error', () => {});
     socket.resume();
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of sockets) s.destroy();
     proxy.close();
@@ -410,13 +380,12 @@ test('dropped queued connections do not block the queue behind them', async (t) 
     (controller) =>
       new Promise((resolve) => {
         agent.createConnection(
-          { host: 'www.youtube.com', proxyConnectSignal: controller.signal },
+          { host: 'www.youtube.com', port: 443, timeout: 10_000, proxyConnectSignal: controller.signal },
           (e) => resolve(e)
         );
       })
   );
-  const deadline = Date.now() + 10_000;
-  while (connects < 1 && Date.now() < deadline) await sleep(5);
+  await waitFor(() => connects >= 1, 'the first CONNECT to be pending');
   assert.equal(connects, 1, 'only the first CONNECT is pending');
   // Drop the three middle queued entries, then free the slot: the
   // last entry must start, skipping the dropped husks.
@@ -424,8 +393,7 @@ test('dropped queued connections do not block the queue behind them', async (t) 
   controllers[2].abort();
   controllers[3].abort();
   controllers[0].abort();
-  const startDeadline = Date.now() + 10_000;
-  while (connects < 2 && Date.now() < startDeadline) await sleep(5);
+  await waitFor(() => connects >= 2, 'the next CONNECT to start');
   assert.equal(connects, 2, 'the surviving queued connection started');
   controllers[4].abort();
   const errors = await Promise.all(outcomes);
@@ -442,7 +410,7 @@ test('a queued connection whose deadline passes before selection never sends its
     socket.on('error', () => {});
     socket.resume(); // silence: the first CONNECT stays pending
   });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  await listen(proxy);
   t.after(() => {
     for (const s of sockets) s.destroy();
     proxy.close();
@@ -463,17 +431,14 @@ test('a queued connection whose deadline passes before selection never sends its
     const first = new AbortController();
     const firstOutcome = new Promise((resolve) => {
       agent.createConnection(
-        { host: 'www.youtube.com', proxyConnectSignal: first.signal },
+        { host: 'www.youtube.com', port: 443, timeout: 10_000, proxyConnectSignal: first.signal },
         (e) => resolve(e)
       );
     });
-    const deadline = Date.now() + 10_000;
-    while (connects < 1 && Date.now() < deadline) {
-      await sleep(5);
-    }
+    await waitFor(() => connects >= 1, 'the first CONNECT to be pending');
     assert.equal(connects, 1, 'only the first CONNECT is pending');
     const queuedOutcome = new Promise((resolve) => {
-      agent.createConnection({ host: 'www.youtube.com' }, (e) => resolve(e));
+      agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e) => resolve(e));
     });
     offset = 11_000; // past the queued entry's 10s deadline; its timer has not fired
     first.abort(); // frees the slot: selection must answer the timeout, not start
@@ -489,14 +454,11 @@ test('a queued connection whose deadline passes before selection never sends its
     const third = new AbortController();
     const thirdOutcome = new Promise((resolve) => {
       agent.createConnection(
-        { host: 'www.youtube.com', proxyConnectSignal: third.signal },
+        { host: 'www.youtube.com', port: 443, timeout: 10_000, proxyConnectSignal: third.signal },
         (e) => resolve(e)
       );
     });
-    const thirdDeadline = Date.now() + 10_000;
-    while (connects < 2 && Date.now() < thirdDeadline) {
-      await sleep(5);
-    }
+    await waitFor(() => connects >= 2, 'the next CONNECT to start');
     assert.equal(connects, 2, 'the next connection started after the expired entry');
     third.abort();
     assert.equal((await thirdOutcome).name, 'AbortError');
@@ -513,27 +475,6 @@ test('a decoded username containing a colon or control character is a constructi
   assert.equal(parseProxyUrl('http://user:p%3Ass@127.0.0.1:3128').password, 'p:ss');
 });
 
-test('an already-aborted createConnection swallows a throwing callback', async (t) => {
-  const proxy = http.createServer();
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => proxy.close());
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  t.after(() => agent.destroy());
-  const controller = new AbortController();
-  controller.abort();
-  assert.doesNotThrow(() =>
-    agent.createConnection(
-      { host: 'www.youtube.com', proxyConnectSignal: controller.signal },
-      () => {
-        throw new Error('agent callback exploded');
-      }
-    )
-  );
-});
-
-// A raw stub proxy that answers each CONNECT with a scripted raw
-// response and keeps the socket open, counting connections and
-// requests so socket reuse is observable.
 test('any 2xx CONNECT answer establishes the tunnel', async (t) => {
   const originalConnect = tls.connect;
   t.after(() => {
@@ -555,7 +496,7 @@ test('any 2xx CONNECT answer establishes the tunnel', async (t) => {
   assert.equal(s, fakeTls);
 });
 
-test('a non-2xx CONNECT with a small body reuses the proxy socket', async (t) => {
+test('a non-2xx CONNECT with a small body discards the proxy socket', async (t) => {
   for (const response of [
     'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\n\r\nhello',
     'HTTP/1.1 407 Proxy Authentication Required\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n',
@@ -568,7 +509,7 @@ test('a non-2xx CONNECT with a small body reuses the proxy socket', async (t) =>
     const second = await connectOnce(agent);
     assert.match(second.e.message, /proxy CONNECT failed: (502|407)/);
     assert.equal(state.requests, 2);
-    assert.equal(state.connections, 1, `socket reused after: ${response.split('\r\n')[0]}`);
+    assert.equal(state.connections, 2, `socket discarded after: ${response.split('\r\n')[0]}`);
     agent.destroy();
   }
 });

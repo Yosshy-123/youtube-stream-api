@@ -4,6 +4,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { waitFor, raceTimeout } = require('../test-helpers/common');
 const { limitConcurrency } = require('../src/limit');
 
 test('never exceeds the cap, runs everything, preserves results', async () => {
@@ -48,13 +49,14 @@ test('a queued job whose signal aborts before it runs is discarded, never execut
   controller.abort();
   release();
   assert.equal(await first, 'first');
-  const outcome = await Promise.race([
+  const outcome = await raceTimeout(
     queued.then(
       () => 'resolved',
       (e) => e
     ),
-    new Promise((r) => setTimeout(() => r('still-pending'), 1_000)),
-  ]);
+    1_000,
+    'still-pending'
+  );
   assert.ok(outcome instanceof Error, `aborted queued job must reject, got ${outcome}`);
   assert.equal(outcome.name, 'AbortError');
   assert.deepEqual(calls, ['first']); // the queued job never ran
@@ -213,10 +215,7 @@ test('the starvation count resets when the waiting normal job cancels', async ()
   release1();
   // Wait until the fourth priority job is running (the count is
   // at four), then cancel the normal job it was jumping.
-  const deadline = Date.now() + 10_000;
-  while (!calls.includes('priority-4') && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1));
-  }
+  await waitFor(() => calls.includes('priority-4'), 'the priority job to run');
   assert.ok(calls.includes('priority-4'));
   controller.abort();
   releaseP4();

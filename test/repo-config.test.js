@@ -4,10 +4,10 @@
 // notes, the documentation's links and stated constants, plus
 // the maxHeaderSize pin in the upstream fetches. A casual edit
 // must not quietly drop what automation relies on.
-const { test } = require('node:test');
+const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -31,6 +31,18 @@ test('package.json is private and carries no dependencies at all', () => {
   // out of date, and main names the real entry point.
   assert.equal(pkg.files, undefined);
   assert.equal(pkg.main, 'server.js');
+  // No workspaces: a workspace root would let a nested
+  // package.json carry the dependencies this test forbids here.
+  assert.equal(pkg.workspaces, undefined);
+  // The stated Node floor is pinned: lowering it would promise
+  // a runtime the code and gates are not checked on.
+  assert.deepEqual(pkg.engines, { node: '>=22' });
+  // The description names what the API returns without pinning
+  // it to one upstream host spelling.
+  assert.equal(
+    pkg.description,
+    'Speed-first API: video ID in, adaptive stream URLs out (JSON)'
+  );
   for (const field of [
     'dependencies',
     'devDependencies',
@@ -49,28 +61,44 @@ test('.gitignore covers environment files, logs and generated artifacts', () => 
     '.env*',
     '*.log',
     'node_modules/',
-    'coverage/',
     '*.tgz',
-    'lcov.info',
-    '.nyc_output/',
     '.DS_Store',
     'Thumbs.db',
   ]) {
     assert.ok(lines.includes(entry), `.gitignore must ignore ${entry}`);
   }
-  // The one negation re-includes the example file only. Any
-  // other negation (say !.env) would quietly un-ignore a file
-  // the entries above exist to keep out.
+  // No negation at all: one (say !.env) would quietly un-ignore
+  // a file the entries above exist to keep out, and no example
+  // env file exists to re-include.
   assert.deepEqual(
     lines.filter((line) => line.startsWith('!')),
-    ['!.env.example'],
-    '.gitignore negations must be exactly !.env.example'
+    [],
+    '.gitignore must carry no negations'
   );
+  // No coverage-output entries either: nothing here generates
+  // them (the coverage gate reports to the terminal only), so
+  // they would be dead lines implying a tool that is not used.
+  for (const dead of ['coverage/', '.nyc_output/', 'lcov.info']) {
+    assert.ok(!lines.includes(dead), `.gitignore must not carry dead entry ${dead}`);
+  }
 });
 
 test('release notes exclude Dependabot pull requests', () => {
   const release = read('.github/release.yml');
-  assert.match(release, /exclude:\s*\n\s+authors:\s*\n\s+- dependabot\[bot\]/);
+  // The exclude block is exactly the Dependabot author: an
+  // added labels exclusion there would silently drop labelled
+  // pull requests from the notes altogether.
+  assert.ok(
+    release.includes(
+      '  exclude:\n    authors:\n      - dependabot[bot]\n  categories:'
+    ),
+    'release.yml exclude block must be the Dependabot author only'
+  );
+  assert.equal(
+    (release.match(/^\s+["']?labels["']?:/gm) || []).length,
+    3,
+    'labels appear only on the three categories'
+  );
 });
 
 test('release notes categories and their labels are pinned exactly', () => {
@@ -110,8 +138,18 @@ test('the version job fails closed and keeps the token out of the checker step',
   // the checker step that follows must not receive it.
   assert.equal(ci.split('GH_TOKEN:').length - 1, 2);
   const version = block(ci, '  ', 'version');
-  const checkerStep = version.slice(version.indexOf('Compare package.json version'));
+  // Located by what the step runs, not by its name: renaming
+  // the step must not make this guard slice from -1 and pass
+  // on the file's last character.
+  const steps = version.split(/^ {6}- /m).slice(1);
+  const checkerStep = steps.find((step) => step.includes('node "$RUNNER_TEMP/check-version-bump.js"'));
+  assert.ok(checkerStep, 'version job must run the extracted base-branch checker');
   assert.doesNotMatch(checkerStep, /GH_TOKEN/);
+  const fetchStep = steps.find((step) =>
+    step.includes('git show FETCH_HEAD:scripts/check-version-bump.js')
+  );
+  assert.ok(fetchStep, 'version job must extract the checker from the base branch');
+  assert.match(fetchStep, /GH_TOKEN: \$\{\{ github\.token \}\}/);
 });
 
 test('the release job runs on push, dispatch and schedule, serialized', () => {
@@ -194,6 +232,13 @@ test('dependabot updates actions weekly, codeql-action grouped whole and first',
   // No ignore list: an ignored action stops receiving updates
   // silently, pin and all, while every check stays green.
   assert.doesNotMatch(dependabot, /^\s+ignore:/m, 'dependabot must not ignore any update');
+  // Nor exclude patterns inside a group: an excluded action
+  // stops moving with its group, pin and all.
+  assert.doesNotMatch(
+    dependabot,
+    /^\s+["']?exclude-patterns["']?:/m,
+    'dependabot must not exclude patterns from a group'
+  );
   // codeql-action's init and analyze move together, major bumps
   // included, so their group is defined before the catch-all
   // actions group (which excludes majors): defined after it, or
@@ -272,14 +317,18 @@ test('package.json scripts are pinned exactly, and CI runs node directly', () =>
   // request could otherwise redefine to pass itself.
   assert.deepEqual(pkg.scripts, {
     start: 'node server.js',
-    test: 'node --test',
+    // --test-timeout bounds every test at a minute (supported
+    // since Node 20.11/21.2, so every matrix Node has it): a
+    // hung test fails as itself instead of eating the job's
+    // whole timeout.
+    test: 'node --test --test-timeout=60000',
     'test:coverage':
-      'node --test --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5',
+      'node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5',
     check: 'node scripts/check-syntax.js',
   });
   const ci = read('.github/workflows/ci.yml');
   assert.match(ci, /^ {6}- run: node scripts\/check-syntax\.js$/m);
-  assert.equal(ci.split('run: node --test\n').length - 1, 1);
+  assert.equal(ci.split(`run: ${pkg.scripts.test}\n`).length - 1, 1);
   // The coverage command runs in the coverage job and on the
   // newest-Node matrix leg, spelled identically both times.
   assert.equal(ci.split(`run: ${pkg.scripts['test:coverage']}`).length - 1, 2);
@@ -292,6 +341,10 @@ test('package.json scripts are pinned exactly, and CI runs node directly', () =>
   assert.match(ci, /^ {10}- os: ubuntu-latest\n {12}node: 26\n {12}coverage: true$/m);
   assert.equal(ci.split('coverage: true').length - 1, 1);
   assert.match(ci, /^ {6}- if: matrix\.coverage$/m);
+  // The release job's not waiting for CodeQL is deliberate
+  // (the PR's required checks gate the merge); the comment
+  // stating that intent stays with the job.
+  assert.match(ci, /deliberately does not wait for CodeQL/);
   assert.match(ci, /^ {6}- if: "!matrix\.coverage"$/m);
   // The development docs state the same thresholds the script
   // enforces; a gate raised in one place only would leave the
@@ -473,12 +526,12 @@ test('the base-branch checker is one self-contained file', () => {
   // request adding one would break its own gate in a way no
   // local test run (where the sibling exists) would show. The
   // shared helpers therefore live in that file, and its only
-  // require is the fs builtin.
+  // require is the node:fs builtin.
   const checker = read('scripts/check-version-bump.js');
   const requires = [...checker.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)].map(
     (match) => match[1]
   );
-  assert.deepEqual(requires, ['fs']);
+  assert.deepEqual(requires, ['node:fs']);
   // A computed require would evade the list above.
   assert.equal((checker.match(/require\(/g) || []).length, 1);
 });
@@ -495,13 +548,8 @@ test('package.json and the base checker are regular files, not symlinks', () => 
   }
 });
 
-test('the test floor and the syntax-check timeout are pinned', () => {
-  // The floor is a wholesale-deletion tripwire just under the
-  // real suite; lowering it is a deliberate edit, and this pin
-  // makes that edit show up in two places instead of one.
+test('the syntax-check timeout is pinned', () => {
   const checker = read('scripts/check-syntax.js');
-  assert.match(checker, /^const MIN_TEST_FILES = 20;$/m);
-  assert.match(checker, /^const MIN_TESTS = 450;$/m);
   assert.match(checker, /timeout: CHECK_FILE_TIMEOUT_MS/);
 });
 
@@ -611,4 +659,324 @@ test('documentation links and anchors resolve, and key constants stay documented
   ]) {
     assert.ok(read(rel).includes(phrase), `${rel} must state ${phrase}`);
   }
+});
+
+test('the gate job body actually requires both needed jobs to have succeeded', () => {
+  const gate = block(read('.github/workflows/ci.yml'), '  ', 'gate');
+  // The name and needs are pinned elsewhere; the run body is
+  // the verdict itself, so its exact lines are pinned too: a
+  // body that merely echoes would report success for a failed
+  // matrix under the required check's name.
+  assert.ok(
+    gate.includes(
+      [
+        '        env:',
+        '          TEST_RESULT: ${{ needs.test.result }}',
+        '          COVERAGE_RESULT: ${{ needs.coverage.result }}',
+        '        run: |',
+        '          echo "test matrix: $TEST_RESULT"',
+        '          echo "coverage: $COVERAGE_RESULT"',
+        '          test "$TEST_RESULT" = "success" && test "$COVERAGE_RESULT" = "success"',
+        '',
+      ].join('\n')
+    ),
+    'gate run body must test both needs results for success'
+  );
+  assert.equal((gate.match(/run:/g) || []).length, 1, 'gate has exactly one run step');
+});
+
+test('the CodeQL init and analyze steps are pinned with their queries', () => {
+  const codeql = read('.github/workflows/codeql.yml');
+  const analyze = block(codeql, '  ', 'analyze');
+  const init = analyze.match(
+    /^ {6}- uses: github\/codeql-action\/init@([0-9a-f]{40}) # \S+\n {8}with:\n {10}languages: javascript-typescript\n {10}queries: security-extended$/m
+  );
+  assert.ok(init, 'CodeQL init step must pin languages and security-extended queries');
+  const analyzeStep = analyze.match(
+    /^ {6}- uses: github\/codeql-action\/analyze@([0-9a-f]{40}) # \S+$/m
+  );
+  assert.ok(analyzeStep, 'CodeQL analyze step must exist');
+  assert.equal(analyzeStep[1], init[1], 'init and analyze move at the same pin');
+  assert.ok(
+    analyze.indexOf('codeql-action/init@') < analyze.indexOf('codeql-action/analyze@'),
+    'init runs before analyze'
+  );
+  assert.equal((codeql.match(/codeql-action\/init@/g) || []).length, 1);
+  assert.equal((codeql.match(/codeql-action\/analyze@/g) || []).length, 1);
+  assert.equal((codeql.match(/queries:/g) || []).length, 1, 'exactly one queries setting');
+  assert.equal((codeql.match(/languages:/g) || []).length, 1, 'exactly one languages setting');
+});
+
+test('the release and version jobs run their scripts by the pinned lines', () => {
+  const ci = read('.github/workflows/ci.yml');
+  const release = block(ci, '  ', 'release');
+  assert.match(release, /^ {8}run: node scripts\/create-releases\.js$/m);
+  assert.equal(
+    (ci.match(/create-releases\.js/g) || []).length,
+    1,
+    'the release script is invoked exactly once, by that line'
+  );
+  // The base-branch checker is extracted and then executed
+  // from the runner temp directory, with the base package.json
+  // first: judging with the head copy, or with the arguments
+  // swapped, must show up here.
+  const version = block(ci, '  ', 'version');
+  assert.ok(
+    version.includes(
+      'git show FETCH_HEAD:package.json > "$RUNNER_TEMP/base-package.json"'
+    ),
+    'version job extracts the base package.json'
+  );
+  assert.ok(
+    version.includes(
+      'if ! git show FETCH_HEAD:scripts/check-version-bump.js > "$RUNNER_TEMP/check-version-bump.js"; then'
+    ),
+    'version job extracts the base checker, failing closed'
+  );
+  assert.ok(
+    version.includes(
+      [
+        '          node "$RUNNER_TEMP/check-version-bump.js" \\',
+        '            "$RUNNER_TEMP/base-package.json" package.json \\',
+        '            "$AUTHOR" "$RUNNER_TEMP/changed-files.txt"',
+        '',
+      ].join('\n')
+    ),
+    'version job runs the extracted checker on base then head'
+  );
+  assert.ok(
+    version.indexOf('git show FETCH_HEAD:scripts/check-version-bump.js') <
+      version.indexOf('node "$RUNNER_TEMP/check-version-bump.js"'),
+    'extraction precedes execution'
+  );
+});
+
+test('setup-node appears once per Node job, at the pinned versions', () => {
+  const ci = read('.github/workflows/ci.yml');
+  // test (matrix), coverage, version and release each set Node
+  // up exactly once; the gate runs no Node and CodeQL sets up
+  // none. A dropped setup would silently run on the runner's
+  // preinstalled Node instead.
+  const setups = [...ci.matchAll(/^ {6}- uses: actions\/setup-node@/gm)];
+  assert.equal(setups.length, 4, 'ci.yml sets Node up in exactly four jobs');
+  assert.deepEqual(
+    [...ci.matchAll(/^ {10}node-version: (.+)$/gm)].map((m) => m[1]),
+    ['${{ matrix.node }}', '22', '22', '22'],
+    'node versions are the matrix leg, then 22 for coverage/version/release'
+  );
+  for (const job of ['test', 'coverage', 'version', 'release']) {
+    assert.equal(
+      (block(ci, '  ', job).match(/actions\/setup-node@/g) || []).length,
+      1,
+      `${job} sets Node up once`
+    );
+  }
+  assert.doesNotMatch(block(ci, '  ', 'gate'), /setup-node/);
+  assert.doesNotMatch(read('.github/workflows/codeql.yml'), /setup-node/);
+});
+
+test('runs-on is the matrix for test and ubuntu-latest everywhere else', () => {
+  const ci = read('.github/workflows/ci.yml');
+  assert.deepEqual(
+    [...ci.matchAll(/^ {4}runs-on: (.+)$/gm)].map((m) => m[1]),
+    ['${{ matrix.os }}', 'ubuntu-latest', 'ubuntu-latest', 'ubuntu-latest', 'ubuntu-latest'],
+    'ci.yml runs-on lines are pinned in job order'
+  );
+  for (const job of ['coverage', 'gate', 'version', 'release']) {
+    assert.match(block(ci, '  ', job), /^ {4}runs-on: ubuntu-latest$/m, job);
+  }
+  assert.deepEqual(
+    [...read('.github/workflows/codeql.yml').matchAll(/^ {4}runs-on: (.+)$/gm)].map(
+      (m) => m[1]
+    ),
+    ['ubuntu-latest']
+  );
+});
+
+test('push triggers only on main, in both workflows', () => {
+  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
+    const text = read(rel);
+    assert.ok(
+      text.includes('  push:\n    branches: [main]\n'),
+      `${rel} push trigger is main only`
+    );
+    assert.equal((text.match(/branches:/g) || []).length, 1, `${rel} has one branches line`);
+    assert.doesNotMatch(text, /branches-ignore|tags:|tags-ignore/, rel);
+  }
+});
+
+test('no step or job is disabled with if: false, in any spelling', () => {
+  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
+    const text = read(rel);
+    // A disabled gate keeps its name and reports skipped, which
+    // branch protection can read as satisfied: every spelling
+    // of a constant-false condition is refused.
+    assert.doesNotMatch(
+      text,
+      /^\s*-?\s*["']?if["']?\s*:\s*["']?\$\{\{\s*false\s*\}\}["']?\s*$/m,
+      rel
+    );
+    assert.doesNotMatch(text, /^\s*-?\s*["']?if["']?\s*:\s*["']?false["']?\s*$/m, rel);
+    assert.doesNotMatch(text, /^\s*-?\s*["']?if["']?\s*:\s*["']?0["']?\s*$/m, rel);
+  }
+});
+
+test('every if condition in both workflows is pinned exactly', () => {
+  // A condition added to a step (or a job) can skip the very
+  // work a required check stands for while the job still
+  // reports success: a skipped step does not fail its job, and
+  // a skipped gate is read as satisfied. The whole set of if
+  // lines is therefore pinned, step-level and job-level alike,
+  // so any new condition is a deliberate edit here too. The
+  // release job's condition is the folded scalar starting
+  // 'if: >-'; its continuation lines are pinned by the release
+  // tests above.
+  const ifLines = (rel) =>
+    read(rel)
+      .split('\n')
+      .filter((line) => /(^|[\s-{])["']?if["']?\s*:/.test(line));
+  assert.deepEqual(ifLines('.github/workflows/ci.yml'), [
+    '      - if: matrix.coverage',
+    '      - if: "!matrix.coverage"',
+    '    if: always()',
+    "    if: github.event_name == 'pull_request'",
+    '    if: >-',
+  ]);
+  assert.deepEqual(ifLines('.github/workflows/codeql.yml'), []);
+});
+
+test('every uses is a step action on one line; no reusable-workflow jobs', () => {
+  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
+    const text = read(rel);
+    const usesLines = text.match(/^.*\buses:.*$/gm) || [];
+    assert.ok(usesLines.length > 0, rel);
+    for (const line of usesLines) {
+      // The value rides on the same line as a step item: a
+      // bare "uses:" with the value on the next line, or a
+      // job-level uses (a reusable workflow call, whose steps
+      // this file would no longer describe), must not slip
+      // past the SHA pinning above.
+      assert.match(
+        line,
+        /^ {6}- uses: [\w.-]+\/[\w./-]+@[0-9a-f]{40}( # \S+)?$/,
+        `${rel}: uses must be a pinned step action: ${line.trim()}`
+      );
+    }
+    assert.doesNotMatch(text, /^\s+uses:\s*$/m, `${rel}: no next-line uses value`);
+    assert.doesNotMatch(text, /^ {4}uses:/m, `${rel}: no reusable-workflow job`);
+  }
+});
+
+test('the workflow token reaches steps only as GH_TOKEN', () => {
+  const ci = read('.github/workflows/ci.yml');
+  // Exactly two steps receive the token (the version fetch and
+  // the release creation), both under the one name the scripts
+  // read. The same token under another env name would hand it
+  // to a step the GH_TOKEN guards above do not see.
+  const tokenLines = ci.match(/^.*github\.token.*$/gm) || [];
+  assert.deepEqual(
+    tokenLines.map((line) => line.trim()),
+    ['GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: ${{ github.token }}'],
+    'github.token appears only as GH_TOKEN, twice'
+  );
+  assert.doesNotMatch(ci, /secrets\.GITHUB_TOKEN/, 'no alternate token spelling');
+  assert.doesNotMatch(
+    read('.github/workflows/codeql.yml'),
+    /github\.token|secrets\.GITHUB_TOKEN/,
+    'codeql.yml hands the token to no step'
+  );
+});
+
+test('workflow shape: triggers, timeouts and cancellation are pinned whole', () => {
+  // Each of these edits keeps every check name while quietly
+  // changing what the checks prove: an extra trigger, a matrix
+  // exclusion, a checkout of another ref, a disabled upload, a
+  // workflow-wide env or default shell, an extra run step, a
+  // dropped timeout, fail-fast cancelling sibling legs, or
+  // cancel-in-progress killing a push run mid-release.
+  const expected = {
+    '.github/workflows/ci.yml': {
+      timeouts: ['10', '10', '5', '5', '10'],
+      cancel: ["${{ github.event_name == 'pull_request' }}", 'false'],
+      failFast: ['false'],
+      runSteps: 8,
+    },
+    '.github/workflows/codeql.yml': {
+      timeouts: ['30'],
+      cancel: ["${{ github.event_name == 'pull_request' }}"],
+      failFast: [],
+      runSteps: 0,
+    },
+  };
+  for (const [rel, want] of Object.entries(expected)) {
+    const text = read(rel);
+    const onBlock = text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\npermissions:'));
+    assert.deepEqual(
+      [...onBlock.matchAll(/^ {2}["']?([\w-]+)["']?:/gm)].map((m) => m[1]),
+      ['push', 'pull_request', 'workflow_dispatch', 'schedule'],
+      `${rel} triggers are exactly the four pinned events`
+    );
+    assert.doesNotMatch(text, /^["']?env["']?:/m, `${rel} has no workflow-wide env`);
+    assert.doesNotMatch(text, /^\s+["']?defaults["']?:/m, `${rel} has no defaults block`);
+    assert.doesNotMatch(
+      text,
+      /^\s+-?\s*["']?(exclude|ref|upload)["']?\s*:/m,
+      `${rel} has no matrix exclude, checkout ref or upload switch`
+    );
+    assert.deepEqual(
+      [...text.matchAll(/^ {4}["']?timeout-minutes["']?: (\d+)$/gm)].map((m) => m[1]),
+      want.timeouts,
+      `${rel} job timeouts are pinned`
+    );
+    assert.deepEqual(
+      [...text.matchAll(/^\s+["']?cancel-in-progress["']?: (.+)$/gm)].map((m) => m[1]),
+      want.cancel,
+      `${rel} cancellation is pinned`
+    );
+    assert.deepEqual(
+      [...text.matchAll(/^\s+["']?fail-fast["']?: (.+)$/gm)].map((m) => m[1]),
+      want.failFast,
+      `${rel} fail-fast is pinned`
+    );
+    assert.equal(
+      (text.match(/^\s+-?\s*["']?run["']?\s*:/gm) || []).length,
+      want.runSteps,
+      `${rel} run steps are exactly the pinned ones`
+    );
+  }
+  // The CodeQL analyze step is the last step and carries no
+  // with: block at all, so nothing can switch its upload off.
+  const codeqlLines = read('.github/workflows/codeql.yml').trimEnd().split('\n');
+  assert.match(
+    codeqlLines[codeqlLines.length - 1],
+    /^ {6}- uses: github\/codeql-action\/analyze@[0-9a-f]{40} # \S+$/,
+    'the analyze step ends codeql.yml with no options'
+  );
+});
+
+test('test/ holds only test files, and the tree holds no .mjs or .cjs', () => {
+  // node --test executes every .js under test/, so a helper or
+  // fixture placed there would run as a test file; helpers live
+  // in test-helpers/. A .mjs/.cjs anywhere would likewise sit
+  // outside the syntax check's .js collection and the coverage
+  // gate while still being loadable code.
+  for (const entry of fs.readdirSync(path.join(root, 'test'), { withFileTypes: true })) {
+    assert.ok(
+      entry.isFile() && entry.name.endsWith('.test.js'),
+      `test/${entry.name} must be a *.test.js file`
+    );
+  }
+  const offenders = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      // The root .git and node_modules are not repository
+      // content (the syntax checker skips both at the root).
+      if (dir === root && (entry.name === '.git' || entry.name === 'node_modules')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(full);
+      else if (/\.(mjs|cjs)$/.test(entry.name)) offenders.push(path.relative(root, full));
+    }
+  };
+  walk(root);
+  assert.deepEqual(offenders, [], 'no .mjs or .cjs files in the tree');
 });
