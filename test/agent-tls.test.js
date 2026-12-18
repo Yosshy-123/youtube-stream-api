@@ -1,14 +1,13 @@
 'use strict';
-// Agent tests: TLS handoff and session tickets, pool caps and
+// Agent tests: CONNECT targets, pending-slot bounds and
 // destroy behavior.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('http');
+const http = require('node:http');
 const { createAgent } = require('../src/agent');
-const { EventEmitter } = require('events');
-const net = require('net');
-const tls = require('tls');
+const { EventEmitter } = require('node:events');
+const net = require('node:net');
 
 const { listen, waitFor } = require('../test-helpers/common');
 const { rawProxy, refusingProxy, connectOnce } = require('../test-helpers/agent');
@@ -18,13 +17,13 @@ test('an invalid CONNECT target is refused before any socket opens', async (t) =
   const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
   for (const options of [
-    { host: 'www.youtube.com\r\nInjected: 1' },
-    { host: 'www.youtube.com/path' },
-    { host: 'user@www.youtube.com' },
-    { host: '' },
-    { host: 'www.youtube.com', port: 0 },
-    { host: 'www.youtube.com', port: 65_536 },
-    { host: 'www.youtube.com', port: 'https' },
+    { host: 'www.youtube.com\r\nInjected: 1', port: 443, timeout: 10_000 },
+    { host: 'www.youtube.com/path', port: 443, timeout: 10_000 },
+    { host: 'user@www.youtube.com', port: 443, timeout: 10_000 },
+    { host: '', port: 443, timeout: 10_000 },
+    { host: 'www.youtube.com', port: 0, timeout: 10_000 },
+    { host: 'www.youtube.com', port: 65_536, timeout: 10_000 },
+    { host: 'www.youtube.com', port: 'https', timeout: 10_000 },
   ]) {
     const err = await new Promise((resolve) => {
       agent.createConnection(options, (e) => resolve(e));
@@ -55,7 +54,7 @@ test('destroy cancels queued and pending CONNECTs and refuses new ones', async (
   for (let i = 0; i < 20; i++) {
     outcomes.push(
       new Promise((resolve) => {
-        agent.createConnection({ host: 'www.youtube.com' }, (err) => resolve(err));
+        agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (err) => resolve(err));
       })
     );
   }
@@ -67,7 +66,7 @@ test('destroy cancels queued and pending CONNECTs and refuses new ones', async (
     assert.ok(err.message.includes('agent destroyed'));
   }
   const after = await new Promise((resolve) => {
-    agent.createConnection({ host: 'www.youtube.com' }, (e) => resolve(e));
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e) => resolve(e));
   });
   assert.ok(after.message.includes('agent destroyed'));
 });
@@ -101,7 +100,7 @@ test('dropped queued husks are compacted without losing live entries', async (t)
     (controller) =>
       new Promise((resolve) => {
         agent.createConnection(
-          { host: 'www.youtube.com', proxyConnectSignal: controller.signal },
+          { host: 'www.youtube.com', port: 443, timeout: 10_000, proxyConnectSignal: controller.signal },
           (e) => resolve(e)
         );
       })
@@ -133,8 +132,8 @@ test('a 101 CONNECT answer fails at once, not at the deadline', async (t) => {
     sockets.add(socket);
     socket.on('error', () => {});
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n');
-    // then hold the socket open: a close-delimited read would
-    // wait out the whole CONNECT deadline here.
+    // then hold the socket open: treating 101 as an interim
+    // answer would wait for a final head that never comes.
   });
   await listen(proxy);
   t.after(() => {
@@ -145,132 +144,10 @@ test('a 101 CONNECT answer fails at once, not at the deadline', async (t) => {
   t.after(() => agent.destroy());
   const started = Date.now();
   const err = await new Promise((resolve) => {
-    agent.createConnection({ host: 'www.youtube.com', timeout: 5_000 }, (e) => resolve(e));
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 5_000 }, (e) => resolve(e));
   });
   assert.ok(err.message.includes('malformed response'));
   assert.ok(Date.now() - started < 2_000, `failed promptly: ${Date.now() - started}ms`);
-});
-
-test('Transfer-Encoding without chunked delimits the CONNECT error body by close', async (t) => {
-  // Content-Length beside a non-chunked Transfer-Encoding must
-  // be ignored: the body ends at the close, and the socket is
-  // not pooled for reuse.
-  let connects = 0;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket) => {
-    connects++;
-    socket.on('error', () => {});
-    socket.end(
-      'HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello world'
-    );
-  });
-  await listen(proxy);
-  t.after(() => proxy.close());
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  t.after(() => agent.destroy());
-  for (let i = 0; i < 2; i++) {
-    const err = await new Promise((resolve) => {
-      agent.createConnection({ host: 'www.youtube.com' }, (e) => resolve(e));
-    });
-    assert.ok(err.message.includes('proxy CONNECT failed: 502'));
-  }
-  assert.equal(connects, 2, 'the close-delimited socket was not reused');
-});
-
-test('a TLS session ticket is offered on the next tunnelled connection', async (t) => {
-  const originalConnect = tls.connect;
-  t.after(() => {
-    tls.connect = originalConnect;
-  });
-  const proxy = http.createServer();
-  const proxySockets = new Set();
-  proxy.on('connect', (req, socket) => {
-    proxySockets.add(socket);
-    socket.on('error', () => {});
-    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-  });
-  await listen(proxy);
-  t.after(() => {
-    for (const s of proxySockets) s.destroy();
-    proxy.close();
-  });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  t.after(() => agent.destroy());
-
-  const ticket = Buffer.from('session-ticket');
-  const seenSessions = [];
-  tls.connect = (options) => {
-    seenSessions.push(options.session ?? null);
-    const fake = new EventEmitter();
-    fake.destroy = () => {};
-    process.nextTick(() => {
-      fake.emit('secureConnect');
-      fake.emit('session', ticket);
-    });
-    return fake;
-  };
-  const connectOnce = () =>
-    new Promise((resolve, reject) => {
-      agent.createConnection({ host: 'www.youtube.com' }, (err, sock) =>
-        err ? reject(err) : resolve(sock)
-      );
-    });
-  await connectOnce();
-  await new Promise((r) => setImmediate(r)); // let the ticket land
-  await connectOnce();
-  assert.deepEqual(seenSessions, [null, ticket]);
-});
-
-test('a TLS handshake failure drops the offered session ticket', async (t) => {
-  const originalConnect = tls.connect;
-  t.after(() => {
-    tls.connect = originalConnect;
-  });
-  const proxy = http.createServer();
-  const proxySockets = new Set();
-  proxy.on('connect', (req, socket) => {
-    proxySockets.add(socket);
-    socket.on('error', () => {});
-    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-  });
-  await listen(proxy);
-  t.after(() => {
-    for (const s of proxySockets) s.destroy();
-    proxy.close();
-  });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  t.after(() => agent.destroy());
-
-  const ticket = Buffer.from('rejected-ticket');
-  const seenSessions = [];
-  let attempt = 0;
-  tls.connect = (options) => {
-    seenSessions.push(options.session ?? null);
-    const fake = new EventEmitter();
-    fake.destroy = () => {};
-    attempt++;
-    if (attempt === 2) {
-      process.nextTick(() => fake.emit('error', new Error('handshake rejected')));
-    } else {
-      process.nextTick(() => {
-        fake.emit('secureConnect');
-        if (attempt === 1) fake.emit('session', ticket);
-      });
-    }
-    return fake;
-  };
-  const connectOnce = () =>
-    new Promise((resolve) => {
-      agent.createConnection({ host: 'www.youtube.com' }, (err, sock) =>
-        resolve({ err, sock })
-      );
-    });
-  await connectOnce();
-  await new Promise((r) => setImmediate(r));
-  const failed = await connectOnce();
-  assert.ok(failed.err.message.includes('handshake rejected'));
-  await connectOnce();
-  assert.deepEqual(seenSessions, [null, ticket, null]);
 });
 
 test('synchronous connect callbacks do not recurse through pump', () => {
@@ -302,9 +179,8 @@ test('synchronous connect callbacks do not recurse through pump', () => {
 
 test('a fresh proxy socket gets TCP_NODELAY unless noDelay: false was spelled', async () => {
   // net.connect is stubbed so the socket the agent creates can
-  // be inspected directly; the CONNECT is answered with a small
-  // error body, which also pools the socket for agent.destroy()
-  // to tear down.
+  // be inspected directly; the CONNECT is answered with a
+  // non-2xx head, which destroys the socket.
   const originalConnect = net.connect;
   const created = [];
   net.connect = () => {
@@ -329,9 +205,9 @@ test('a fresh proxy socket gets TCP_NODELAY unless noDelay: false was spelled', 
   };
   try {
     for (const [options, expected] of [
-      [{ host: 'www.youtube.com' }, [true]],
-      [{ host: 'www.youtube.com', noDelay: true }, [true]],
-      [{ host: 'www.youtube.com', noDelay: false }, []],
+      [{ host: 'www.youtube.com', port: 443 }, [true]],
+      [{ host: 'www.youtube.com', port: 443, timeout: 10_000, noDelay: true }, [true]],
+      [{ host: 'www.youtube.com', port: 443, timeout: 10_000, noDelay: false }, []],
     ]) {
       const agent = createAgent('http://127.0.0.1:8080');
       const outcome = new Promise((resolve) => {
@@ -348,144 +224,30 @@ test('a fresh proxy socket gets TCP_NODELAY unless noDelay: false was spelled', 
         expected,
         `noDelay ${options.noDelay}: setNoDelay calls`
       );
+      assert.equal(socket.destroyed, true, 'the non-2xx socket is destroyed');
       agent.destroy();
-      assert.equal(socket._poolDrop, undefined, 'detach removes the pool handler');
     }
   } finally {
     net.connect = originalConnect;
   }
 });
 
-test('the idle proxy socket pool caps at 16; the excess socket is destroyed', async (t) => {
+test('concurrent failed CONNECTs each discard their socket; the next batch opens fresh sockets', async (t) => {
   const { state, url } = await rawProxy(t, (socket) => {
     socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
   });
   const agent = createAgent(url);
   t.after(() => agent.destroy());
-  // More pending CONNECTs than the pool holds, so every failure
-  // releases its socket while the pool is already full.
+  // The pending cap is raised so all seventeen CONNECTs run at
+  // once; every failure destroys its own socket.
   agent.maxSockets = 32;
   const first = await Promise.all(Array.from({ length: 17 }, () => connectOnce(agent)));
   assert.ok(first.every(({ e }) => e.message.includes('proxy CONNECT failed: 502')));
   assert.equal(state.connections, 17);
   assert.equal(state.requests, 17);
-  // Sixteen sockets were pooled and are reused; the seventeenth
-  // was destroyed, so one fresh connection is needed again.
   const second = await Promise.all(Array.from({ length: 17 }, () => connectOnce(agent)));
   assert.ok(second.every(({ e }) => e.message.includes('proxy CONNECT failed: 502')));
   assert.equal(state.requests, 34);
-  assert.equal(state.connections, 18, 'only the destroyed excess socket is replaced');
+  assert.equal(state.connections, 34, 'no failed socket was reused');
 });
 
-test('the TLS session cache caps at 16 entries, least recently stored first out', async (t) => {
-  const originalConnect = tls.connect;
-  t.after(() => {
-    tls.connect = originalConnect;
-  });
-  const proxy = http.createServer();
-  const proxySockets = new Set();
-  proxy.on('connect', (req, socket) => {
-    proxySockets.add(socket);
-    socket.on('error', () => {});
-    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-  });
-  await listen(proxy);
-  t.after(() => {
-    for (const s of proxySockets) s.destroy();
-    proxy.close();
-  });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  t.after(() => agent.destroy());
-
-  const offered = new Map(); // host -> session offered on its latest connect
-  tls.connect = (options) => {
-    offered.set(options.host, options.session ?? null);
-    const fake = new EventEmitter();
-    fake.destroy = () => {};
-    process.nextTick(() => {
-      fake.emit('secureConnect');
-      fake.emit('session', Buffer.from(`ticket-${options.host}`));
-    });
-    return fake;
-  };
-  const connectHost = (host) =>
-    new Promise((resolve, reject) => {
-      agent.createConnection({ host }, (err, sock) => (err ? reject(err) : resolve(sock)));
-    });
-  for (let i = 0; i < 17; i++) {
-    await connectHost(`h${i}.example.com`);
-    await new Promise((r) => setImmediate(r)); // let the ticket land
-  }
-  // The seventeenth ticket evicted the first host's.
-  await connectHost('h16.example.com');
-  assert.deepEqual(offered.get('h16.example.com'), Buffer.from('ticket-h16.example.com'));
-  await connectHost('h1.example.com');
-  assert.deepEqual(
-    offered.get('h1.example.com'),
-    Buffer.from('ticket-h1.example.com'),
-    'the next-oldest ticket survived'
-  );
-  await connectHost('h0.example.com');
-  assert.equal(offered.get('h0.example.com'), null, 'the oldest ticket was evicted at the cap');
-});
-
-test('the latest TLS session ticket is kept, and a dropped one does not revive', async (t) => {
-  const originalConnect = tls.connect;
-  t.after(() => {
-    tls.connect = originalConnect;
-  });
-  const proxy = http.createServer();
-  const proxySockets = new Set();
-  proxy.on('connect', (req, socket) => {
-    proxySockets.add(socket);
-    socket.on('error', () => {});
-    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-  });
-  await listen(proxy);
-  t.after(() => {
-    for (const s of proxySockets) s.destroy();
-    proxy.close();
-  });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
-  t.after(() => agent.destroy());
-
-  const seenSessions = [];
-  const fakes = [];
-  tls.connect = (options) => {
-    seenSessions.push(options.session ?? null);
-    const fake = new EventEmitter();
-    fake.destroy = () => {};
-    fakes.push(fake);
-    process.nextTick(() => fake.emit('secureConnect'));
-    return fake;
-  };
-  const connectOnce = () =>
-    new Promise((resolve, reject) => {
-      agent.createConnection({ host: 'www.youtube.com' }, (err, sock) =>
-        err ? reject(err) : resolve(sock)
-      );
-    });
-
-  // Two tickets on one socket: the second is the one offered next.
-  await connectOnce();
-  fakes[0].emit('session', Buffer.from('ticket-a'));
-  fakes[0].emit('session', Buffer.from('ticket-b'));
-  await connectOnce();
-  assert.deepEqual(seenSessions[1], Buffer.from('ticket-b'), 'latest ticket wins');
-
-  // The offered ticket is dropped when its socket errors; a
-  // late 'session' event on that socket must not revive it.
-  fakes[1].emit('error', new Error('socket failed'));
-  fakes[1].emit('session', Buffer.from('ticket-b'));
-  await connectOnce();
-  assert.equal(seenSessions[2], null, 'dropped ticket stays dropped');
-
-  // A ticket stored before a plain close survives it (it is for
-  // the next connection), but nothing arriving after the close
-  // is stored.
-  fakes[2].emit('session', Buffer.from('ticket-c'));
-  fakes[2].emit('close');
-  fakes[2].emit('session', Buffer.from('ticket-d'));
-  await connectOnce();
-  assert.deepEqual(seenSessions[3], Buffer.from('ticket-c'));
-});

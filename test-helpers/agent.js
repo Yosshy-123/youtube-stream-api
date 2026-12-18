@@ -2,8 +2,8 @@
 // Shared harness for the agent and server tests: stub proxies
 // that answer CONNECT however the test scripts it.
 
-const http = require('http');
-const net = require('net');
+const http = require('node:http');
+const net = require('node:net');
 const { listen } = require('./common');
 
 function rawProxy(t, respond) {
@@ -13,6 +13,7 @@ function rawProxy(t, respond) {
     state.connections++;
     sockets.add(socket);
     socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
     let buffer = '';
     socket.on('data', (chunk) => {
       buffer += chunk.toString('latin1');
@@ -69,7 +70,7 @@ const connectOnce = (agent) =>
       settled = true;
       resolve({ e: new Error('connectOnce timed out'), s: undefined });
     }, 10_000);
-    agent.createConnection({ host: 'www.youtube.com' }, (e, s) => {
+    agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e, s) => {
       if (settled) {
         s?.destroy();
         return;

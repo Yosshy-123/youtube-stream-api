@@ -15,7 +15,17 @@ const okData = (clientName) => ({
   streamingData: adaptive(clientName === 'ANDROID_VR' ? 248 : clientName === 'IOS_PRODUCER' ? 299 : 137), // distinct itags so tests can tell sources apart
 });
 
-const sessionOf = (visitorId) => ({ visitorId, cookie: `VISITOR_INFO1_LIVE=${visitorId}` });
+// Sessions carry a generation, as the real provider stamps
+// them. Test visitor ids are spelled v<generation>, and the
+// generation is read back out of the id: stable per id with no
+// shared state between tests, so a mock refresh handing back
+// the same id reads as the same session (nowhere better to
+// go), and a different id as its replacement.
+const sessionOf = (visitorId) => {
+  const match = /^v(\d+)$/.exec(visitorId);
+  if (!match) throw new TypeError(`test visitor id must be v<generation>: ${visitorId}`);
+  return { visitorId, generation: Number(match[1]) };
+};
 const makeSession = () => {
   let n = 0;
   return {
@@ -34,13 +44,13 @@ const makeService = (fetchPlayer, extra = {}) =>
     // Like the production player client: the session resolver is
     // called when the fetch starts, and the mock receives the
     // resolved session.
-    fetchPlayer: async (id, client, resolveSession, { signal, priority }) =>
+    fetchPlayer: async (id, client, resolveSession, options) =>
       fetchPlayer(
         id,
         client,
-        typeof resolveSession === 'function' ? await resolveSession() : resolveSession,
-        signal,
-        { priority }
+        await resolveSession(),
+        options?.signal,
+        options
       ),
     cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100 }),
     session: makeSession(),

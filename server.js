@@ -19,12 +19,11 @@
 // server lifecycle (listen, timeouts, warmup, shutdown); the
 // module map is in docs/architecture.md.
 
-const http = require('http');
+const http = require('node:http');
 const config = require('./src/config');
 const { createAgent } = require('./src/agent');
 const { createPlayerClient } = require('./src/player');
 const { createSessionProvider } = require('./src/session');
-const { createPotProvider } = require('./src/pot');
 const { limitConcurrency } = require('./src/limit');
 const { createTtlCache } = require('./src/cache');
 const { createStreamService } = require('./src/service');
@@ -46,12 +45,10 @@ const fetchPlayer = (id, client, resolveSession, { signal, priority }) =>
   limitedPlayer([id, client, resolveSession, signal], { signal, priority });
 const cache = createTtlCache({ ttlMs: config.cacheTtlMs, maxEntries: config.cacheMaxEntries, maxBytes: config.cacheMaxBytes });
 const session = createSessionProvider({ agent, poolSize: config.sessionPoolSize, maxAgeMs: config.sessionMaxAgeMs });
-const pot = createPotProvider({ url: config.potProviderUrl, timeoutMs: config.potTimeoutMs, softTimeoutMs: config.potSoftTimeoutMs });
 const service = createStreamService({
   fetchPlayer,
   cache,
   session,
-  pot,
   retryDelaysMs: config.retryDelaysMs,
   refusalCooldownMs: config.refusalCooldownMs,
   failureCacheMs: config.failureCacheMs,
@@ -98,7 +95,23 @@ function trackInFlight(socket, emitter, event = 'close') {
 }
 function handleRequest(req, res) {
   trackInFlight(req.socket, res);
-  handler(req, res);
+  // The handler answers its own failures; this is only the
+  // last resort for a rejection escaping it, so one such
+  // request destroys its connection instead of surfacing as
+  // an unhandled rejection that can take the process down.
+  const destroyConnection = () => {
+    try {
+      res.destroy();
+    } catch {
+      // Destroying a dead response is best-effort only.
+    }
+    req.socket?.destroy();
+  };
+  try {
+    handler(req, res).catch(destroyConnection);
+  } catch {
+    destroyConnection();
+  }
 }
 // maxHeaderSize is pinned to the documented 16KiB: left to the
 // runtime default, an operator's NODE_OPTIONS could silently

@@ -2,12 +2,12 @@
 // Release-creation tests against a scripted gh/git runner: missing
 // releases are created oldest first, Latest is kept on the highest
 // stable version, and malformed or wedged state stops the scan.
-const { test } = require('node:test');
+const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { spawnSync } = require('child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { childEnv } = require('../test-helpers/common');
 const {
   collectVersions,

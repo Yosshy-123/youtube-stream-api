@@ -13,9 +13,9 @@
 // selection made while a normal job waits, and resets when a
 // normal job is selected or a selection finds the normal lane
 // empty. At MAX_CONSECUTIVE_PRIORITY with both lanes waiting,
-// the next selection takes the oldest live normal job instead;
-// running jobs are never
-// preempted, and selections, not completions, are counted.
+// the next selection takes the oldest live normal job instead.
+// Running jobs are never preempted, and selections, not
+// completions, are counted.
 //
 // Arguments pass to the wrapped function as given. The signal
 // in the options object is the queue-drop signal: aborting

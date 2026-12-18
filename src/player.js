@@ -1,9 +1,9 @@
 'use strict';
 // The Innertube player request itself.
 //
-// fetchPlayer(videoId, client, session?, signal?) -> parsed player
-// response. The session may also be a resolver function returning
-// it (or a promise of it). service.js memoizes one resolution per
+// fetchPlayer(videoId, client, resolveSession, signal?) -> parsed
+// player response. resolveSession returns the session (or a
+// promise of it). service.js memoizes one resolution per
 // round, taken when the round's first fetch job actually starts
 // inside the concurrency limiter — not when the round queued — so
 // a queued round does not run on a session replaced or flagged
@@ -11,12 +11,9 @@
 // resolution. A resolver failure propagates untouched: it is a
 // session failure, not an upstream answer.
 //
-// The session (see session.js) may be absent entirely, and each
-// proof it carries may be missing: visitorId (X-Goog-Visitor-Id;
-// datacenter IPs get LOGIN_REQUIRED for many videos without one),
-// cookie (the homepage cookies of that session), and poToken
-// (serviceIntegrityDimensions.poToken, only when a PO token
-// provider is configured and a token is in hand; see pot.js).
+// The session (see session.js) may be absent entirely; when it
+// is present it carries a visitorId (X-Goog-Visitor-Id;
+// datacenter IPs get LOGIN_REQUIRED for many videos without one).
 // The signal is the client-disconnect signal from the HTTP layer:
 // when it fires, the upstream request is destroyed instead of
 // finishing a fetch nobody is waiting for.
@@ -26,8 +23,8 @@
 // and the decoded body is capped, so a misbehaving upstream cannot
 // grow memory without bound.
 
-const https = require('https');
-const { httpError, abortError, isAbortError, MAX_RETRY_AFTER_MS } = require('./errors');
+const https = require('node:https');
+const { httpError, abortError, isAbortError } = require('./errors');
 const { decodeResponse } = require('./decode');
 const { drainErrorBody } = require('./drain');
 
@@ -93,80 +90,8 @@ function jsonStructureOk(buf) {
   return true;
 }
 
-// Parse an HTTP-date in any of its three formats (IMF-fixdate,
-// RFC 850, asctime), always as GMT, validating the calendar date
-// and that the named weekday is the date's actual weekday.
-// Date.parse is not used: it reads a missing zone as local time
-// and accepts spellings no HTTP-date allows.
-const MONTHS = {
-  Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
-  Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
-};
-const WEEKDAYS = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-const WEEKDAYS_LONG = {
-  Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3,
-  Thursday: 4, Friday: 5, Saturday: 6,
-};
-const MONTH_PATTERN = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec';
-const IMF_FIXDATE_RE = new RegExp(
-  `^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\\d{2}) (${MONTH_PATTERN}) (\\d{4}) (\\d{2}:\\d{2}:\\d{2}) GMT$`
-);
-const RFC_850_RE = new RegExp(
-  '^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), ' +
-    `(\\d{2})-(${MONTH_PATTERN})-(\\d{2}) (\\d{2}:\\d{2}:\\d{2}) GMT$`
-);
-const ASCTIME_RE = new RegExp(
-  `^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (${MONTH_PATTERN}) ([ \\d]\\d) (\\d{2}:\\d{2}:\\d{2}) (\\d{4})$`
-);
-function parseHttpDate(text) {
-  let weekday;
-  let day;
-  let month;
-  let year;
-  let time;
-  let m = IMF_FIXDATE_RE.exec(text);
-  if (m) {
-    weekday = WEEKDAYS[m[1]];
-    day = Number(m[2]);
-    month = MONTHS[m[3]];
-    year = Number(m[4]);
-    time = m[5];
-  } else if (
-    (m = RFC_850_RE.exec(text))
-  ) {
-    weekday = WEEKDAYS_LONG[m[1]];
-    day = Number(m[2]);
-    month = MONTHS[m[3]];
-    year = 2000 + Number(m[4]);
-    if (year > new Date().getUTCFullYear() + 50) year -= 100;
-    time = m[5];
-  } else if (
-    (m = ASCTIME_RE.exec(text))
-  ) {
-    weekday = WEEKDAYS[m[1]];
-    month = MONTHS[m[2]];
-    day = Number(m[3]);
-    time = m[4];
-    year = Number(m[5]);
-  } else {
-    return NaN;
-  }
-  const [hour, minute, second] = time.split(':').map(Number);
-  if (hour > 23 || minute > 59 || second > 60) return NaN;
-  const date = new Date(Date.UTC(year, month, day, hour, minute, Math.min(second, 59)));
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month ||
-    date.getUTCDate() !== day ||
-    date.getUTCDay() !== weekday
-  ) {
-    return NaN;
-  }
-  return date.getTime();
-}
-
-// The request body is static per client except for the video id and
-// the optional PO token; the static prefix is built once per client.
+// The request body is static per client except for the video id;
+// the static prefix is built once per client.
 const bodyPrefixes = new WeakMap();
 function bodyPrefix(client) {
   let prefix = bodyPrefixes.get(client);
@@ -190,19 +115,14 @@ function createPlayerClient({
   maxInFlightDecodedBytes = MAX_IN_FLIGHT_DECODED_BYTES,
 }) {
   let inFlightDecodedBytes = 0;
-  return async function fetchPlayer(id, client, sessionArg, signal) {
+  return async function fetchPlayer(id, client, resolveSession, signal) {
     if (signal?.aborted) throw abortError();
-    const session =
-      typeof sessionArg === 'function' ? await sessionArg() : sessionArg;
+    const session = await resolveSession();
     if (signal?.aborted) throw abortError();
     const body =
       bodyPrefix(client) +
       JSON.stringify(id) +
-      ',"racyCheckOk":true,"contentCheckOk":true' +
-      (session?.poToken
-        ? `,"serviceIntegrityDimensions":{"poToken":${JSON.stringify(session.poToken)}}`
-        : '') +
-      '}';
+      ',"racyCheckOk":true,"contentCheckOk":true}';
 
     let req = null;
     let resRef = null;
@@ -292,10 +212,10 @@ function createPlayerClient({
             // Node's agent does not forward `signal` to
             // createConnection, but it does forward other request
             // options, so the disconnect signal also rides as
-            // proxyConnectSignal, which the proxy agent reads
-            // (agent.js connectSignalOf): a disconnect then tears
-            // a still-pending CONNECT down instead of leaving it
-            // outside the agent's socket limit. The deadline is
+            // proxyConnectSignal, which the proxy agent reads: a
+            // disconnect then tears a still-pending CONNECT down
+            // instead of leaving it outside the agent's socket
+            // limit. The deadline is
             // separate — it bounds a pending CONNECT through the
             // request timeout above, not through this signal.
             ...(signal ? { signal, proxyConnectSignal: signal } : {}),
@@ -307,7 +227,6 @@ function createPlayerClient({
               'X-Youtube-Client-Name': client.clientIdHeader,
               'X-Youtube-Client-Version': client.context.clientVersion,
               ...(session?.visitorId ? { 'X-Goog-Visitor-Id': session.visitorId } : {}),
-              ...(session?.cookie ? { Cookie: session.cookie } : {}),
             },
           },
           resolveResponse
@@ -353,45 +272,24 @@ function createPlayerClient({
         drainErrorBody(res, req);
         // The upstream status rides along on the error: an HTTP-level 403
         // or 429 is a refusal just like LOGIN_REQUIRED, and service.js treats it
-        // as one (session replacement + retry). The outward answer stays
+        // as one (session replacement, retry or background replacement,
+        // as the round allows). The outward answer stays
         // 502 either way — only the retry behaviour changes.
         const err = httpError(502, `upstream HTTP ${res.statusCode}`);
         if (res.statusCode === 403 || res.statusCode === 429) err.upstreamStatusCode = res.statusCode;
-        // A 503's Retry-After is honoured the same way (the
-        // failure entry is held for the named wait), but a 503 is
-        // not a refusal: it earns no upstreamStatusCode, so no
-        // session replacement or retry loop treats it as one.
-        if (res.statusCode === 403 || res.statusCode === 429 || res.statusCode === 503) {
-          // Retry-After is either delay-seconds (a non-negative
-          // integer) or an HTTP-date. Anything else — a fraction, a
-          // sign, free text Date.parse happens to accept — is not a
-          // wait the upstream actually named and is ignored. The
-          // wait is capped at one hour either way.
-          const retryAfter = res.headers?.['retry-after'];
-          let ms = NaN;
-          if (typeof retryAfter === 'string') {
-            const text = retryAfter.trim();
-            if (/^\d+$/.test(text)) ms = Number(text) * 1000;
-            else ms = parseHttpDate(text) - Date.now();
-          }
-          // A delay-seconds value with hundreds of digits overflows
-          // to Infinity; that is still a wait the upstream named,
-          // so it caps at one hour like any other over-long wait
-          // instead of being dropped as unparseable.
-          if (ms > 0) err.retryAfterMs = Math.min(ms, MAX_RETRY_AFTER_MS);
-        }
         throw err;
       }
       // Decoding and stage-error forwarding: decode.js.
       let decoded;
       try {
-        const decodedResponse = decodeResponse(res, res.headers?.['content-encoding']);
+        const decodedResponse = decodeResponse(res, res.headers?.['content-encoding'], MAX_RESPONSE_BYTES);
         decoded = decodedResponse.stream;
         decodedStages = decodedResponse.stages;
       } catch {
-        // Too many decoder stages (decode.js cap): a decode failure
-        // like any other, and the socket is destroyed rather than
-        // left streaming a body nobody will read.
+        // An unsupported Content-Encoding (decode.js accepts gzip
+        // only): a decode failure like any other, and the socket
+        // is destroyed rather than left streaming a body nobody
+        // will read.
         res.on('error', () => {});
         destroyUpstream(new Error('upstream response could not be decoded'));
         throw httpError(502, 'upstream response could not be decoded');

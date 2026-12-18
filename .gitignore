@@ -1,10 +1,6 @@
 node_modules/
-coverage/
-.nyc_output/
-lcov.info
 *.tgz
 .env*
-!.env.example
 *.log
 .DS_Store
 Thumbs.db

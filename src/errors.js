@@ -19,10 +19,4 @@ const httpError = (code, message, headers) =>
 const abortError = () => new DOMException('client disconnected', 'AbortError');
 const isAbortError = (e) => e.name === 'AbortError';
 
-// The cap on a named Retry-After wait, wherever it is read:
-// the player endpoint's header (player.js) and the failure
-// entries a round holds to it (service.js) share the bound, so
-// no spelling of the wait holds anything past one hour.
-const MAX_RETRY_AFTER_MS = 3_600_000;
-
-module.exports = { httpError, abortError, isAbortError, MAX_RETRY_AFTER_MS };
+module.exports = { httpError, abortError, isAbortError };

@@ -2,15 +2,16 @@
 // HTTP layer: routing, input validation, JSON/gzip responses,
 // the serialized-body cache, and disconnect detection.
 
-const zlib = require('zlib');
+const zlib = require('node:zlib');
 const { httpError } = require('./errors');
 
-// The video id shape this endpoint accepts. It lives here, with
-// the routing that judges it, not in config.js: reading the
-// whole configuration (and validating the environment with it)
-// for one regular expression would couple the handler to
-// startup state it never uses.
-const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+// The one query shape this endpoint accepts: id=<11-character
+// video id>, exactly. It lives here, with the routing that
+// judges it, not in config.js: reading the whole configuration
+// (and validating the environment with it) for one regular
+// expression would couple the handler to startup state it
+// never uses.
+const QUERY_RE = /^id=([A-Za-z0-9_-]{11})$/;
 
 const GZIP_MIN_BYTES = 1_024; // payloads are tens of KB of URLs; gzip cuts them to a fraction
 
@@ -112,7 +113,8 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   // failed compression is recorded on the entry (gzipFailed),
   // unretried per hit, and later hits serve the plain body
   // without re-entering the async path. A hit that waited for
-  // gzip re-checks deadline and token.
+  // gzip re-checks deadline, token and that its entry is still
+  // the stored one.
   const bodies = new Map(); // id -> { plain, gzipped, gzipFailed, gzippedPromise, until, partialToken, seq, bytes }
   // Bounded by count and by charged bytes: both stored forms
   // plus a fixed allowance. A lazily made gzipped form joins
@@ -225,8 +227,8 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
   // partial set it is called only here, once every guard has
   // passed and the body is about to be stored, so a body that
   // is never stored spends no generation record in service.js
-  // (and evicts no other video's). A token that is missing or
-  // already stale stores nothing.
+  // (and evicts no other video's). An already stale token
+  // stores nothing.
   function storeBody(id, serializedEntry, until, seq, issuePartialToken) {
     if (until <= Date.now() || bodyCacheMaxEntries <= 0) return;
     pruneBodies();
@@ -246,7 +248,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
     if (entry.bytes > bodyCacheMaxBytes) return;
     if (issuePartialToken) {
       const token = issuePartialToken();
-      if (token == null || service.isPartialCacheCurrent?.(token) !== true) return;
+      if (!service.isPartialCacheCurrent(token)) return;
       entry.partialToken = token;
     }
     deleteBody(id);
@@ -296,7 +298,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
     if (closeConnection) {
       // The unread body must not outlive the response (see above).
       res.shouldKeepAlive = false;
-      if (typeof req.on === 'function') req.on('error', () => {});
+      req.on('error', () => {});
     }
     // Client disconnect: this caller's signal goes to service.js,
     // which counts subscribers on the shared round. One caller
@@ -304,65 +306,29 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
     // with it queued or running upstream work -- aborts only when
     // the last subscriber disconnects.
     const controller = new AbortController();
-    if (typeof res.on === 'function') {
-      res.on('close', () => {
-        if (!res.writableEnded) controller.abort();
-      });
-    }
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
     try {
-      // Origin-form and absolute-form (http/https only) name the
-      // same endpoint; routing sees pathname and query. A fragment
-      // in either form, any other scheme, and asterisk-form are not
-      // this endpoint and answer 404 like any unknown path.
-      let pathname;
-      let query;
-      // An abnormally long target names no endpoint here and is
-      // not parsed form by form.
-      if (req.url.length > 2_048) {
-        pathname = null;
-        query = '';
-      } else if (req.url.includes('#')) {
-        pathname = null;
-        query = '';
-      } else if (/^https?:\/\//i.test(req.url)) {
-        let parsed = null;
-        try {
-          parsed = new URL(req.url);
-        } catch {
-          parsed = null;
-        }
-        // Judge dot segments on the raw path: the URL parser
-        // normalizes them (and their "%2e" spellings) away, and treats
-        // a backslash as a segment delimiter for http(s). A raw dot
-        // segment is an unknown path, as in origin form.
-        const afterScheme = req.url.slice(req.url.indexOf('://') + 3);
-        const rawPathAt = afterScheme.search(/[/\\?]/);
-        const rawPath =
-          rawPathAt === -1 || afterScheme[rawPathAt] === '?'
-            ? ''
-            : afterScheme.slice(rawPathAt).split('?')[0];
-        const hasDotSegment = rawPath
-          .split(/[/\\]/)
-          .some((segment) => {
-            const dots = segment.replace(/%2e/gi, '.');
-            return dots === '.' || dots === '..';
-          });
-        pathname = parsed && !hasDotSegment ? parsed.pathname : null;
-        query = parsed ? parsed.search.slice(1) : '';
-      } else if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(req.url)) {
-        pathname = null; // absolute-form, but not an http(s) scheme
-        query = '';
-      } else {
-        const q = req.url.indexOf('?');
-        pathname = q === -1 ? req.url : req.url.slice(0, q);
-        query = q === -1 ? '' : req.url.slice(q + 1);
-      }
+      // Only the plain origin form names the endpoint:
+      // /api/stream?id=<11-character id>, exactly. Any other
+      // path is 404, any other query is 400.
+      const q = req.url.indexOf('?');
+      const pathname = q === -1 ? req.url : req.url.slice(0, q);
+      const query = q === -1 ? '' : req.url.slice(q + 1);
       if (pathname !== '/api/stream') throw httpError(404, 'not found');
       if (req.method !== 'GET') throw httpError(405, 'method not allowed', { Allow: 'GET' });
 
-      const id = query ? new URLSearchParams(query).get('id') : null;
-      if (!id) throw httpError(400, 'usage: GET /api/stream?id=VIDEO_ID');
-      if (!VIDEO_ID_RE.test(id)) throw httpError(400, 'invalid video id');
+      const idMatch = QUERY_RE.exec(query);
+      if (!idMatch) {
+        throw httpError(
+          400,
+          query === ''
+            ? 'usage: GET /api/stream?id=VIDEO_ID'
+            : 'invalid video id'
+        );
+      }
+      const id = idMatch[1];
       gzipAccepted = acceptsGzip(req.headers?.['accept-encoding']);
       sendOptions.gzipAccepted = gzipAccepted;
 
@@ -370,7 +336,7 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       if (stored && Date.now() < stored.until) {
         const tokenCurrent = () =>
           stored.partialToken === null ||
-          service.isPartialCacheCurrent?.(stored.partialToken) === true;
+          service.isPartialCacheCurrent(stored.partialToken);
         // Token mismatch (deletion bump or evicted record): this
         // partial body drops so the set can complete.
         if (!tokenCurrent()) {
@@ -393,11 +359,29 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
             const landed = await stored.gzippedPromise;
             if (landed) stored.gzipped = landed;
             else stored.gzipFailed = true;
-            // The wait may have outlived the body or its token: re-check
-            // both and fall through to the service if either went stale.
-            if (Date.now() >= stored.until || !tokenCurrent()) {
+            // The wait may have outlived the body or its token,
+            // or a newer body may have replaced this one in the
+            // cache meanwhile — or the entry may simply have
+            // been evicted for budget while the compression ran.
+            // Re-check all three and fall through to the service
+            // if any went stale, rather than answering with the
+            // superseded body: an evicted entry falls through
+            // too, even though its body is still inside its
+            // deadline, because only the entry the cache still
+            // holds is judged fresh enough to serve.
+            if (
+              Date.now() >= stored.until ||
+              !tokenCurrent() ||
+              bodies.get(id) !== stored
+            ) {
               if (bodies.get(id) === stored) deleteBody(id);
             } else {
+              // Recharging may evict entries for the new charge,
+              // this one included when nothing older frees
+              // enough. Unlike an eviction during the gzip
+              // wait above, that does not divert this response
+              // to the service: the body in hand is served, and
+              // only later hits miss the evicted entry.
               rechargeBody(id, stored);
               send(res, startedAt, 200, stored.plain, stored.gzipped, true, undefined, sendOptions);
               return;
@@ -414,26 +398,16 @@ function createHandler(service, { bodyCacheMaxEntries = 1_024, bodyCacheMaxBytes
       const result = await service.getStreams(id, { signal: controller.signal });
       const { payload, cached, complete, bodyCacheUntil, roundSeq } = result;
       // Deadline and sequence are stored exactly as service.js
-      // fixed them. A body stores only with a finite deadline
-      // and sequence and, for a partial set, a token the
-      // service can judge; fresh and cached sources store
-      // alike. The token itself is read only inside storeBody,
-      // at the moment of storing (see there): reading it here
-      // would issue it for bodies that are never stored.
+      // fixed them; a null deadline stores nothing. Fresh and
+      // cached sources store alike. The partial token itself is
+      // read only inside storeBody, at the moment of storing
+      // (see there): reading it here would issue it for bodies
+      // that are never stored.
       let bodyUntil = 0;
       let issuePartialToken = null;
-      if (
-        typeof bodyCacheUntil === 'number' &&
-        Number.isFinite(bodyCacheUntil) &&
-        typeof roundSeq === 'number' &&
-        Number.isFinite(roundSeq)
-      ) {
-        if (complete) {
-          bodyUntil = bodyCacheUntil;
-        } else if (typeof service.isPartialCacheCurrent === 'function') {
-          bodyUntil = bodyCacheUntil;
-          issuePartialToken = () => result.partialToken;
-        }
+      if (bodyCacheUntil !== null) {
+        bodyUntil = bodyCacheUntil;
+        if (!complete) issuePartialToken = () => result.partialToken;
       }
       const serializedEntry = serializePayload(payload, gzipAccepted);
       // The plain body is stored before the gzip wait below,

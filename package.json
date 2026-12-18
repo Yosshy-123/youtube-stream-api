@@ -2,7 +2,7 @@
   "name": "youtube-stream-api",
   "version": "1.5.0",
   "private": true,
-  "description": "Speed-first API: video ID in, googlevideo stream URLs out (JSON)",
+  "description": "Speed-first API: video ID in, adaptive stream URLs out (JSON)",
   "main": "server.js",
   "type": "commonjs",
   "license": "AGPL-3.0-only",

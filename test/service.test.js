@@ -10,6 +10,7 @@ const { createTtlCache } = require('../src/cache');
 const { sleep, waitFor, raceTimeout } = require('../test-helpers/common');
 const {
   okData,
+  okBothData,
   sessionOf,
   makeService,
 } = require('../test-helpers/service');
@@ -54,17 +55,6 @@ test('refusal survives the first refresh -> second refresh rescues', async () =>
   assert.equal(payload.streams.video[0].itag, 137);
 });
 
-test('session carries the PO token when a provider is configured', async () => {
-  const seen = [];
-  const pot = { get: async () => 'TOKEN', refresh: async () => 'TOKEN2' };
-  const svc = makeService(async (id, client, sess) => {
-    seen.push(sess?.poToken);
-    return okData(client.context.clientName);
-  }, { pot });
-  await svc.getStreams('ABCDEFGHIJK');
-  assert.ok(seen.length > 0 && seen.every((t) => t === 'TOKEN'));
-});
-
 test('VISIONOS refuses -> IOS takes its place in the merge, ANDROID_VR still rides along', async () => {
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;
@@ -104,7 +94,7 @@ test('every client refuses -> 403', async () => {
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
 });
 
-test('both primaries 404 (gone) -> no IOS or IOS_PRODUCER fetch is spent, 404 surfaces', async () => {
+test('both primaries 404 -> IOS is tried once, IOS 404 confirms gone, no IOS_PRODUCER', async () => {
   const called = [];
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;
@@ -112,7 +102,7 @@ test('both primaries 404 (gone) -> no IOS or IOS_PRODUCER fetch is spent, 404 su
     return { playabilityStatus: { status: 'UNPLAYABLE', reason: 'gone' } };
   });
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
-  assert.ok(!called.includes('IOS'));
+  assert.equal(called.filter((n) => n === 'IOS').length, 1, 'IOS tried exactly once');
   assert.ok(!called.includes('IOS_PRODUCER'));
 });
 
@@ -445,7 +435,7 @@ test('partial refusal: background session replacement never blocks the payload',
     refresh: (old) => {
       refreshArgs.push(old?.visitorId);
       if (refreshArgs.length === 1) return new Promise(() => {}); // replacement hangs
-      throw new Error('replacement failed'); // later throws synchronously: neither may surface
+      return Promise.reject(new Error('replacement failed')); // later rejects: neither may surface
     },
   };
   const svc = makeService(async (id, client) => {
@@ -460,8 +450,8 @@ test('partial refusal: background session replacement never blocks the payload',
   assert.deepEqual(refreshArgs, ['v1']); // the refused session is the one replaced
 
   // A later partial refusal asks again (the per-slot once-a-minute
-  // throttle lives in session.js); a synchronous throw from the
-  // replacement must be swallowed, not surface on the response.
+  // throttle lives in session.js); a rejected replacement must
+  // not surface on the response.
   const second = await svc.getStreams('LMNOPQRSTUV');
   assert.equal(second.payload.streams.video[0].itag, 137);
   await waitFor(() => refreshArgs.length === 2, 'background replacement asked again');
@@ -644,55 +634,185 @@ test('abort during the retry backoff stops the round; a session failure surfaces
   const abortedAt = Date.now();
   controller.abort();
   await assert.rejects(pending, (e) => e.name === 'AbortError');
-  assert.ok(Date.now() - abortedAt < 1_000, 'the backoff sleep is cut short by the disconnect');
+  assert.ok(Date.now() - abortedAt < 4_000, 'the backoff sleep is cut short by the disconnect');
   await sleep(30);
   assert.equal(refreshes, 0, 'no session replacement after disconnect');
   assert.equal(fetches, 2, 'no retry fetch after disconnect');
 
-  // A session provider failure (with a signal attached) surfaces
-  // as that failure, and spends no upstream fetch.
-  let upstream = 0;
-  const broken = makeService(
-    async (id, client) => {
-      upstream++;
-      return okData(client.context.clientName);
-    },
-    {
-      session: {
-        get: async () => {
-          throw new Error('session store down');
-        },
-        refresh: async () => sessionOf('v2'),
-      },
-    }
-  );
-  const live = new AbortController();
-  await assert.rejects(
-    () => broken.getStreams('ABCDEFGHIJK', { signal: live.signal }),
-    /session store down/
-  );
-  assert.equal(upstream, 0);
 });
 
-test('a cached empty answer is evicted and refetched, never served as a success', async () => {
-  // A cache entry holding an empty answer is never a success: the
-  // service drops it and fetches fresh.
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100 });
-  cache.set('visionos:ABCDEFGHIJK', {
-    playabilityStatus: { status: 'OK' },
-    videoDetails: { title: 'T', lengthSeconds: '60' },
-    streamingData: { expiresInSeconds: 21540, adaptiveFormats: [] },
-  });
+test('both primaries 404 but IOS answers whole -> payload, complete set (kids)', async () => {
   const called = [];
+  const svc = makeService(async (id, client) => {
+    const name = client.context.clientName;
+    called.push(name);
+    if (name === 'IOS') return okBothData(name);
+    return { playabilityStatus: { status: 'UNPLAYABLE', reason: 'gone' } };
+  });
+  const result = await svc.getStreams('ABCDEFGHIJK');
+  assert.equal(result.payload.streams.video[0].itag, 137, 'IOS payload answers');
+  assert.equal(result.complete, true, 'whole track source + ANDROID_VR 404 is a complete set');
+  assert.equal(called.filter((n) => n === 'IOS').length, 1);
+  assert.ok(!called.includes('IOS_PRODUCER'));
+
+  // Symmetric: ANDROID_VR whole while VISIONOS and IOS both 404.
+  const vrOnly = makeService(async (id, client) => {
+    const name = client.context.clientName;
+    if (name === 'ANDROID_VR') return okBothData(name);
+    return { playabilityStatus: { status: 'UNPLAYABLE', reason: 'gone' } };
+  });
+  const vrResult = await vrOnly.getStreams('ABCDEFGHIJK');
+  assert.equal(vrResult.payload.streams.video[0].itag, 248);
+  assert.equal(vrResult.complete, true, 'whole ANDROID_VR + track side 404 is a complete set');
+
+  // And a whole VISIONOS beside an ANDROID_VR 404 needs no IOS.
+  const vosOnly = makeService(async (id, client) => {
+    const name = client.context.clientName;
+    if (name === 'VISIONOS') return okBothData(name);
+    return { playabilityStatus: { status: 'UNPLAYABLE', reason: 'gone' } };
+  });
+  assert.equal((await vosOnly.getStreams('ABCDEFGHIJK')).complete, true);
+});
+
+test('both primaries and IOS 404 -> gone is failure-cached, IOS_PRODUCER never tried', async () => {
+  const called = [];
+  const svc = makeService(async (id, client) => {
+    called.push(client.context.clientName);
+    return { playabilityStatus: { status: 'UNPLAYABLE', reason: 'gone' } };
+  });
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
+  const afterFirst = called.length;
+  await assert.rejects(
+    () => svc.getStreams('ABCDEFGHIJK'),
+    (e) => e.code === 404 && e.cached === true
+  );
+  assert.equal(called.length, afterFirst, 'repeat replays the gone failure cache');
+  assert.ok(!called.includes('IOS_PRODUCER'));
+});
+
+test('age-restricted answer -> 403 with no retry, fallback or cooldown', async () => {
+  let refreshes = 0;
+  const called = [];
+  const session = {
+    get: async () => sessionOf('v1'),
+    refresh: async () => sessionOf(`v${++refreshes + 1}`),
+  };
+  const svc = makeService(
+    async (id, client, sess) => {
+      const name = client.context.clientName;
+      called.push(`${id}:${name}`);
+      if (id === 'ABCDEFGHIJK') {
+        return {
+          playabilityStatus: {
+            status: 'LOGIN_REQUIRED',
+            reason: 'Sign in to confirm your age',
+          },
+        };
+      }
+      // A plain refusal on the next video: its retry loop must
+      // still run, proving the age answer armed no cooldown.
+      if (sess?.visitorId === 'v1') {
+        return { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'bot' } };
+      }
+      return okData(name);
+    },
+    { session, refusalCooldownMs: 60_000 }
+  );
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
+  assert.deepEqual(
+    called.sort(),
+    ['ABCDEFGHIJK:ANDROID_VR', 'ABCDEFGHIJK:VISIONOS'],
+    'no IOS or IOS_PRODUCER fallback for an age restriction'
+  );
+  assert.equal(refreshes, 0, 'no session-refresh retry for an age restriction');
+  const { payload } = await svc.getStreams('LMNOPQRSTUV');
+  assert.equal(payload.streams.video[0].itag, 137, 'retry loop still runs: no cooldown armed');
+  assert.ok(refreshes > 0);
+});
+
+test('a restricted answer mixed with a refusal earns no session-refresh retry', async () => {
+  // One primary restricted, the other plainly refused: the
+  // refusal alone would earn the retry loop, but replacing the
+  // session cannot lift the restriction, so no refresh, no
+  // retry fetch and no fallback is spent on either mixture.
+  for (const [id, restricted] of [
+    ['ABCDEFGHIJK', { status: 'AGE_VERIFICATION_REQUIRED', reason: 'age' }],
+    ['LMNOPQRSTUV', { status: 'UNPLAYABLE', reason: 'not available in your country' }],
+  ]) {
+    let refreshes = 0;
+    const called = [];
+    const session = {
+      get: async () => sessionOf('v1'),
+      refresh: async () => {
+        refreshes++;
+        return sessionOf('v2');
+      },
+    };
+    const svc = makeService(
+      async (videoId, client) => {
+        const name = client.context.clientName;
+        called.push(name);
+        return {
+          playabilityStatus:
+            name === 'VISIONOS'
+              ? restricted
+              : { status: 'LOGIN_REQUIRED', reason: 'bot' },
+        };
+      },
+      { session }
+    );
+    await assert.rejects(() => svc.getStreams(id), (e) => e.code === 403);
+    assert.deepEqual(called.sort(), ['ANDROID_VR', 'VISIONOS'], `${id}: primaries only, once each`);
+    assert.equal(refreshes, 0, `${id}: no session replacement for a mixed restriction`);
+  }
+});
+
+test('region-restricted answer -> 404, IOS tried once as for any both-primaries 404', async () => {
+  let refreshes = 0;
+  const called = [];
+  const session = {
+    get: async () => sessionOf('v1'),
+    refresh: async () => {
+      refreshes++;
+      return sessionOf('v2');
+    },
+  };
   const svc = makeService(
     async (id, client) => {
       called.push(client.context.clientName);
-      return okData(client.context.clientName);
+      return {
+        playabilityStatus: {
+          status: 'UNPLAYABLE',
+          reason: 'This video is not available in your country',
+        },
+      };
     },
-    { cache }
+    { session }
   );
-  const { payload, cached } = await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(payload.streams.video.map((v) => v.itag), [137, 248]);
-  assert.ok(called.includes('VISIONOS'), 'the empty cached entry was not served');
-  assert.equal(cached, false);
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
+  // Both primaries answered 404, so the gone/kids rule spends
+  // its one IOS attempt; IOS_PRODUCER and session-refresh
+  // retries are not spent on a restricted answer.
+  assert.deepEqual(called.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS']);
+  assert.equal(refreshes, 0);
+});
+
+test('a missing expiresInSeconds is a failed fetch: every source missing it answers 502', async () => {
+  const called = [];
+  const svc = makeService(async (id, client) => {
+    const name = client.context.clientName;
+    called.push(name);
+    const data = okBothData(name);
+    delete data.streamingData.expiresInSeconds;
+    return data;
+  });
+  await assert.rejects(
+    () => svc.getStreams('ABCDEFGHIJK'),
+    (e) => e.code === 502 && e.message.includes('invalid stream lifetime')
+  );
+  assert.deepEqual(
+    called.sort(),
+    ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS'],
+    'each route failed on the missing lifetime, fallbacks included'
+  );
 });

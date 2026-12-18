@@ -5,10 +5,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn, spawnSync } = require('child_process');
-const http = require('http');
-const net = require('net');
-const path = require('path');
+const { spawn, spawnSync } = require('node:child_process');
+const http = require('node:http');
+const net = require('node:net');
+const path = require('node:path');
 const { createHandler } = require('../src/app');
 const { childEnv, request, freePort, waitFor, listen, raceTimeout, sleep } = require('../test-helpers/common');
 const { refusingProxy } = require('../test-helpers/agent');
@@ -39,7 +39,6 @@ async function spawnServer(t, proxy) {
       env: childEnv({
         PORT: String(port),
         HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
-        POT_PROVIDER_URL: '',
         CACHE_TTL_MS: '',
       }),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -212,7 +211,6 @@ test('server.js exits non-zero when the port is already in use', async (t) => {
     env: childEnv({
       PORT: String(blocker.address().port),
       HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
-      POT_PROVIDER_URL: '',
       CACHE_TTL_MS: '',
     }),
     encoding: 'utf8',
@@ -339,15 +337,24 @@ test('requestTimeout bounds receiving a request, not the handler wait after it a
   });
   const port = server.address().port;
   const raw = (text) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const started = Date.now();
       const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
       let data = '';
+      // Bounded like rawExchange: a connection that never
+      // closes fails this exchange as a timeout instead of
+      // hanging until the runner's own per-test timeout. The
+      // bound sits well past the 2.5s handler wait below.
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error(`raw exchange timed out; received: ${data.split('\r\n')[0]}`));
+      }, 10_000);
       socket.on('data', (c) => (data += c));
       socket.on('error', () => {});
-      socket.on('close', () =>
-        resolve({ statusLine: data.split('\r\n')[0], elapsedMs: Date.now() - started })
-      );
+      socket.on('close', () => {
+        clearTimeout(timer);
+        resolve({ statusLine: data.split('\r\n')[0], elapsedMs: Date.now() - started });
+      });
     });
 
   const queued = await raw(

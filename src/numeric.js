@@ -1,14 +1,13 @@
 'use strict';
-// Plain decimal number text: an optional sign, digits with an
-// optional fraction ("5." included) or a bare fraction, and an
-// optional exponent. Surrounding whitespace is allowed.
-// Number() alone would also accept spellings no numeric field
-// here means -- hex, "Infinity", the empty string -- so the
-// CACHE_TTL_MS value and upstream numeric fields share this
-// one spelling check.
+// Unsigned integer text only: digits with no leading zero,
+// nothing else. Number() alone would also accept spellings no
+// numeric field here means -- signs, fractions, exponents,
+// hex, "Infinity", the empty string, surrounding whitespace --
+// so the PORT and CACHE_TTL_MS values and upstream numeric
+// fields share this one spelling check.
 
-const NUMERIC_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+const NUMERIC_RE = /^(0|[1-9]\d*)$/;
 
-const isNumericText = (text) => NUMERIC_RE.test(text.trim());
+const isNumericText = (text) => NUMERIC_RE.test(text);
 
 module.exports = { isNumericText };

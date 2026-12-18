@@ -86,9 +86,9 @@ test('field types are enforced: numeric strings coerce, wrong types become null'
     [137, 1920, null]
   );
   assert.equal(p.streams.audio[0].itag, 251);
-  // A numeric track id is kept, stringified; its identity stays
-  // typed (see the grouping test below).
-  assert.deepEqual(p.streams.audio[0].track, { id: '7', label: null, isDefault: true });
+  // A numeric track id is a missing id, like any non-string
+  // (see the grouping test below).
+  assert.deepEqual(p.streams.audio[0].track, { id: null, label: null, isDefault: true });
 });
 
 test('adaptive sources merge: ANDROID_VR-only surround joins, priority source wins shared itags', () => {
@@ -143,8 +143,8 @@ test('DRC copies lose to the plain copy of the same track, whatever the order', 
       audioFmt({ itag: 251, bitrate: 140_000, url: 'https://example.com/plain-251' }),
       audioFmt({ itag: 249, bitrate: 60_000, url: 'https://example.com/v?xtags=drc=1' }), // DRC only: kept
       audioFmt({ itag: 248, bitrate: 70_000, url: 'https://example.com/v?xtags=drc=1' }),
-      // Malformed percent-encoding in xtags: not provably DRC, so
-      // this copy counts as plain and wins over the DRC copy above.
+      // No plain drc=1 segment in xtags: this copy counts as
+      // plain and wins over the DRC copy above.
       audioFmt({ itag: 248, bitrate: 69_000, url: 'https://example.com/plain-248?xtags=%E0%A4%A' }),
     ],
   });
@@ -389,7 +389,7 @@ test('only https format URLs are usable, and over-long URLs are dropped', () => 
   assert.deepEqual(p.streams.audio.map((a) => a.itag), [250]);
 });
 
-test('whitespace-only and over-long titles fall back; expires is capped at 21540', () => {
+test('whitespace-only and over-long titles fall back; expires past 21540 states no usable expiry', () => {
   const src = (title, expiresInSeconds) => ({
     videoDetails: { title, lengthSeconds: '60' },
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },
@@ -402,11 +402,16 @@ test('whitespace-only and over-long titles fall back; expires is capped at 21540
     'over-long title is missing, never truncated'
   );
   assert.equal(buildPayload('ABCDEFGHIJK', [src('x'.repeat(1_000), 100)]).title.length, 1_000);
-  assert.equal(buildPayload('ABCDEFGHIJK', [src('T', 999_999)]).expiresInSeconds, 21_540);
+  // Past the 21540 ceiling the statement is invalid (NaN, a
+  // failed fetch in service.js), never capped into validity:
+  // alone it states no usable expiry, and beside a valid source
+  // it does not drag the minimum.
+  assert.ok(Number.isNaN(expiresInSecondsOf(src('T', 999_999))));
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('T', 999_999)]).expiresInSeconds, null);
   assert.equal(buildPayload('ABCDEFGHIJK', [src('T', 999_999), src('T', 100)]).expiresInSeconds, 100);
 });
 
-test('audio tracks group by id alone; numeric ids keep typed identity', () => {
+test('audio tracks group by id alone; numeric ids are missing', () => {
   // Same id, label spelled differently per entry: one group, so
   // both Hindi entries stay ahead of the French group.
   const grouped = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
@@ -420,15 +425,16 @@ test('audio tracks group by id alone; numeric ids keep typed identity', () => {
     ['https://x.example.com/hi251', 'https://x.example.com/hi140', 'https://x.example.com/fr251', 'https://x.example.com/fr140']
   );
 
-  // Numeric ids 7 and 8 are distinct tracks, and the number 7 is
-  // not the string "7": all three copies of itag 251 survive.
+  // Numeric ids are missing ids: 7 and 8 share the id-less
+  // identity, so the second copy of itag 251 dedupes away,
+  // while the string "7" is a real id and survives.
   const numeric = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
     audioFmt({ itag: 251, bitrate: 100_000, audioTrack: { id: 7, displayName: 'Seven', audioIsDefault: false }, url: 'https://x.example.com/n7' }),
     audioFmt({ itag: 251, bitrate: 90_000, audioTrack: { id: 8, displayName: 'Eight', audioIsDefault: false }, url: 'https://x.example.com/n8' }),
     audioFmt({ itag: 251, bitrate: 80_000, audioTrack: { id: '7', displayName: 'String seven', audioIsDefault: false }, url: 'https://x.example.com/s7' }),
   ] })]);
-  assert.deepEqual(numeric.streams.audio.map((a) => a.url), ['https://x.example.com/n7', 'https://x.example.com/n8', 'https://x.example.com/s7']);
-  assert.deepEqual(numeric.streams.audio.map((a) => a.track.id), ['7', '8', '7']);
+  assert.deepEqual(numeric.streams.audio.map((a) => a.url), ['https://x.example.com/n7', 'https://x.example.com/s7']);
+  assert.deepEqual(numeric.streams.audio.map((a) => a.track.id), [null, '7']);
 });
 
 test('a plain copy beats a DRC copy even from a lower-priority source', () => {
@@ -610,7 +616,7 @@ test('a dropped duplicate copy still flags its track as the default track', () =
   );
 });
 
-test('empty codecs states no codec; DRC judgement ignores the fragment and survives bad encoding', () => {
+test('empty codecs states no codec; DRC judgement ignores the fragment and reads only the plain spelling', () => {
   const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
     fmt({ itag: 137, mimeType: 'video/mp4; codecs=""' }),
     audioFmt({ itag: 251, mimeType: 'audio/webm; codecs=""' }),
@@ -627,32 +633,27 @@ test('empty codecs states no codec; DRC judgement ignores the fragment and survi
   ] })]);
   assert.deepEqual(frag.streams.audio.map((a) => a.url), ['https://x.example.com/plain#?xtags=drc=1']);
 
-  // Malformed percent-encoding elsewhere in xtags does not hide a
-  // plainly spelled drc=1 (raw-text fallback).
+  // Other segments around a plainly spelled drc=1 segment do
+  // not hide it, malformed percent-encoding included.
   const bad = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
     audioFmt({ itag: 251, bitrate: 141_000, url: 'https://x.example.com/drc?xtags=acont=original:drc=1:%E0%A4%A' }),
     audioFmt({ itag: 251, bitrate: 140_000, url: 'https://x.example.com/plain' }),
   ] })]);
   assert.deepEqual(bad.streams.audio.map((a) => a.url), ['https://x.example.com/plain']);
 
-  // The flag spelled through valid percent sequences still reads
-  // as DRC when a malformed sequence rides along in the same
-  // value: decoding the value whole would throw on "%zz" and
-  // hide the "drc=1" the valid sequences spell.
-  for (const xtags of ['drc%3d1%zz', 'acont%3Doriginal%3Adrc%3d1%zz', 'drc%3D1%FF']) {
-    const encoded = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
-      audioFmt({ itag: 251, bitrate: 141_000, url: `https://x.example.com/drc?xtags=${xtags}` }),
-      audioFmt({ itag: 251, bitrate: 140_000, url: 'https://x.example.com/plain' }),
-    ] })]);
-    assert.deepEqual(
-      encoded.streams.audio.map((a) => a.url),
-      ['https://x.example.com/plain'],
-      `${xtags} is DRC`
-    );
-  }
-  // A different value spelled the same way is not DRC, malformed
-  // remainder or not: drc=10 and drc=0 stay plain and win.
-  for (const xtags of ['drc%3d10%zz', 'drc%3d0%zz']) {
+  // Only the plain spelling counts: a flag spelled through
+  // percent sequences is not DRC, malformed remainder or not,
+  // so each of these copies counts as plain and wins over the
+  // DRC copy. drc=10 and drc=0 are not the flag either.
+  for (const xtags of [
+    'drc%3d1%zz',
+    'acont%3Doriginal%3Adrc%3d1%zz',
+    'drc%3D1%FF',
+    'drc%3d10%zz',
+    'drc%3d0%zz',
+    'drc=10',
+    'drc=0',
+  ]) {
     const notDrc = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
       audioFmt({ itag: 251, bitrate: 141_000, url: 'https://x.example.com/drc?xtags=drc=1' }),
       audioFmt({ itag: 251, bitrate: 140_000, url: `https://x.example.com/plain?xtags=${xtags}` }),
@@ -714,11 +715,11 @@ test('id-less default and non-default tracks sharing a label stay separate', () 
 });
 
 test('DRC judgement reads every xtags parameter, not just the first', () => {
-  const plain = audioFmt({ itag: 251, url: 'https://x.example.com/plain?xtags=acont%3Doriginal' });
+  const plain = audioFmt({ itag: 251, url: 'https://x.example.com/plain?xtags=acont=original' });
   // The drc flag hides in a second, repeated xtags parameter.
   const drcSecond = audioFmt({
     itag: 251,
-    url: 'https://x.example.com/drc?xtags=acont%3Doriginal&xtags=drc%3D1',
+    url: 'https://x.example.com/drc?xtags=acont=original&xtags=drc=1',
   });
   const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [drcSecond, plain] })]);
   assert.deepEqual(p.streams.audio.map((a) => a.url), [plain.url]);
@@ -726,15 +727,16 @@ test('DRC judgement reads every xtags parameter, not just the first', () => {
 
 test('stream URLs to non-public destinations are not usable formats', () => {
   const hosts = [
-    '127.0.0.1', '10.0.0.5', '172.16.0.9', '192.168.1.1',
-    '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
+    // IP-literal hosts are refused outright, public or not, in
+    // every spelling the URL parser normalizes to a literal.
+    '127.0.0.1', '8.8.8.8', '169.254.169.254', '0x7f.1', '2130706433',
+    '[::1]', '[2606:4700:4700::1111]', '[::ffff:127.0.0.1]',
     'localhost', 'metadata.google.internal', 'printer.local',
-    '[::1]', '[fe80::1]', '[fd00::1]', '[::ffff:127.0.0.1]',
-    '0x7f.1', '2130706433',
     // A trailing dot names the same host and must not walk past
     // the suffix rules.
     'localhost.', 'foo.localhost.', 'printer.local.',
     'metadata.google.internal.', 'foo.localdomain.', 'host.home.arpa.',
+    'host.arpa', 'arpa', 'x.in-addr.arpa.', 'home.arpa',
     'local', 'internal',
     // Local-network, internal-namespace and overlay suffixes.
     'router.lan', 'nas.home', 'host.corp', 'wiki.intranet',
@@ -744,20 +746,6 @@ test('stream URLs to non-public destinations are not usable formats', () => {
     'host.test', 'host.invalid', 'host.example', 'host.alt',
     'test', 'invalid', 'example', 'alt',
     'host.test.', 'host.example.',
-    // Documentation and other special-purpose IPv4 ranges.
-    '192.0.2.1', '198.51.100.1', '203.0.113.1', '192.0.0.1', '192.88.99.1',
-    // IPv6 outside global unicast (2000::/3), as a class:
-    // site-local, NAT64 (even with a public embedded address),
-    // IPv4-translated, discard, SRv6, unspecified/compatible.
-    '[fec0::1]', '[64:ff9b::127.0.0.1]', '[64:ff9b::808:808]',
-    '[64:ff9b:1::7f00:1]', '[::ffff:0:127.0.0.1]', '[::ffff:808:808]',
-    '[100::1]', '[5f00::1]', '[::]', '[::7f00:1]', '[4000::1]',
-    // Special-purpose ranges inside global unicast: documentation
-    // and the 2001::/23 protocol-assignment block (Teredo,
-    // benchmarking, ORCHID), plus 6to4 embedding a private IPv4.
-    '[2001:db8::1]', '[3fff::1]', '[3fff:fff::1]',
-    '[2001::1]', '[2001:2::1]', '[2001:20::1]', '[2001:1ff::1]',
-    '[2002:7f00:1::1]', '[2002:c000:201::1]',
   ];
   for (const host of hosts) {
     const p = buildPayload('ABCDEFGHIJK', [wrap({
@@ -765,14 +753,8 @@ test('stream URLs to non-public destinations are not usable formats', () => {
     })]);
     assert.equal(p.streams.video.length, 0, `${host} must be rejected`);
   }
-  // Public hosts, googlevideo included, are unaffected.
-  for (const host of [
-    'rr1---sn.example.googlevideo.com', '8.8.8.8', '[2606:4700:4700::1111]',
-    'example.com.', '[2001:4860:4860::8888]',
-    // 6to4 embedding a public IPv4, and addresses just outside
-    // the documentation / protocol-assignment ranges.
-    '[2002:808:808::1]', '[3fff:1000::1]', '[2001:200::1]',
-  ]) {
+  // Public DNS hosts, googlevideo included, are unaffected.
+  for (const host of ['rr1---sn.example.googlevideo.com', 'example.com.']) {
     const p = buildPayload('ABCDEFGHIJK', [wrap({
       adaptiveFormats: [fmt({ itag: 137, url: `https://${host}/v` })],
     })]);
@@ -780,24 +762,40 @@ test('stream URLs to non-public destinations are not usable formats', () => {
   }
 });
 
-test('expiresInSeconds overflow caps at 21540; a sub-second lifetime states no usable expiry', () => {
+test('expiresInSeconds missing, past 21540, or overflowing is NaN; a sub-second lifetime states no usable expiry', () => {
   const src = (expiresInSeconds) => ({
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },
   });
-  assert.equal(expiresInSecondsOf(src('1e999')), 21_540);
-  assert.equal(expiresInSecondsOf(src(Infinity)), 21_540);
-  assert.equal(expiresInSecondsOf(src('-1e999')), -1);
-  assert.equal(buildPayload('ABCDEFGHIJK', [src('1e999')]).expiresInSeconds, 21_540);
-  // Under the one-second floor the value is not a usable expiry
-  // in the payload either (service.js fails such a source).
+  // The ceiling itself is a valid statement; anything past it,
+  // overflowing, missing, or spelled in a JS-only form is NaN —
+  // the invalid statement service.js treats as a failed fetch,
+  // never a value capped into validity.
+  assert.equal(expiresInSecondsOf(src(21_540)), 21_540);
+  for (const bad of [
+    21_541,
+    '21541',
+    '1e999',
+    '-1e999',
+    Infinity,
+    -Infinity,
+    'Infinity',
+    '-Infinity',
+    '0x10',
+    undefined,
+    null,
+    '9'.repeat(65),
+  ]) {
+    assert.ok(Number.isNaN(expiresInSecondsOf(src(bad))), String(bad));
+  }
+  assert.ok(Number.isNaN(expiresInSecondsOf({})), 'no statement at all');
+  assert.ok(Number.isNaN(expiresInSecondsOf(null)), 'no source at all');
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('1e999')]).expiresInSeconds, null);
+  // Under the one-second floor the value is stated as-is (so
+  // service.js can fail that source as expired) but is not a
+  // usable expiry in the payload either.
+  assert.equal(expiresInSecondsOf(src(0.5)), 0.5);
   assert.equal(buildPayload('ABCDEFGHIJK', [src(0.5)]).expiresInSeconds, null);
   assert.equal(buildPayload('ABCDEFGHIJK', [src(1)]).expiresInSeconds, 1);
-  // JS-only spellings state nothing: the shared numeric check
-  // refuses them here exactly as in config.
-  assert.equal(expiresInSecondsOf(src('Infinity')), null);
-  assert.equal(expiresInSecondsOf(src('-Infinity')), null);
-  assert.equal(expiresInSecondsOf(src('0x10')), null);
-  assert.equal(expiresInSecondsOf(src(-Infinity)), -1);
 });
 
 test('trimPlayerResponse keeps only the fields shaping reads', () => {
@@ -920,6 +918,10 @@ test('DRC judgement reads only parameters named exactly xtags', () => {
     'https://x.example.com/plain?xtags=acont=original&foo=:drc=1',
     'https://x.example.com/plain?xtags=acont=original&foo=%3adrc%3d1',
     'https://x.example.com/plain?xtags=acont%3&foo=a:drc=1',
+    // Percent-spelled names and flags are not the plain
+    // spelling and flag nothing.
+    'https://x.example.com/plain?%78tags=drc=1',
+    'https://x.example.com/plain?foo=?xtags=acont=original&xtags=drc%3d1%zz',
   ]) {
     const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
       audioFmt({ itag: 251, bitrate: 141_000, url: 'https://x.example.com/drc?xtags=drc=1' }),
@@ -928,11 +930,11 @@ test('DRC judgement reads only parameters named exactly xtags', () => {
     assert.deepEqual(p.streams.audio.map((a) => a.url), [plainUrl], plainUrl);
   }
   // A real xtags parameter still flags the copy wherever it sits
-  // among the parameters, malformed percent sequences included.
+  // among the parameters.
   for (const drcUrl of [
     'https://x.example.com/drc?foo=1&xtags=drc=1',
     'https://x.example.com/drc?xtags=acont=original:drc=1&foo=bar',
-    'https://x.example.com/drc?foo=?xtags=acont=original&xtags=drc%3d1%zz',
+    'https://x.example.com/drc?foo=?xtags=acont=original&xtags=drc=1',
   ]) {
     const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
       audioFmt({ itag: 251, bitrate: 141_000, url: drcUrl }),
@@ -955,26 +957,29 @@ test('a whitespace-only quality label is null, a kept label is as stated', () =>
   assert.equal(p.streams.video.find((v) => v.itag === 136).quality, ' 720p ');
 });
 
-test('DRC judgement is unchanged by its fast negative path', () => {
+test('DRC judgement accepts only the plain xtags spelling', () => {
   // Each candidate is paired with a plain copy of the same
   // identity: the candidate survives exactly when it is not
-  // judged DRC. The spellings cover the fast path's edges —
-  // percent-encoded names and flags in either hex case, case
-  // variants that never spell the lowercase words, and flags
-  // outside an xtags parameter.
+  // judged DRC. Only a parameter named exactly "xtags" with a
+  // colon-separated segment exactly "drc=1" counts — percent-
+  // encoded names and flags, case variants, near-miss segments
+  // and flags outside an xtags parameter never do.
   const cases = [
     ['https://example.com/a?xtags=drc=1', true],
     ['https://example.com/a?xtags=acont=original:drc=1:lang=en', true],
-    ['https://example.com/a?%78tags=drc=1', true],
-    ['https://example.com/a?x%74a%67s=%64%72%63%3d%31', true],
-    ['https://example.com/a?xtags=drc%3D1', true],
-    ['https://example.com/a?xtags=acont%3Doriginal%3Adrc%3D1', true],
+    ['https://example.com/a?%78tags=drc=1', false],
+    ['https://example.com/a?x%74a%67s=%64%72%63%3d%31', false],
+    ['https://example.com/a?xtags=drc%3D1', false],
+    ['https://example.com/a?xtags=acont%3Doriginal%3Adrc%3D1', false],
     ['https://example.com/a?XTAGS=drc=1', false],
     ['https://example.com/a?xtags=DRC=1', false],
     ['https://example.com/a?xtags=%44rc=1', false],
     ['https://example.com/a?%58tags=drc=1', false],
     ['https://example.com/a?xtags=drc=10', false],
     ['https://example.com/a?xtags=drc=0', false],
+    ['https://example.com/a?xtags=acont=original:drc=10', false],
+    ['https://example.com/a?xtags=drc=1:lang=en', true],
+    ['https://example.com/a?xtags=acont=original%3Adrc=1', false],
     ['https://example.com/a?foo=drc=1', false],
     ['https://example.com/a?xtags=acont=original', false],
     ['https://example.com/a#?xtags=drc=1', false],

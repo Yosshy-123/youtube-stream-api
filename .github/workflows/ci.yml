@@ -158,9 +158,13 @@ jobs:
           # for the API call — and only it can be stopped by
           # the call failing. Renames list both paths, so
           # moving a source file under .github/ does not count
-          # as a workflow-only change. The API caps the list at
-          # 3000 files; a list that long gets a sentinel that
-          # closes the exemption instead of hiding its tail.
+          # as a workflow-only change. The API returns at most
+          # 3000 files, and renames make the line count run
+          # ahead of the file count, so 3000 lines is a
+          # conservative threshold: at or past it the list may
+          # be truncated (or merely rename-inflated), and a
+          # sentinel closes the exemption instead of trusting
+          # a tail that may not be there.
           : > "$RUNNER_TEMP/changed-files.txt"
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
@@ -173,11 +177,10 @@ jobs:
       - name: Compare package.json version with the base branch
         env:
           AUTHOR: ${{ github.event.pull_request.user.login }}
-          SENDER: ${{ github.event.sender.login }}
         run: |
           node "$RUNNER_TEMP/check-version-bump.js" \
             "$RUNNER_TEMP/base-package.json" package.json \
-            "$AUTHOR" "$SENDER" "$RUNNER_TEMP/changed-files.txt"
+            "$AUTHOR" "$RUNNER_TEMP/changed-files.txt"
 
   # Releases are cut from this workflow, after the full matrix
   # and the coverage gate pass on main, so a platform-specific

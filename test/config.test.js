@@ -1,13 +1,13 @@
 'use strict';
 // Config env parsing and pinned production constants: a set but
-// invalid PORT, CACHE_TTL_MS, proxy or PO-provider URL is a
-// startup error; unset or blank values take the default.
+// invalid PORT, CACHE_TTL_MS or proxy is a startup error; unset
+// or empty values take the default.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('child_process');
-const path = require('path');
-const { childEnv, freePort } = require('../test-helpers/common');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+const { childEnv } = require('../test-helpers/common');
 
 const configPath = path.join(__dirname, '..', 'src', 'config.js');
 
@@ -15,7 +15,7 @@ const configPath = path.join(__dirname, '..', 'src', 'config.js');
 // explicitly-listed child environment, so only what the test
 // states can move the values under test.
 const configEnv = (overrides = {}) =>
-  childEnv({ PORT: '', CACHE_TTL_MS: '', HTTPS_PROXY: '', POT_PROVIDER_URL: '', ...overrides });
+  childEnv({ PORT: '', CACHE_TTL_MS: '', HTTPS_PROXY: '', ...overrides });
 
 // Load src/config.js in a child (it reads the environment once,
 // at require) and report the whole spawn result. The script
@@ -35,16 +35,17 @@ const loadConfig = (env) => {
 };
 
 test('an invalid CACHE_TTL_MS or PORT is a startup error', () => {
-  // Non-numeric, zero, negative and sub-1ms values are operator
-  // errors, not a silent default or a way to disable the cache.
-  // JS-only spellings (NaN, Infinity, hex, digit separators) and
-  // a negative overflow are non-numeric here.
-  for (const ttl of ['abc', '30m', '0', '-1', '0.5', '-0.5', 'NaN', 'Infinity', '0x10', '1_000', '60000x', '-1e999']) {
+  // Anything but an unsigned integer spelling is an operator
+  // error, not a silent default or a way to disable the cache:
+  // signs, fractions, exponents, surrounding whitespace and
+  // JS-only spellings (NaN, Infinity, hex, digit separators)
+  // included.
+  for (const ttl of ['abc', '30m', '0', '-1', '+60000', '0.5', '1500.9', '6e4', '1e999', ' 60000', '60000 ', '   ', 'NaN', 'Infinity', '0x10', '1_000', '60000x', '060000']) {
     const r = runConfig({ CACHE_TTL_MS: ttl });
     assert.notEqual(r.status, 0, `CACHE_TTL_MS=${ttl} must fail at startup, not silently fall back`);
     assert.ok(r.stderr.includes('CACHE_TTL_MS'));
   }
-  for (const port of ['xyz', '0', '-1', '65536', '1.5', '8080x']) {
+  for (const port of ['xyz', '0', '-1', '+8080', '65536', '1.5', '8080x', ' 8080', '8080 ', '   ', '08080']) {
     const r = runConfig({ PORT: port });
     assert.notEqual(r.status, 0, `PORT=${port} must fail at startup, not silently fall back`);
     assert.ok(r.stderr.includes('PORT'));
@@ -59,36 +60,23 @@ test('valid CACHE_TTL_MS / PORT are honored; CACHE_TTL_MS is clamped to the URL 
   // replay dead URLs, so the value is clamped to that ceiling.
   const huge = loadConfig({ CACHE_TTL_MS: '999999999999' });
   assert.equal(huge.cacheTtlMs, 21_540_000);
-  assert.equal(loadConfig({ CACHE_TTL_MS: '1500.9' }).cacheTtlMs, 1_500);
-  assert.equal(loadConfig({ CACHE_TTL_MS: '   ' }).cacheTtlMs, 7_200_000);
-  // Overflow to Infinity is a huge number, not malformed: it
-  // clamps to the same ceiling.
-  assert.equal(loadConfig({ CACHE_TTL_MS: '1e999' }).cacheTtlMs, 21_540_000);
-  assert.equal(loadConfig({ CACHE_TTL_MS: '1e309' }).cacheTtlMs, 21_540_000);
+  // An integer spelling too large for a double still clamps to
+  // the same ceiling.
+  assert.equal(loadConfig({ CACHE_TTL_MS: '9'.repeat(400) }).cacheTtlMs, 21_540_000);
 });
 
-test('HTTPS_PROXY is read from the uppercase variable only', async () => {
+test('HTTPS_PROXY is read from the uppercase variable only', () => {
   const c = loadConfig({ HTTPS_PROXY: 'http://proxy.example:3128', https_proxy: 'http://lower.example:3128' });
   assert.equal(c.httpsProxy, 'http://proxy.example:3128');
   const lowerOnly = loadConfig({ HTTPS_PROXY: '', https_proxy: 'http://lower.example:3128' });
   assert.equal(lowerOnly.httpsProxy, null);
-  // A malformed POT_PROVIDER_URL is a startup error, never a
-  // silently token-less service.
-  // A currently-free ephemeral port, never a fixed one: the
-  // startup error must be the POT_PROVIDER_URL, not a port some
-  // other process already holds.
-  const port = await freePort();
-  for (const url of ['not a url', 'ftp://127.0.0.1:4416', 'http://']) {
-    const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-      env: childEnv({ PORT: String(port), POT_PROVIDER_URL: url }),
-      encoding: 'utf8',
-      timeout: 3_000,
-    });
-    assert.notEqual(r.status, 0, `POT_PROVIDER_URL=${url} must fail at startup`);
-    assert.match(`${r.stderr}${r.stdout}`, /POT_PROVIDER_URL|Invalid URL|pot/i);
+  // Values are read exactly as spelled: surrounding whitespace
+  // is not trimmed away.
+  for (const proxy of [' http://proxy.example:3128', 'http://proxy.example:3128 ', '   ']) {
+    const r = runConfig({ HTTPS_PROXY: proxy });
+    assert.notEqual(r.status, 0, `HTTPS_PROXY=${JSON.stringify(proxy)} must fail at startup`);
+    assert.ok(r.stderr.includes('HTTPS_PROXY'));
   }
-  const ok = loadConfig({ POT_PROVIDER_URL: 'http://127.0.0.1:4416' });
-  assert.equal(ok.potProviderUrl, 'http://127.0.0.1:4416');
 });
 
 test('production constants are pinned', () => {
@@ -107,10 +95,7 @@ test('production constants are pinned', () => {
   assert.equal(c.sessionMaxAgeMs, 6 * 3_600_000);
   assert.deepEqual(c.retryDelaysMs, [250, 750]);
   assert.equal(c.refusalCooldownMs, 20_000);
-  assert.equal(c.potTimeoutMs, 15_000);
-  assert.equal(c.potSoftTimeoutMs, 800);
   assert.equal(c.httpsProxy, null);
-  assert.equal(c.potProviderUrl, null);
 });
 
 test('apiKey is pinned to its exact value', () => {

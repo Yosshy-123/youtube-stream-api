@@ -9,7 +9,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('http');
+const http = require('node:http');
 const { request, freePort, waitFor } = require('../test-helpers/common');
 const { refusingProxy } = require('../test-helpers/agent');
 
@@ -23,7 +23,7 @@ test('server.js also boots in-process and logs its listening port', async (t) =>
   // cannot leak a listening server or handlers into the runner.
   const { proxy } = await refusingProxy(t);
 
-  const envKeys = ['PORT', 'HTTPS_PROXY', 'POT_PROVIDER_URL', 'CACHE_TTL_MS'];
+  const envKeys = ['PORT', 'HTTPS_PROXY', 'CACHE_TTL_MS'];
   const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
   const savedSignalListeners = new Map(
     ['SIGTERM', 'SIGINT'].map((signal) => [signal, process.listeners(signal)])
@@ -33,18 +33,39 @@ test('server.js also boots in-process and logs its listening port', async (t) =>
   const port = await freePort();
   process.env.PORT = String(port);
   process.env.HTTPS_PROXY = `http://127.0.0.1:${proxy.address().port}`;
-  process.env.POT_PROVIDER_URL = '';
   process.env.CACHE_TTL_MS = '';
   console.log = (...args) => logs.push(args.join(' '));
   let server = null;
   try {
-    require('../server.js');
+    // The probed port is not reserved: if another process claims
+    // it before the boot listens, server.js logs the failure and
+    // calls process.exit(1), which would kill the test process
+    // itself instead of failing this test. Swap exit out for the
+    // boot wait only, record the attempt, and judge it below as
+    // an ordinary assertion.
+    let bootExitCode = null;
+    const originalExit = process.exit;
+    process.exit = (code = 0) => {
+      bootExitCode = code;
+    };
+    try {
+      require('../server.js');
+      await waitFor(
+        () =>
+          bootExitCode !== null ||
+          logs.some((l) => l.includes(`listening on :${port}`)),
+        'the listening log line'
+      );
+    } finally {
+      process.exit = originalExit;
+    }
+    assert.equal(
+      bootExitCode,
+      null,
+      `boot must not exit (code ${bootExitCode}); logs: ${logs.join(' | ')}`
+    );
     // server.js exports nothing; find its http.Server among the
     // active handles so the test can close it afterwards.
-    await waitFor(
-      () => logs.some((l) => l.includes(`listening on :${port}`)),
-      'the listening log line'
-    );
     assert.ok(
       logs.some((l) => l.includes(`youtube-stream-api listening on :${port}`)),
       `listen callback logged, got: ${logs.join(' | ')}`

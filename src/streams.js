@@ -15,24 +15,26 @@ const { isNumericText } = require('./numeric');
 const { MAX_STREAM_URL_LIFETIME_SECONDS } = require('./url-lifetime');
 
 // Numeric fields arrive as strings; "0" is a real value and stays 0,
-// only a missing or unparseable value becomes null. Every numeric
-// field here is a count, size, rate or duration, so a negative value
-// is not a measurement at all: it becomes null the same way (and a
+// only a missing or unparseable value becomes null. A string value
+// counts only as unsigned integer text (numeric.js); a value that
+// arrives as a JSON number is taken as stated. Every numeric field
+// here is a count, size, rate or duration, so a negative value is
+// not a measurement at all: it becomes null the same way (and a
 // negative duration therefore falls through to the next source).
-// expiresInSeconds is the one exception at parse level: its raw
-// signed value is kept (see expiresInSecondsOf) so service.js can
-// tell "stated non-positive" (a failed fetch) from "not stated".
+// expiresInSeconds is the one exception at parse level: a finite
+// stated value at or under the URL-lifetime ceiling keeps its raw
+// signed value (see expiresInSecondsOf), so service.js can tell
+// "stated under one second" (an expired fetch) from an invalid
+// statement, which reads as NaN.
 // A numeric string longer than this is not a measurement: it is
-// refused before any trimming or pattern matching touches it, so
-// an absurd upstream string costs a length check, not a scan.
+// refused before any pattern matching touches it, so an absurd
+// upstream string costs a length check, not a scan.
 const MAX_NUMERIC_LENGTH = 64;
-const HEX_BYTE_RE = /^[0-9a-fA-F]{2}$/;
 const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
 const CODECS_PARAM_RE = /^\s*codecs\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]+))/i;
 const MIME_KIND_RE = /^(video|audio)\/[^/;\s]+/i;
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
-const IPV6_GROUP_RE = /^[0-9a-f]{1,4}$/;
 const numRaw = (v) => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
   if (typeof v !== 'string' || v.length > MAX_NUMERIC_LENGTH) return null;
@@ -132,22 +134,10 @@ const trackOf = (f) =>
     ? f.audioTrack
     : null;
 
-// A track id is normally a string ("en.4"). A numeric id is kept,
-// stringified for the payload, but its identity stays typed: the
-// number 7 and the string "7" are different tracks. The boundary is
-// the double itself: ids past 2^53 have already collapsed into one
-// number before they arrive, -0 and 0 are one identity, and a
-// non-finite number is no id at all. The returned key is the
-// identity/grouping form; id is the payload form (null when the
-// source gave no usable id).
-function trackIdOf(track) {
-  const raw = track?.id;
-  if (typeof raw === 'string' && raw !== '' && raw.length <= MAX_TRACK_ID_LENGTH) {
-    return { id: raw, key: ['s', raw] };
-  }
-  if (typeof raw === 'number' && Number.isFinite(raw)) return { id: String(raw), key: ['n', raw] };
-  return { id: null, key: null };
-}
+// A track id is a string ("en.4"); anything else — a number
+// included — is a missing id, null in the payload and in identity
+// alike.
+const trackIdOf = (track) => str(track?.id, MAX_TRACK_ID_LENGTH);
 
 // Every entry field is always present; a value the source did not
 // provide is null, never a missing key. A format is not dropped for
@@ -182,7 +172,7 @@ function audioEntry(f, mime) {
     size: num(f.contentLength),
     track: track
       ? {
-          id: trackIdOf(track).id,
+          id: trackIdOf(track),
           label: str(track.displayName, MAX_TRACK_LABEL_LENGTH),
           isDefault:
             typeof track.audioIsDefault === 'boolean' ? track.audioIsDefault : null,
@@ -195,103 +185,20 @@ function audioEntry(f, mime) {
 // A DRC copy is the same track with dynamic-range compression
 // baked in; upstream flags it in the URL's xtags parameter
 // ("drc=1", alone or inside "acont=original:drc=1:lang=en").
-// Fast negative: a flag needs a name spelling "xtags" and a segment
-// spelling "drc=1", each character plain or percent-encoded, exact
-// about case apart from the hex digits of "%3d". When either
-// spelling is absent the detailed scan cannot find a flag, so most
-// URLs are refused by two native scans; a spelling found only in
-// the path or fragment falls through to the detailed scan.
-const XTAGS_SPELLING_RE = /(?:x|%78)(?:t|%74)(?:a|%61)(?:g|%67)(?:s|%73)/;
-const DRC_SPELLING_RE = /(?:d|%64)(?:r|%72)(?:c|%63)(?:=|%3[dD])(?:1|%31)/;
+// Only the plain spelling counts: a query parameter named exactly
+// "xtags" whose value has a colon-separated segment exactly
+// "drc=1". The fragment is not part of the query, and an "xtags="
+// spelled inside another parameter's value is part of that value,
+// so parameters are judged whole rather than searched for.
 function isDrc(url) {
-  if (!XTAGS_SPELLING_RE.test(url) || !DRC_SPELLING_RE.test(url)) return false;
-  // The fragment is not part of the query: an xtags spelled there
-  // flags nothing, and a fragment after a real xtags value is not
-  // part of that value.
   const hash = url.indexOf('#');
   const beforeFragment = hash === -1 ? url : url.slice(0, hash);
   const question = beforeFragment.indexOf('?');
   if (question === -1) return false;
-  // Match a literal word at a position, each character plain or
-  // percent-encoded, without allocating: returns the position just
-  // past the word, or -1. Candidates come from a native regex scan
-  // and each fails within a few comparisons — no string per segment.
-  const matchWord = (text, start, word) => {
-    let i = start;
-    for (const ch of word) {
-      if (text[i] === ch) {
-        i++;
-      } else if (
-        text[i] === '%' &&
-        parseInt(text.slice(i + 1, i + 3), 16) === ch.charCodeAt(0) &&
-        HEX_BYTE_RE.test(text.slice(i + 1, i + 3))
-      ) {
-        i += 3;
-      } else {
-        return -1;
-      }
-    }
-    return i;
-  };
-  // Every xtags parameter counts, not just the first, and only a
-  // parameter whose name decodes to exactly "xtags": an "?xtags="
-  // spelled inside another parameter's value is part of that
-  // value.
-  const query = beforeFragment.slice(question + 1);
-  const parameterRe = /(?:^|&)(?=x|%78)/g;
-  let parameterMatch;
-  while ((parameterMatch = parameterRe.exec(query)) !== null) {
-    if (parameterMatch[0] === '') parameterRe.lastIndex++;
-    const nameStart = parameterMatch.index + parameterMatch[0].length;
-    const nameEnd = matchWord(query, nameStart, 'xtags');
-    if (nameEnd === -1 || query[nameEnd] !== '=') continue;
-    const valueStart = nameEnd + 1;
-    const amp = query.indexOf('&', valueStart);
-    const valueEnd = amp === -1 ? query.length : amp;
-    // The flag is one colon-separated segment of the value. Its
-    // value ends at a colon (plain or encoded), at the end of the
-    // parameter, or at a malformed / non-flag percent remainder
-    // ("drc=1%zz" still flags) — never at another digit or letter:
-    // drc=10 is a different value.
-    const flagsAt = (segmentStart) => {
-      const flagEnd = matchWord(query, segmentStart, 'drc=1');
-      if (flagEnd === -1 || flagEnd > valueEnd) return false;
-      if (flagEnd === valueEnd || query[flagEnd] === ':') return true;
-      if (query[flagEnd] !== '%') return false;
-      const hex = query.slice(flagEnd + 1, flagEnd + 3);
-      if (!HEX_BYTE_RE.test(hex)) return true; // malformed remainder
-      const byte = parseInt(hex, 16);
-      const isFlagChar =
-        (byte >= 0x30 && byte <= 0x39) ||
-        (byte >= 0x41 && byte <= 0x5a) ||
-        (byte >= 0x61 && byte <= 0x7a) ||
-        byte === 0x3d;
-      return byte === 0x3a || !isFlagChar;
-    };
-    // The value's first segment has no separator before it; it is
-    // a candidate alongside the separator-led ones.
-    if (flagsAt(valueStart)) return true;
-    // Separator-led segments, scanned only inside this value (a
-    // whole-query regex would walk later parameters' separators
-    // too). A separator is a plain or percent-spelled colon.
-    for (let i = valueStart; i < valueEnd; i++) {
-      let segmentStart = -1;
-      if (query[i] === ':') {
-        segmentStart = i + 1;
-      } else if (
-        query[i] === '%' &&
-        i + 2 < valueEnd &&
-        query[i + 1] === '3' &&
-        (query[i + 2] === 'a' || query[i + 2] === 'A')
-      ) {
-        segmentStart = i + 3;
-      }
-      if (segmentStart === -1 || segmentStart > valueEnd) continue;
-      const first = query[segmentStart];
-      const flagStart =
-        first === 'd' || (first === '%' && query.slice(segmentStart + 1, segmentStart + 3) === '64');
-      if (flagStart && flagsAt(segmentStart)) return true;
-    }
+  for (const parameter of beforeFragment.slice(question + 1).split('&')) {
+    const eq = parameter.indexOf('=');
+    if (eq === -1 || parameter.slice(0, eq) !== 'xtags') continue;
+    if (parameter.slice(eq + 1).split(':').includes('drc=1')) return true;
   }
   return false;
 }
@@ -317,7 +224,7 @@ function shapeVideo(formats) {
 // Audio identity is (itag, track): one itag exists once per
 // language track, and the payload keeps every track. DRC copies are
 // dropped when the plain copy of the same identity is present.
-// Order, stated once here: the primary group first — the default
+// Order: the primary group first — the default
 // track plus untracked entries such as surround, as one group
 // ordered by bitrate alone — then the other tracks grouped per
 // track by their best bitrate, bitrate desc inside each track.
@@ -339,13 +246,13 @@ function shapeAudio(formats) {
   // alongside the id, JSON-encoded so no id can forge a collision.
   const describe = ({ f, mime }) => {
     const track = trackOf(f);
-    const { key: trackIdKey } = trackIdOf(track);
+    const trackId = trackIdOf(track);
     return {
       f,
       mime,
       itag: num(f.itag),
       hasTrack: track !== null,
-      trackIdKey,
+      trackId,
       isDefault: track?.audioIsDefault === true,
       bitrate: num(f.bitrate) || 0, // sort key, computed once
       // Ordering group for non-primary tracks. A track with an id
@@ -354,8 +261,8 @@ function shapeAudio(formats) {
       // Entries whose track id is missing group by label instead,
       // so distinct id-less tracks do not merge into one group.
       groupKey:
-        trackIdKey !== null
-          ? JSON.stringify(['id', trackIdKey])
+        trackId !== null
+          ? JSON.stringify(['id', trackId])
           : JSON.stringify(['label', track !== null, str(track?.displayName, MAX_TRACK_LABEL_LENGTH)]),
     };
   };
@@ -373,9 +280,7 @@ function shapeAudio(formats) {
   const noteDropped = (entry, key) => {
     if (!entry.isDefault) return;
     droppedDefaultIdentities.add(key);
-    if (entry.trackIdKey !== null) {
-      droppedDefaultIds.add(JSON.stringify(entry.trackIdKey));
-    }
+    if (entry.trackId !== null) droppedDefaultIds.add(entry.trackId);
   };
   for (const wrapper of formats) {
     const f = wrapper.f;
@@ -384,7 +289,7 @@ function shapeAudio(formats) {
       kept.push(entry);
       continue;
     }
-    const key = JSON.stringify([entry.itag, entry.hasTrack, entry.trackIdKey]);
+    const key = JSON.stringify([entry.itag, entry.hasTrack, entry.trackId]);
     entry.identityKey = key;
     const prev = byIdentity.get(key);
     if (!prev) {
@@ -406,8 +311,8 @@ function shapeAudio(formats) {
   const defaultIds = new Set([
     ...droppedDefaultIds,
     ...kept
-      .filter((e) => e.isDefault && e.trackIdKey !== null)
-      .map((e) => JSON.stringify(e.trackIdKey)),
+      .filter((e) => e.isDefault && e.trackId !== null)
+      .map((e) => e.trackId),
   ]);
   const trackBest = new Map();
   const trackOrder = new Map();
@@ -420,7 +325,7 @@ function shapeAudio(formats) {
       !e.hasTrack ||
       e.isDefault ||
       (e.identityKey !== undefined && droppedDefaultIdentities.has(e.identityKey)) ||
-      (e.trackIdKey !== null && defaultIds.has(JSON.stringify(e.trackIdKey)));
+      (e.trackId !== null && defaultIds.has(e.trackId));
     if (!trackOrder.has(e.groupKey)) trackOrder.set(e.groupKey, trackOrder.size);
     if (!e.primary) {
       trackBest.set(e.groupKey, Math.max(trackBest.get(e.groupKey) ?? 0, e.bitrate));
@@ -449,48 +354,12 @@ function shapeAudio(formats) {
 // The URL conditions in full are the contract in docs/api.md
 // (形式URLの条件); the reason for them is that the payload is
 // handed to clients that fetch these URLs, so an upstream answer
-// naming a non-public destination — private, loopback, link-local,
-// metadata, reserved names — would aim those clients at internal
-// addresses. The raw text is checked as well as the parsed URL:
-// the parser silently strips some control characters and treats a
-// backslash as a path delimiter, so a URL spelled with either is
-// not the URL it parses as. The parser has already normalized
-// exotic IPv4 spellings to dotted decimal by the time the hostname
-// is judged here.
-const isNonPublicIpv4 = (a, b, c) =>
-  a === 0 || // "this host on this network" 0.0.0.0/8
-  a === 10 || // private
-  a === 127 || // loopback
-  (a === 169 && b === 254) || // link-local, metadata included
-  (a === 172 && b >= 16 && b <= 31) || // private
-  (a === 192 && b === 168) || // private
-  (a === 100 && b >= 64 && b <= 127) || // CGNAT shared space
-  (a === 198 && (b === 18 || b === 19)) || // benchmarking
-  (a === 192 && b === 0 && (c === 0 || c === 2)) || // protocol assignments / TEST-NET-1
-  (a === 198 && b === 51 && c === 100) || // TEST-NET-2 (documentation)
-  (a === 203 && b === 0 && c === 113) || // TEST-NET-3 (documentation)
-  (a === 192 && b === 88 && c === 99) || // deprecated 6to4 relay anycast
-  a >= 224; // multicast and reserved, broadcast included
-
-// The eight 16-bit groups of an IPv6 literal, or null when the
-// spelling is not one. The URL parser has already normalized
-// the literal — an embedded dotted IPv4 tail arrives as hex
-// groups ("::ffff:127.0.0.1" as "::ffff:7f00:1") — so only hex
-// groups are spelled here.
-const ipv6Groups = (host) => {
-  const halves = host.split('::');
-  if (halves.length > 2) return null;
-  const parse = (part) =>
-    part === '' ? [] : part.split(':').map((g) => (IPV6_GROUP_RE.test(g) ? parseInt(g, 16) : NaN));
-  const head = parse(halves[0]);
-  const tail = halves.length === 2 ? parse(halves[1]) : [];
-  const groups =
-    halves.length === 2
-      ? [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail]
-      : head;
-  return groups.length === 8 && groups.every((g) => Number.isInteger(g)) ? groups : null;
-};
-
+// naming a non-public destination — an IP literal, a reserved
+// name — would aim those clients at internal addresses. The raw
+// text is checked as well as the parsed URL: the parser silently
+// strips some control characters and treats a backslash as a path
+// delimiter, so a URL spelled with either is not the URL it
+// parses as.
 // Reserved / special-use suffixes that never name a public
 // stream host: mDNS and local-network names, internal
 // namespaces, and overlay-network names (Tor / I2P) a client
@@ -500,7 +369,7 @@ const NON_PUBLIC_SUFFIXES = [
   'local',
   'internal',
   'localdomain',
-  'home.arpa',
+  'arpa',
   'lan',
   'home',
   'corp',
@@ -518,7 +387,11 @@ const NON_PUBLIC_SUFFIXES = [
 
 const isNonPublicHost = (hostname) => {
   let host = hostname.toLowerCase();
-  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  // An IP-literal host is refused outright: a stream URL names a
+  // DNS host, and no literal needs judging by range. The URL
+  // parser brackets IPv6 literals and normalizes IPv4 spellings
+  // to dotted decimal, so these two shapes are every literal.
+  if (host.startsWith('[') || IPV4_RE.test(host)) return true;
   // A trailing dot names the same host ("localhost." is
   // localhost, "printer.local." is mDNS): judge the name without
   // it, or the dot walks straight past every suffix rule below.
@@ -526,43 +399,9 @@ const isNonPublicHost = (hostname) => {
   host = host.replace(/\.+$/, '');
   // The bare suffix itself is refused too, like the
   // single-label names it stands for.
-  if (NON_PUBLIC_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) {
-    return true;
-  }
-  const v4 = host.match(IPV4_RE);
-  if (v4) return isNonPublicIpv4(Number(v4[1]), Number(v4[2]), Number(v4[3]));
-  if (host.includes(':')) {
-    // IPv6 literal (zone ids never name a public stream host).
-    if (host.includes('%')) return true;
-    const groups = ipv6Groups(host);
-    if (!groups) return true;
-    // Only global unicast (2000::/3) can be a public destination.
-    // Everything outside it is refused as a class — unspecified
-    // and loopback, IPv4-mapped / translated / compatible forms,
-    // NAT64 (64:ff9b::/96 and its local-use sibling), discard
-    // (100::/64), SRv6 SIDs (5f00::/16), unique-local,
-    // site-local (fec0::/10), link-local and multicast — instead
-    // of enumerating each range and leaking the next spelling of
-    // an embedded or internal address.
-    if ((groups[0] & 0xe000) !== 0x2000) return true;
-    // Inside global unicast, the special-purpose ranges that are
-    // not ordinary public hosts are refused too: the
-    // documentation prefixes, and the IETF protocol-assignment
-    // block 2001::/23, which carries Teredo tunnelling (an
-    // obfuscated embedded IPv4), benchmarking and ORCHID
-    // identifiers among its assignments.
-    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true; // documentation
-    if (groups[0] === 0x3fff && groups[1] < 0x1000) return true; // documentation 3fff::/20
-    if (groups[0] === 0x2001 && groups[1] < 0x0200) return true; // 2001::/23
-    // 6to4 (2002::/16) routes to its embedded IPv4: judged by
-    // that address, so a private embedded address is refused
-    // while a public one stays usable.
-    if (groups[0] === 0x2002) {
-      return isNonPublicIpv4(groups[1] >> 8, groups[1] & 0xff, groups[2] >> 8);
-    }
-    return false;
-  }
-  return false;
+  return NON_PUBLIC_SUFFIXES.some(
+    (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+  );
 };
 
 const isUsableUrl = (url) => {
@@ -592,7 +431,7 @@ const isUsableUrl = (url) => {
   // A DNS name must be well-formed and dotted (hostname.js): a
   // single label could be expanded by a resolver's search
   // domains into an internal name the URL never spelled. IP
-  // literals are judged by isNonPublicHost above.
+  // literals are refused by isNonPublicHost above.
   return isWellFormedHostname(parsed.hostname, { requireDot: true });
 };
 
@@ -644,10 +483,11 @@ const adaptiveFormats = (data) =>
 
 const hasUsableStreams = (data) => adaptiveFormats(data).some(isUsableFormat);
 
-// One source carries both groups. service.js requires this of the
-// track-complete source and of ANDROID_VR separately before a payload counts
-// as complete: a video-only source merged with an audio-only source
-// fills both payload groups without either source being whole.
+// One source carries both groups. service.js uses this for the
+// completeness judgement (with a stable-404 exception for the
+// other side): a video-only source merged with an audio-only
+// source fills both payload groups without either source being
+// whole.
 const hasVideoAndAudio = (data) => {
   let video = false;
   let audio = false;
@@ -661,37 +501,20 @@ const hasVideoAndAudio = (data) => {
   return false;
 };
 
-// The URL lifetime one source states, in seconds (null when it
-// does not state one), capped at the stream URL lifetime
-// (url-lifetime.js). A stated non-positive value is returned as
-// stated: service.js
-// treats it as a failed fetch, so it must not collapse into the
-// "not stated" null here.
+// The URL lifetime one source states, in seconds. A finite stated
+// value at or under the stream URL lifetime ceiling
+// (url-lifetime.js) is returned as stated — a number, or an
+// unsigned integer string within MAX_NUMERIC_LENGTH — including a
+// sub-second or non-positive one, which service.js treats as an
+// expired fetch. Everything else is NaN, the invalid-statement
+// verdict service.js treats as a failed fetch: no statement at
+// all, a value of the wrong type or spelling, a numeric string
+// past MAX_NUMERIC_LENGTH, or a stated lifetime past the ceiling.
+// No invalid statement collapses into a usable or merely-expired
+// value, and none is capped into validity.
 const expiresInSecondsOf = (data) => {
-  const raw = data?.streamingData?.expiresInSeconds;
-  const v = numRaw(raw);
-  if (v !== null) return Math.min(v, MAX_STREAM_URL_LIFETIME_SECONDS);
-  // A stated magnitude that overflows to Infinity ("1e999", or a
-  // JSON number past the double range) is a stated lifetime, not
-  // a missing one: a huge positive value caps at the usual
-  // ceiling instead of collapsing into "not stated", and a huge
-  // negative one stays a stated non-positive value for
-  // service.js's expired-fetch judgement.
-  if (typeof raw === 'number') {
-    if (raw === Infinity) return MAX_STREAM_URL_LIFETIME_SECONDS;
-    if (raw === -Infinity) return -1;
-    return null;
-  }
-  if (
-    typeof raw === 'string' &&
-    raw.length <= MAX_NUMERIC_LENGTH &&
-    isNumericText(raw)
-  ) {
-    const n = Number(raw);
-    if (n === Infinity) return MAX_STREAM_URL_LIFETIME_SECONDS;
-    if (n === -Infinity) return -1;
-  }
-  return null;
+  const v = numRaw(data?.streamingData?.expiresInSeconds);
+  return v === null || v > MAX_STREAM_URL_LIFETIME_SECONDS ? NaN : v;
 };
 
 function groupStreams(adaptiveSources) {
@@ -738,13 +561,15 @@ function buildPayload(id, adaptiveSources) {
     ),
     duration: num(first((d) => d.videoDetails?.lengthSeconds, (v) => num(v) !== null)),
     // The merged set is only as long-lived as its shortest-lived
-    // source: the minimum stated lifetime, excluding sources that
-    // state none and sub-second lifetimes (already-dead sources do
-    // not drag the minimum down). Null when none qualify.
+    // source: the minimum stated lifetime. An invalid statement
+    // (NaN, see expiresInSecondsOf) and a sub-second lifetime are
+    // both excluded — neither is a lifetime the merged set can
+    // claim, and an already-dead source does not drag the minimum
+    // down. Null when none qualify.
     expiresInSeconds: (() => {
       const values = adaptiveSources
         .map((d) => expiresInSecondsOf(d))
-        .filter((v) => v !== null && v >= MIN_EXPIRES_IN_SECONDS);
+        .filter((v) => v >= MIN_EXPIRES_IN_SECONDS);
       return values.length ? Math.min(...values) : null;
     })(),
     streams,
@@ -760,7 +585,7 @@ function buildPayload(id, adaptiveSources) {
 // the trimmed copy supports the checks that run on a cached answer
 // (shaping, usability, expiry, video identity, format count), not
 // every judgement the original supported. Within that scope,
-// presence is preserved and values past their sanity caps are
+// the retained fields are kept, and values past their sanity caps are
 // dropped only where they already read as missing/unusable, so no
 // verdict changes. The format count is preserved too (an unusable
 // entry trims to an empty object, still counted, still unusable).
@@ -792,8 +617,7 @@ const trimFormat = (f) => {
   const track = trackOf(f);
   if (track) {
     const trimmedTrack = {};
-    if ('id' in track && (track.id === null || typeof track.id !== 'object') &&
-        !(typeof track.id === 'string' && track.id.length > MAX_TRACK_ID_LENGTH)) {
+    if (typeof track.id === 'string' && track.id.length <= MAX_TRACK_ID_LENGTH) {
       trimmedTrack.id = track.id;
     }
     if ('displayName' in track && typeof track.displayName === 'string' &&

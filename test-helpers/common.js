@@ -3,16 +3,19 @@
 // purpose: node --test executes every .js file under test/, so a
 // helper placed there would run as an (empty) test file itself.
 
-const http = require('http');
+const http = require('node:http');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Poll until the condition holds, instead of sleeping a fixed
 // span and hoping it was long enough. The condition may be
 // async (a poll that itself asks the thing under test); it is
-// awaited each round.
-const waitFor = async (cond, what) => {
-  const deadline = Date.now() + 10_000;
+// awaited each round. The deadline defaults to ten seconds; a
+// wait whose own mechanism runs near that bound (a CONNECT
+// deadline, say) states a longer one, inside the per-test
+// timeout, so load alone cannot fail it first.
+const waitFor = async (cond, what, timeoutMs = 10_000) => {
+  const deadline = Date.now() + timeoutMs;
   while (!(await cond())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await sleep(5);
@@ -22,8 +25,8 @@ const waitFor = async (cond, what) => {
 // The same poll for tests running under mocked timers, where
 // setTimeout never fires on its own: setImmediate is not
 // mocked, so the poll still yields to real I/O.
-const waitForImmediate = async (cond, what) => {
-  const deadline = Date.now() + 10_000;
+const waitForImmediate = async (cond, what, timeoutMs = 10_000) => {
+  const deadline = Date.now() + timeoutMs;
   while (!(await cond())) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setImmediate(r));
@@ -66,6 +69,10 @@ const childEnv = (overrides) => {
 const request = (port, method, urlPath) =>
   new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath }, (res) => {
+      // Decode as a stream, not chunk by chunk: a multi-byte
+      // character split across chunks would garble if each
+      // chunk were stringified on its own.
+      res.setEncoding('utf8');
       let body = '';
       res.on('data', (c) => (body += c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));

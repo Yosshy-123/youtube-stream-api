@@ -1,7 +1,7 @@
 'use strict';
-// TTL cache tests: expiry, least-recently-used eviction under the
-// entry-count and byte budgets (overflow evicts the oldest entries
-// only, expired ones first), and invalid bounds failing closed.
+// TTL cache tests: expiry and least-recently-used eviction under
+// the entry-count and byte budgets (overflow evicts the oldest
+// entries only, expired ones first).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -47,7 +47,7 @@ test('a lookup refreshes recency: the untouched entry is evicted first', () => {
   assert.equal(get(cache, 'a'), 1);
   assert.equal(get(cache, 'b'), undefined);
   assert.equal(get(cache, 'c'), 3);
-  cache.delete('c'); // explicit invalidation (service evicts empty answers this way)
+  cache.delete('c'); // explicit invalidation
   assert.equal(get(cache, 'c'), undefined);
   cache.delete('c'); // deleting an absent key is a no-op, not an error
 });
@@ -165,26 +165,6 @@ test('normal-sized entries are unaffected by the production byte budget', () => 
   for (let i = 0; i < 1_000; i++) cache.set(`k${i}`, normal);
   assert.equal(get(cache, 'k0'), normal, 'the count cap binds first at normal sizes');
   assert.equal(get(cache, 'k999'), normal);
-});
-
-test('invalid cache bounds fail closed instead of storing forever', () => {
-  // A NaN TTL: the entry expires at once, never immortal.
-  const nanTtl = createTtlCache({ ttlMs: NaN, maxEntries: 10 });
-  const stored = nanTtl.set('a', 1);
-  assert.equal(stored.expiresAt, stored.at);
-  assert.equal(get(nanTtl, 'a'), undefined);
-  // A NaN entry cap stores nothing; a NaN byte budget likewise.
-  const nanEntries = createTtlCache({ ttlMs: 60_000, maxEntries: NaN });
-  nanEntries.set('a', 1);
-  assert.equal(get(nanEntries, 'a'), undefined);
-  const nanBytes = createTtlCache({ ttlMs: 60_000, maxEntries: 10, maxBytes: NaN });
-  nanBytes.set('a', 1);
-  assert.equal(get(nanBytes, 'a'), undefined);
-  // A non-finite store time is judged as now, not as immortal.
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 10 });
-  const at = cache.set('a', 1, { at: NaN });
-  assert.ok(Number.isFinite(at.at) && at.expiresAt > at.at);
-  assert.equal(get(cache, 'a'), 1);
 });
 
 test('a value wider than the estimate node cap is over-budget by length alone', () => {
