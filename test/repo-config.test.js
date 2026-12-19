@@ -240,9 +240,15 @@ test('package.json gate scripts and CI agree, and CI runs node directly', () => 
   assert.ok(thresholds, 'coverage script states its three thresholds');
   assert.ok(
     read('docs/development.md').includes(
-      `行${thresholds[1]}% / 分岐${thresholds[2]}% / 関数${thresholds[3]}%`
+      `line ${thresholds[1]}% / branch ${thresholds[2]}% / function ${thresholds[3]}%`
     ),
     'docs/development.md must state the coverage thresholds package.json enforces'
+  );
+  assert.ok(
+    read('docs/ja/development.md').includes(
+      `行${thresholds[1]}% / 分岐${thresholds[2]}% / 関数${thresholds[3]}%`
+    ),
+    'docs/ja/development.md must state the coverage thresholds package.json enforces'
   );
 });
 
@@ -420,12 +426,21 @@ test('the base-branch checker is one self-contained file', () => {
 test('documentation links and anchors resolve', () => {
   const docFiles = [
     'README.md',
+    'README.ja.md',
     'API.md',
+    'API.ja.md',
+    'CONTRIBUTING.md',
+    'CONTRIBUTING.ja.md',
     ...fs
       .readdirSync(path.join(root, 'docs'))
       .filter((name) => name.endsWith('.md'))
       .sort()
       .map((name) => `docs/${name}`),
+    ...fs
+      .readdirSync(path.join(root, 'docs', 'ja'))
+      .filter((name) => name.endsWith('.md'))
+      .sort()
+      .map((name) => `docs/ja/${name}`),
   ];
   // Fenced code is example text, not prose: its #-comments are
   // not headings and its bracketed text is not links.

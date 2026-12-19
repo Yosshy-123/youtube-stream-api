@@ -1,162 +1,202 @@
-# 開発
+# Development
 
-## ローカルでの確認
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/development.md)
+
+## Contents
+
+- [Local checks](#local-checks)
+- [Scripts](#scripts)
+- [Changing the Innertube client definitions](#changing-the-innertube-client-definitions)
+- [CI](#ci)
+  - [Required checks](#required-checks)
+  - [Automatic disabling of the weekly schedule](#automatic-disabling-of-the-weekly-schedule)
+- [Changes and versioning](#changes-and-versioning)
+  - [Version bump check](#version-bump-check)
+  - [Pull requests that change workflows](#pull-requests-that-change-workflows)
+- [Changing files and layout](#changing-files-and-layout)
+- [CI failures and flakes](#ci-failures-and-flakes)
+- [Release automation](#release-automation)
+  - [Release notes](#release-notes)
+  - [Scan range and backfilling](#scan-range-and-backfilling)
+  - [Fail-closed states and recovery](#fail-closed-states-and-recovery)
+
+## Local checks
 
 ```bash
-npm test               # テスト
-npm run test:coverage  # カバレッジゲート（行95% / 分岐90% / 関数90%）
-npm run check          # 構文チェック等（下記）
+npm test               # tests
+npm run test:coverage  # coverage gate (line 95% / branch 90% / function 90%)
+npm run check          # syntax checks and more (see below)
 ```
 
-依存パッケージはないため、インストール作業は不要です（Node.js 22以降。ただしカバレッジゲートの閾値フラグはNode.js 22.8以降で使えるため、`npm run test:coverage` には22.8以降が必要です）。
+There are no dependency packages, so no installation is needed (Node.js 22 or later; the coverage gate's threshold flags, however, are available only from Node.js 22.8, so `npm run test:coverage` requires 22.8 or later).
 
-## スクリプト一覧
+## Scripts
 
-開発・CI用スクリプトは、サーバー実行時には読み込まれません（ソースには含まれます）。
+Development and CI scripts are not loaded when the server runs (they are included in the source).
 
-| スクリプト | 役割 |
+| Script | Role |
 |---|---|
-| `scripts/check-syntax.js` | `npm run check` の実体。構文チェックとツリー検証（下記） |
-| `scripts/check-version-bump.js` | PRでversionが上がっているかの検証（[version bumpチェック](#version-bumpチェック)） |
-| `scripts/create-releases.js` | タグとGitHub Releaseの作成（[リリース自動化](#リリース自動化)） |
+| `scripts/check-syntax.js` | What `npm run check` actually runs. Syntax checks and tree validation (see below) |
+| `scripts/check-version-bump.js` | Verifies that the version was bumped in a PR ([Version bump check](#version-bump-check)) |
+| `scripts/create-releases.js` | Creates tags and GitHub Releases ([Release automation](#release-automation)) |
 
-`npm run check` は `scripts/check-syntax.js` を実行し、次を行います。
+`npm run check` runs `scripts/check-syntax.js`, which does the following.
 
-- テスト・テストヘルパー・スクリプトを含む `.js` ファイルの構文チェック。実行はせず、`vm.compileFunction` で構文だけを検査します（ルートの `.git/` を除きます。深い階層の `.git/` 配下の `.js` は対象です）。`.js` はCommonJSの形で検査されるため、`import`・`export`・top-level awaitはエラーになります。`.mjs`・`.cjs` 等、`.js` 以外の拡張子のファイルは構文チェックの対象ではありません。引数で対象ツリーのルートを指定できます（既定はリポジトリのルートです）。
-- `.github/` 配下のYAMLは検証しません。GitHub自身が解析し、解析できないワークフローは必須チェックが報告されずマージが止まります。ワークフロー以外のYAML（`dependabot.yml`、`release.yml`）の解析エラーはマージを止めないため、変更時は内容を確認してください。
-- 検査対象が1件もないツリーは、合格ではなくエラーです。
-- ルートの `.git/` の外にある `node_modules`（深さは問いません）・`.gitmodules`・シンボリックリンクを含むツリーの拒否（除外されるのはルートの `.git/` の中身だけです。ルートの `.git` 自体がシンボリックリンクの場合も拒否されます。依存もサブモジュールもないため、それらはチェックを迂回する経路にしかなりません）
+- Syntax-checks `.js` files, including tests, test helpers, and scripts. It does not execute them; it checks syntax only, with `vm.compileFunction` (excluding the root `.git/`; `.js` files under a `.git/` at a deeper level are in scope). Because `.js` is checked as CommonJS, `import`, `export`, and top-level await are errors. Files with extensions other than `.js`, such as `.mjs` and `.cjs`, are not syntax-checked. The root of the tree to check can be given as an argument (the default is the repository root).
+- YAML under `.github/` is not validated. GitHub itself parses it, and a workflow that cannot be parsed does not report the required checks, so merging is blocked. A parse error in non-workflow YAML (`dependabot.yml`, `release.yml`) does not block merging, so check the contents when changing them.
+- A tree with nothing to check is an error, not a pass.
+- Rejects a tree containing `node_modules` (at any depth), `.gitmodules`, or symbolic links outside the root `.git/` (only the contents of the root `.git/` are excluded; if the root `.git` itself is a symbolic link, that is also rejected; with no dependencies and no submodules, those would only serve to bypass the checks).
 
-`npm test` と `npm run test:coverage` では、テストは1件あたり60秒で打ち切られます（`--test-timeout=60000`）。CIでもnpmスクリプトではなくnodeを直接実行し、同じテスト単位のタイムアウトを付けます。
+`scripts/check-syntax.js` and `scripts/create-releases.js` import shared
+helpers (semver parsing/comparison and log sanitizing) from
+`scripts/check-version-bump.js`, so that file's self-contained constraint
+also protects its importers. Release subprocesses receive an allowlisted
+environment plus explicit overrides, never the whole ambient environment,
+so ambient `GIT_*` / `GH_*` variables cannot redirect git or gh; each
+subprocess is bounded by a 60-second timeout and a 16 MiB output cap.
 
-## Innertubeクライアント定義を変更するとき
+In `npm test` and `npm run test:coverage`, each test is cut off at 60 seconds (`--test-timeout=60000`). CI likewise runs node directly rather than via npm scripts, with the same per-test timeout. The coverage thresholds and test timeout are duplicated in `package.json` and the CI workflow by design; change all copies together.
 
-取得経路の版数などは `src/clients.js` が正です。版数を変える場合は、次を確認してください。
+## Changing the Innertube client definitions
 
-- 版数と、それに付随する表記（ユーザーエージェント等）が互いに矛盾しないこと
-- その経路がURL付きの適応形式を返すこと。形式が返ってもURLが付いていない場合は、予備経路として使えません。返るURLはRange GETで実際に取得できることも確認してください
-- クライアントIDヘッダー、デバイス・OS・ロケールの表記、経路の役割（トラック完全経路、サラウンド音声の取得元など）への影響。署名の解読が必要なクライアントは使わないこと
-- テスト（モック）で確認できる範囲と、実上流でしか確認できない範囲（実際に形式とURLが返るか、拒否されないか）を分け、実上流の確認結果をモックの成功で代用しないこと
+`src/clients.js` is the source of truth for fetch-route versions and the like. When changing a version, check the following.
+
+- That the version and its accompanying details (user agent and so on) do not contradict each other
+- That the route returns adaptive formats with URLs. If formats are returned but have no URLs, it cannot be used as a fallback route. Also check that the returned URLs can actually be fetched with a Range GET
+- The impact on the client ID header, the device/OS/locale details, and the route's role (track-complete route, source of surround audio, and so on). Do not use a client that requires signature deciphering
+- Separate what can be checked by tests (mocks) from what can only be checked against the real upstream (whether formats and URLs are actually returned, whether it is refused), and do not treat mock success as a substitute for checking against the real upstream
 
 ## CI
 
-CIワークフローは、mainへのpush、Pull Request（base付け替えを含む）、手動実行、週次スケジュールで走ります。
+The CI workflow runs on pushes to main, Pull Requests (including base retargeting), manual runs, and a weekly schedule.
 
-| ジョブ | 内容 | タイムアウト |
+| Job | Contents | Timeout |
 |---|---|---|
-| `test` | 7通りのマトリクス（Ubuntu×Node 22/24/26、Windows×Node 22/26、macOS×Node 22/26）で構文チェックとテストをnodeで直接実行する。カバレッジゲート（閾値は[ローカルでの確認](#ローカルでの確認)が正です）はUbuntu×Node 26のレッグでカバレッジフラグ付きで実行する | 10分 |
-| `all tests` | `test` だけに依存し、マトリクス全体が成功したときだけ成功する集約ジョブ（必須チェック名は `all tests`） | 5分 |
-| `version bump` | Pull Request時のみ。versionが上がっているか検証する（下記） | 5分 |
-| `release` | mainで `test` が成功した後にリリースを作成する（下記） | 10分 |
+| `test` | Runs syntax checks and tests directly with node in a 7-way matrix (Ubuntu × Node 22/24/26, Windows × Node 22/26, macOS × Node 22/26). The coverage gate (see [Local checks](#local-checks) for the thresholds) runs with coverage flags on the Ubuntu × Node 26 leg | 10 minutes |
+| `all tests` | An aggregate job depending only on `test`, succeeding only when the whole matrix succeeds (the required check name is `all tests`) | 5 minutes |
+| `version bump` | Pull Requests only. Verifies that the version was bumped (see below) | 5 minutes |
+| `release` | Creates releases after `test` succeeds on main (see below) | 10 minutes |
 
-CodeQLは別ワークフローで走ります。トリガーはmainへのpush、Pull Request（base付け替えを含む）、手動実行、週次スケジュールで、対象はjavascript-typescript、クエリは`security-extended`、ジョブのタイムアウトは30分です。その成否はリリース作成の条件には含まれません。
+CodeQL runs in a separate workflow. Its triggers are pushes to main, Pull Requests (including base retargeting), manual runs, and a weekly schedule; the target is javascript-typescript, the queries are `security-extended`, and the job timeout is 30 minutes. Its outcome is not included in the conditions for release creation.
 
-手動実行は任意のブランチで走りますが、リリース作成はmainの場合だけです。Pull Requestの編集（タイトル等を含む）でも再実行されます。スケジュールは既定ブランチでのみ走ります。テストマトリクスは失敗したレッグがあっても全レッグが完走します。
+Workflow runs are grouped by concurrency keys so superseded pull-request
+checks do not pile up, while release creation runs are serialized and a
+running release is not cancelled; see the workflow files for the exact
+grouping. Permissions are least-privilege per job: the workflows
+default to `contents: read`, the `all tests` gate has no permissions, the
+`version bump` job additionally reads pull requests, only the `release` job
+has `contents: write`, and CodeQL additionally has `security-events: write`
+and `actions: read`. The default branch is assumed to be `main`; the release
+job itself only runs for `refs/heads/main`.
 
-### 必須チェック
+Manual runs can run on any branch, but release creation is only for main. Editing a Pull Request (including its title and so on) also re-runs them. Schedules run only on the default branch. The test matrix runs all legs to completion even if some legs fail.
 
-マージに必須のチェックは次の3つです。これらはリポジトリ内のファイルではなく、GitHubのブランチ保護設定で必須化されています。ジョブ名を変更する場合は、ブランチ保護側の必須チェック名も同時に追随させてください。
+### Required checks
 
-| チェック名 | 実体 |
+The checks required for merging are the following three. These are made required not by files in the repository but by GitHub's branch protection settings. When changing a job name, update the required check name on the branch protection side at the same time.
+
+| Check name | What it is |
 |---|---|
-| `all tests` | CIワークフローの集約ジョブ |
-| `version bump` | CIワークフローのversion検証ジョブ |
-| `analyze (javascript-typescript)` | CodeQLワークフローの解析ジョブ |
+| `all tests` | The CI workflow's aggregate job |
+| `version bump` | The CI workflow's version verification job |
+| `analyze (javascript-typescript)` | The CodeQL workflow's analysis job |
 
-ブランチ保護のその他の設定（最新化の必須、承認数、force push・削除の禁止など）もリポジトリ外の設定であり、この文書では保証しません。設定を変更した場合は、この節も合わせて更新してください。
+Other branch protection settings (requiring branches to be up to date, the number of approvals, prohibiting force pushes and deletion, and so on) are also settings outside the repository and are not guaranteed by this document. When changing the settings, update this section as well.
 
-DependabotはGitHub Actionsの更新だけを週次で監視します（npm依存はありません）。設定の正は `.github/dependabot.yml` です。新しいversionの公開から7日間はPRを作りません（この遅延はDependabotの設定であり、拒否時のクールダウンとは別概念です。セキュリティ更新には適用されず、遅延なくPRが作られます）。開いているPRは最大5件までです。
-version更新では、codeql-actionはmajorを含めて1つのPRにまとまり、その他のActionはminor/patchがまとまってmajorは個別PRになります。セキュリティ更新でもcodeql-actionはinit/analyzeのペアで1つのPRにまとまり、その他のActionは個別PRになります。
+Dependabot monitors only GitHub Actions updates, weekly (there are no npm dependencies). `.github/dependabot.yml` is the source of truth for its configuration. It does not create a PR until 7 days after a new version is published (this delay is a Dependabot setting and is a separate concept from the cooldown on refusal; it does not apply to security updates, for which PRs are created without delay). At most 5 PRs are open at once.
+For version updates, codeql-action is grouped into one PR including majors, and other Actions have minor/patch grouped and majors as individual PRs. For security updates as well, codeql-action is grouped into one PR as an init/analyze pair, and other Actions are individual PRs.
 
-### 週次スケジュールの自動無効化
+### Automatic disabling of the weekly schedule
 
-公開リポジトリでは、リポジトリに60日間活動がないと、スケジュール実行のあるワークフローはGitHubにより自動で無効化されます。無効化されている間、週次スケジュール（リリースの後追い作成とCodeQLの再スキャン）は走りません。
+In a public repository, if the repository has no activity for 60 days, workflows with scheduled runs are automatically disabled by GitHub. While disabled, the weekly schedules (backfilling release creation and CodeQL re-scans) do not run.
 
-再有効化するには、GitHubのActionsタブで対象ワークフローを選び、「Enable workflow」を押してください（ワークフローごとに必要です）。再有効化後は、mainでCIワークフローを手動実行すれば、未作成のリリースをその場で後追い作成できます。
+To re-enable, select the workflow in GitHub's Actions tab and click "Enable workflow" (this is required per workflow). After re-enabling, manually running the CI workflow on main backfills any uncreated releases on the spot.
 
-## 変更とversion運用
+## Changes and versioning
 
-変更はブランチ＋Pull Requestで行い、`package.json` の `version` を変更の規模に応じて上げます。互換性を壊す変更はmajor、機能追加はminor、修正はpatchを目安にします。docs・テスト・CIのみの変更でも、Dependabotの免除に当たる場合を除き、versionの引き上げが必要です（マージされるとリリースが作られます）。PRには内容に応じて `feature`・`fix` 等のラベルを付けてください（分類は[リリースノート](#リリースノート)を参照してください）。
+Changes are made on a branch and merged by Pull Request, and `version` in `package.json` is bumped in line with the size of the change. As a guideline, a breaking change is major, a feature addition is minor, and a fix is patch. Even for docs-, test-, or CI-only changes, a version bump is required except where the Dependabot exemption applies (when merged, a release is created). Apply labels such as `feature` and `fix` to PRs based on what they contain (for the classification, see [Release notes](#release-notes)).
 
-### version bumpチェック
+### Version bump check
 
-PRのCI（`version bump` ジョブ）が、versionがマージ先ブランチより上がっていることを検証し、上がっていなければ失敗します。
+The PR's CI (the `version bump` job) verifies that the version is higher than on the merge-target branch, and fails if it was not bumped.
 
-- DependabotのPRで、変更ファイル一覧が空でなく、リネーム元を含め変更がすべて `.github/` 配下の場合は免除です。ただし変更ファイル一覧が3,000行以上ある場合は、一覧が切り捨てられている可能性があるため免除は閉じ、通常どおりversionの引き上げが必要です。versionを据え置いたピン留め更新は新しいversionを作りません（過去の未作成versionは後追い作成されます）。免除でもversionの引き下げや不正なversionは通りません。
-- 判定にはマージ先ブランチ側の `scripts/check-version-bump.js` を使います（PR側のコピーは使いません。マージ先にそのファイルがなければ、PR側で代用せず失敗します）。
-- versionはビルドメタデータ（`+build`）なしのsemverだけが有効です。
-- プレリリース表記のあるversionはプレリリースとして、それ以外は通常リリースとして作成されます（Latestの付け替え条件は[リリース自動化](#リリース自動化)を参照）。
+- A Dependabot PR is exempt if the changed-file list is non-empty and all changes, including rename sources, are under `.github/`. However, if the changed-file list has 3,000 or more lines, the list may have been truncated, so the exemption no longer applies and a version bump is required as usual. A pinned update with the version left unchanged does not create a new version (past uncreated versions are backfilled). Even under the exemption, lowering the version or an invalid version does not pass.
+- The check uses `scripts/check-version-bump.js` from the merge-target branch (the PR side's copy is not used; if that file does not exist on the merge target, it fails rather than substituting the PR side's).
+- Only semver without build metadata (`+build`) is valid as a version.
+- A version with a prerelease component is created as a prerelease, and any other as a regular release (for the conditions for moving Latest, see [Release automation](#release-automation)).
 
-### ワークフローを変更するPR
+### Pull requests that change workflows
 
-ワークフローを変更するPRでは、チェック定義自体の差分も確認してください。必須チェック名、権限の上限、トークンの受け渡し先、ActionのSHAピン、`persist-credentials: false` を変える場合は、ガードテストと[必須チェック](#必須チェック)も合わせて更新してください。
+In a PR that changes workflows, also check the diff of the check definitions themselves. When changing required check names, the permission ceiling, where tokens are passed, Action SHA pins, or `persist-credentials: false`, update the guard tests and [Required checks](#required-checks) as well.
 
-DependabotのPRは merge commit 方式でのマージを推奨します。squash mergeではmainへのpushで動くワークフローのトークンが読み取り専用に格下げされ、リリース作成が失敗します。
+Merging Dependabot PRs by merge commit is recommended. With squash merge, the token of workflows running on the push to main is downgraded to read-only, and release creation fails.
 
-## ファイルと構成の変更手順
+## Changing files and layout
 
-- `src/` にモジュールを追加・削除・改名する場合は、[アーキテクチャ](architecture.md#モジュール構成)のモジュール表も更新してください（テストで強制されます）。
-- テストは `test/*.test.js`、共有ヘルパーは `test-helpers/` に置いてください。`.mjs`・`.cjs`、シンボリックリンク、`node_modules`、`.gitmodules` はツリーに含められません（[スクリプト一覧](#スクリプト一覧)）。
-- ワークフローファイルは `ci.yml` と `codeql.yml` の2つです。追加する場合はガードテストと[必須チェック](#必須チェック)も合わせて見直してください。ActionはSHAでピンし、`persist-credentials: false` と権限の上限を維持してください。
-- `scripts/check-version-bump.js` は単体で完結させてください（読み込むのは `node:fs` のみです。判定にはマージ先ブランチ側のコピーが使われます）。
-- 依存パッケージは追加しません。`package.json` の `private`、`engines`、`files`、`workspaces` の扱いを変える場合は、ガードテストとこの文書も合わせて更新してください。
-- Node.jsのマトリクスを更新する場合は、追加・削除の基準（LTSとサポート終了）、`engines` の下限、version検証とリリース作成のジョブで使うNode.js、カバレッジゲートのレッグ、ガードテスト、この文書と[デプロイと運用](deployment.md#動作環境)を同時に更新してください。
+The English documentation (`README.md`, `API.md`, `CONTRIBUTING.md`, `docs/*.md`) is the authoritative version; the Japanese documentation (`README.ja.md`, `API.ja.md`, `CONTRIBUTING.ja.md`, `docs/ja/*.md`) is a translation of it. Documentation changes must update both in the same change, and if they disagree, the English text prevails.
 
-## CIの失敗とフレーク
+- When adding, deleting, or renaming a module in `src/`, also update the module table in [Architecture](architecture.md#module-layout) (enforced by tests).
+- Put tests in `test/*.test.js` and shared helpers in `test-helpers/`. Symbolic links, `node_modules`, and `.gitmodules` are rejected by the tree check ([Scripts](#scripts)); `.mjs` and `.cjs` files are not syntax-checked, so do not add code with those extensions expecting it to be checked.
+- The workflow files are `ci.yml` and `codeql.yml`. When adding one, also review the guard tests and [Required checks](#required-checks). Pin Actions by SHA, and maintain `persist-credentials: false` and the permission ceiling.
+- Keep `scripts/check-version-bump.js` self-contained (it loads only `node:fs`; the check uses the copy from the merge-target branch).
+- Do not add dependency packages. When changing the handling of `private`, `engines`, `files`, or `workspaces` in `package.json`, update the guard tests and this document as well.
+- When updating the Node.js matrix, update at the same time the criteria for addition and removal (LTS and end of support), the lower bound of `engines`, the Node.js used in the version verification and release creation jobs, the coverage gate leg, the guard tests, this document, and [Deployment and operations](deployment.md#runtime-environment).
 
-- 失敗したジョブだけを再実行して緑にした場合も、失敗の原因がフレークかどうかを確認してください。同じテストが繰り返し落ちる場合は、再実行で通す運用にせず、テストか本体を直してください。
-- リリース作成とCodeQLの再実行では、古い実行がLatestを付け替えることはありません（[リリース自動化](#リリース自動化)）。再実行はmainの最新状態に対して行ってください。
-- CodeQLのアラートは、修正するか、誤検知である理由を付けてdismissしてください。週次スケジュールで新たに出たアラートも同じ扱いです。Dependabotのセキュリティ更新とは別に確認してください。
+## CI failures and flakes
 
-## リリース自動化
+- Even when re-running only the failed job makes it green, check whether the cause of the failure was a flake. If the same test fails repeatedly, do not make a habit of re-running until it passes; fix the test or the server code.
+- In re-runs of release creation and CodeQL, an old run never moves Latest ([Release automation](#release-automation)). Re-run against the latest state of main.
+- For CodeQL alerts, either fix them or dismiss them with a reason why they are false positives. The same handling applies to alerts newly appearing on the weekly schedule. Check them separately from Dependabot security updates.
 
-mainへマージされると、全プラットフォームのテストマトリクス（Ubuntu×Node 26レッグのカバレッジゲートを含む）を通過した後に、履歴中の未作成versionすべてに対応するタグ `v<version>` とGitHub Releaseが履歴での初出順に自動で作成されます。
+## Release automation
 
-- 同じリリース作成は、mainでのCIワークフローの手動実行と週次スケジュールでも行われ、push・手動実行・スケジュールのリリース作成同士は直列化されます（実行中のものはキャンセルされません）。
-- Latestの付け替えは、履歴走査の後にチェックアウトしたコミットがmainの先端であることを照合できた実行でのみ行います。照合後にmainが進んだ場合は古いLatestが付くことがありますが、次回実行で直ります。mainの先端でない実行（古いスケジュール実行や再実行など）では、未作成リリースの作成は行いますが、Latestの付け替えは行いません。
+When a change is merged to main, after the test matrix passes on all platforms (including the coverage gate on the Ubuntu × Node 26 leg), tags `v<version>` and GitHub Releases for all uncreated versions in the history are created automatically, in the order of their first appearance in the history.
 
-### リリースノート
+- The same release creation also runs on manual runs of the CI workflow on main and on the weekly schedule, and release creations from pushes, manual runs, and schedules are serialized with each other (a running one is not cancelled).
+- Latest is moved only by a run that could verify, after scanning the history, that the checked-out commit is the tip of main. If main advanced after verification, Latest may end up pointing at an older release, but the next run fixes it. A run that is not at the tip of main (an old scheduled run, a re-run, and so on) creates uncreated releases but does not move Latest.
 
-リリースノートは自動生成で、PRのラベルで分類されます。
+### Release notes
 
-| ラベル | 分類 |
+Release notes are automatically generated and classified by PR labels.
+
+| Label | Classification |
 |---|---|
 | `feature` / `enhancement` | Features |
 | `fix` / `bug` | Fixes |
-| それ以外 | Other Changes |
+| Anything else | Other Changes |
 
-DependabotのPRはノートから除外されます。
+Dependabot PRs are excluded from the notes.
 
-自動生成の範囲は、履歴走査で直前に現れたversionがそのversionより低い場合に限り、その直前versionのタグからです。それ以外（履歴で最初のversionや、直前versionの方が高い場合）は、直前より前に低いversionがあっても、GitHub側の自動判定に任せず明示的なノートで作成されます。
+Notes are generated automatically from the tag of the immediately preceding version only when the version appearing immediately before it in the history scan is lower. Otherwise (the first version in the history, or when the immediately preceding version is higher), even if there is a lower version before that one, the release is created with explicit notes rather than leaving the range to GitHub's automatic choice.
 
-### 走査範囲と後追い作成
+### Scan range and backfilling
 
-リリース作成の走査範囲は、mainの第一親履歴で `package.json` が持ったことのあるversion全体です（現在のversionだけではありません）。
+The scan range for release creation is all versions `package.json` has ever had in main's first-parent history (not only the current version).
 
-- リリースがないversionは、途中のversionも含めて履歴での初出順にまとめて後追い作成されます。
-- 同じversionが再び現れても、対象コミットは最初にそのversionを持ったコミットのままです。
-- 履歴に現れなかったversionは作成されません。
-- 過去のコミットの `package.json` が欠けている・壊れている・不正なversion（ビルドメタデータを含む）の場合は警告してそのコミットを飛ばしますが、履歴で最後に現れたversionが不正な場合は失敗します。
+- Versions with no release, including intermediate versions, are backfilled together in the order of their first appearance in the history.
+- Even if the same version appears again, the target commit remains the commit that first had that version.
+- A version that never appeared in the history is not created.
+- If a past commit's `package.json` is missing, broken, or has an invalid version (including build metadata), that commit is warned about and skipped, but if the version in the last commit touching `package.json` is invalid, it fails. Deleting `package.json` at HEAD is therefore a failure state, not a skipped commit.
 
-### 失敗して止まる状態と復旧
+### Fail-closed states and recovery
 
-次の状態では、推測で進めず失敗して止まります（作成ループ中の失敗ではそれより後のversionも作成されません。Latestの読み取りは作成ループの後で行われるため、その失敗時点では未作成分は作成済みです）。
+In the following states, it fails and stops rather than guessing (if a failure occurs during the creation loop, later versions are not created either; because Latest is read after the creation loop, the portion created before that failure remains created).
 
-- 対象versionのタグ `v<version>` を持つ下書きのリリースがある
-- 既存リリースのプレリリースフラグがversionの表記と食い違う（通常versionがプレリリースとして公開されている、またはその逆）
-- タグだけあってリリースがない
-- 同じタグのリリースが重複している（タグの一覧は、リリースのないversionに初めて当たった時点で遅延取得されます。全versionにリリースがある実行ではタグ一覧は読まれず、その取得失敗で止まることもありません）
-- 既存リリースの一覧の読み取りに失敗する、または通常versionが存在しHEADがmain先端の実行で、最高の通常versionをこの実行で作成していない場合にLatestの読み取りに失敗する（404を含む。この実行で `--latest` 付きで作成した場合は読み戻しません）
-- 通常versionが存在する場合に、チェックアウトしたコミットとmainの先端との照合に失敗する
-- チェックアウトがshallow cloneで、履歴全体を走査できない
-- その他のgit/gh運用失敗（タグ一覧・リリース一覧の読み取り、リリース作成、Latest付け替えの呼び出し失敗や、サブプロセスの起動失敗・タイムアウト・出力上限超過。過去コミットの `git show` 失敗は警告してそのコミットを飛ばします）
+- There is a draft release with the target version's tag `v<version>`
+- An existing release's prerelease flag disagrees with the version (a regular version is published as a prerelease, or vice versa)
+- There is only a tag and no release
+- Releases with the same tag are duplicated (the tag list is fetched lazily at the point a version with no release is first encountered; in a run where all versions have releases, the tag list is not read, and it does not stop due to that fetch failing)
+- Reading the list of existing releases fails, or, in a run where a regular version exists and HEAD is the tip of main, reading Latest fails when the highest regular version was not created in this run (including 404; if created with `--latest` in this run, it is not read back)
+- When a regular version exists, verification of the checked-out commit against the tip of main fails
+- The checkout is a shallow clone and the whole history cannot be scanned
+- Other git/gh operational failures (reading the tag list or release list, release creation, failure of the call to move Latest, or subprocess startup failure, timeout, or output limit exceeded; a `git show` failure for a past commit is warned about and that commit is skipped)
 
-復旧は、状態を直してから、mainブランチを指定してCIワークフローを手動実行してください（テストマトリクスの再通過がリリース作成の前提です。週次スケジュールでも再試行されます）。状態ごとの直し方は次のとおりです。
+To recover, fix the state, then manually run the CI workflow on the main branch (passing the test matrix again is a prerequisite for release creation; it is also retried on the weekly schedule). How to fix each state is as follows.
 
-- 下書き・プレリリースフラグ・余分なタグ・不正／重複したリリース：GitHub側で公開・削除・フラグ修正などを行い、状態をversionに合わせます。
-- Latest：指すべき通常リリースが存在することを確認して付け直します。
-- 履歴で最後に現れた`package.json`のversionが不正な場合：再実行だけでは直りません。`package.json` のversionを有効な値に上げた変更をmainに取り込んでから再実行してください。
-- shallow cloneの場合：チェックアウトで全履歴を取得する設定（`fetch-depth: 0`）にしてから再実行してください。
-- git/gh運用失敗の場合：認証・ネットワーク・GitHub側の障害などの原因を解消して再実行してください。
+- Drafts, prerelease flags, extra tags, invalid or duplicated releases: publish, delete, fix flags, and so on on the GitHub side to bring the state in line with the version.
+- Latest: check that the regular release it should point to exists, and re-attach it.
+- When the version in the last commit touching `package.json` is invalid (including `package.json` having been deleted): re-running alone does not fix it. Land a change on main that bumps the version in `package.json` to a valid value, then re-run.
+- For a shallow clone: set the checkout to fetch the full history (`fetch-depth: 0`), then re-run.
+- For git/gh operational failures: resolve the cause, such as authentication, network, or a GitHub-side outage, then re-run.
 
-未作成分はその実行で履歴での初出順に後追い作成されます。作成ループ途中の失敗では、失敗したversionより後ろはその実行では作成されず、作成済み分は残ります。作成済みの分は既存として扱われ、未作成分だけが後追い作成されます。
+The uncreated versions are backfilled in that run in the order of first appearance in the history. If a failure occurs partway through the creation loop, versions after the failed one are not created in that run, and the ones already created remain. Those count as existing, and only the uncreated ones are backfilled.

@@ -1,61 +1,63 @@
-# APIリファレンス
+# API reference
 
-動画IDを指定すると、その動画で取得できた適応ストリームのURLをJSONで返します。
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/api.md)
 
-| 項目 | 内容 |
+Given a video ID, this API returns the URLs of the adaptive streams it was able to fetch for that video, as JSON.
+
+| Item | Details |
 |---|---|
-| ベースURL | デプロイ先に読み替え（例: `http://localhost:8080`） |
-| 認証 | なし（`Authorization` 等の認証ヘッダーは無視されます。呼び出し元ごとのレート制限もありません） |
-| プロトコル | HTTP/1.x（HTTP/2・HTTP/3には対応しません） |
-| レスポンス形式 | JSON（`Content-Type: application/json; charset=utf-8`） |
+| Base URL | Substitute your deployment's URL (for example, `http://localhost:8080`) |
+| Authentication | None (`Authorization` and other authentication headers are ignored. There is also no per-caller rate limiting) |
+| Protocol | HTTP/1.x (HTTP/2 and HTTP/3 are not supported) |
+| Response format | JSON (`Content-Type: application/json; charset=utf-8`) |
 
-> **公開時の警告**: 認証も呼び出し元ごとのレート制限もありません。公開前に[公開時の注意](deployment.md#公開時の注意)を確認してください。
+> **Warning — exposing it publicly**: there is no authentication and no per-caller rate limiting. Before exposing it publicly, read [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
 
-## 目次
+## Contents
 
-- [エンドポイント](#エンドポイント)
-- [レスポンス](#レスポンス)
-- [利用例](#利用例)
-- [レスポンスヘッダー](#レスポンスヘッダー)
-- [エラー](#エラー)
-- [同時実行と待ち時間](#同時実行と待ち時間)
-- [URLの有効期限と使う場所](#urlの有効期限と使う場所)
-- [画質・形式の有無](#画質形式の有無)
-- [フィールドが null の場合](#フィールドが-null-の場合)
-- [互換性と再試行](#互換性と再試行)
-- [キャッシュと状態](#キャッシュと状態)
-- [利用条件](#利用条件)
-- [形式の選別条件](format-selection.md)
+- [Endpoint](#endpoint)
+- [Response](#response)
+- [Usage examples](#usage-examples)
+- [Response headers](#response-headers)
+- [Errors](#errors)
+- [Concurrency and wait time](#concurrency-and-wait-time)
+- [URL expiry and where to use URLs](#url-expiry-and-where-to-use-urls)
+- [Quality and format availability](#quality-and-format-availability)
+- [When fields are null](#when-fields-are-null)
+- [Compatibility and retries](#compatibility-and-retries)
+- [Caching and state](#caching-and-state)
+- [Terms of use](#terms-of-use)
+- [Format selection rules](format-selection.md)
 
-用語（経路、ラウンド、拒否、制限、完全セット／部分セットなど）は[アーキテクチャの用語](architecture.md#用語)を参照してください。
+For terminology (route, round, refusal, restriction, complete set / partial set, and so on), see [Terminology](architecture.md#terminology) in the architecture document.
 
-## エンドポイント
+## Endpoint
 
 ### GET /api/stream
 
-| パラメータ | 型 | 必須 | 説明 |
+| Parameter | Type | Required | Description |
 |---|---|---|---|
-| `id` | string | ○ | 動画ID（11文字の英数字・`-`・`_`）。例: `aqz-KE-bpKQ` |
+| `id` | string | Yes | Video ID (11 characters: alphanumeric, `-`, `_`). Example: `aqz-KE-bpKQ` |
 
 ```bash
 curl "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 ```
 
-エンドポイントはこれ1つだけです。
+This is the only endpoint.
 
-#### リクエストの判定
+#### Request validation
 
-- リクエストターゲットは通常のパス形式 `/api/stream?id=...` のみを受け付けます。未知パスへのリクエストは、メソッドによらず404になります（末尾スラッシュ付き、絶対形式（`http://ホスト/api/stream?id=...`）、アスタリスク形式（`*`）も404です。CONNECTだけは例外で、パス判定によらず常に405です）。
-- クエリは `id=<11文字の動画ID>` のみを受け付けます。余分なクエリパラメータ、`id` の重複、パーセントエンコードされた `id` は400です。
-- 正しいパスへのGET以外のメソッド（HEAD・OPTIONS含む）は405です。未知パスへのGET以外のメソッドは405ではなく404です（CONNECTは上記のとおり常に405です）。
-- HTTPパーサーが認識しないメソッド名など、リクエストとして解釈できないものは400で接続が閉じられ、本文はJSONではありません。
-- `Expect: 100-continue` には100を返さず、最終応答（405・200等）を直接返します（リクエスト本文は読みません）。
+- Only the usual path form, `/api/stream?id=...`, is accepted as the request target. A request to an unknown path gets a 404 regardless of method (this includes a trailing slash, the absolute form (`http://host/api/stream?id=...`), and the asterisk form (`*`); CONNECT is the only exception and always gets a 405, whatever the path).
+- The query is accepted only as `id=<11-character video ID>`. Extra query parameters, a duplicated `id`, and a percent-encoded `id` result in a 400.
+- A method other than GET on the correct path (including HEAD and OPTIONS) gets a 405. A method other than GET on an unknown path gets a 404, not a 405 (CONNECT always gets a 405, as above).
+- Anything the HTTP parser cannot interpret as a request, such as an unrecognized method name, gets a 400; the connection is closed and the body is not JSON.
+- For `Expect: 100-continue`, the server does not send a 100 response; it sends the final response (405, 200, etc.) directly and does not read the request body.
 
-取得時のロケールは `hl=en` / `gl=US` 固定です。タイトルや音声トラックの表示名など、ロケールで変わり得る値はこのロケールでの取得結果です。
+The locale used when fetching is fixed to `hl=en` / `gl=US`. Values that can vary by locale, such as the title and audio track display names, come from this locale.
 
-## レスポンス
+## Response
 
-以下は抜粋です。実際の応答には取得できて検証を通った形式が入り、値は取得ごとに変わります。型が想定と違うフィールドは、原則として `null` になるか、経路間のフォールバック対象になります。例外として、数値トラックIDの文字列化、数値文字列の数値化、コンテナ名の小文字化、`audioTrack` がオブジェクトでない場合の `track: null` があり、動画IDの型が違う場合は別動画として、再生可否ステータスの型が違う場合は未知のステータスとして経路ごと失敗になり、適応形式の一覧が配列でない場合は使用可能な形式なしとして経路ごと失敗になります（形式ごと除外される場合と経路ごと失敗になる場合は各節に明記します）。トップレベル・映像・音声・trackの各キーは省略されず、欠損は `null` です（グループは空配列です）。
+The following is an excerpt. An actual response contains the formats that were fetched and passed validation, and the values may change between fetches. As a rule, a field with an unexpected type becomes `null` or falls back to another route's value. The exceptions are: a numeric track ID is converted to a string; a numeric string is converted to a number; the container name is lowercased; `track` is `null` when `audioTrack` is not an object; a wrongly typed video ID fails the whole route as a different-video error; a wrongly typed playability status fails the whole route as an unknown-status error; and a non-array list of adaptive formats fails the whole route as a no-usable-formats error (each section states whether individual formats are excluded or the whole route fails). No top-level, video, audio, or track key is omitted; a missing value is `null` (a group is an empty array).
 
 ```json
 {
@@ -84,267 +86,303 @@ curl "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 }
 ```
 
-### トップレベルフィールド
+### Top-level fields
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 |---|---|---|
-| `id` | string | 動画ID |
-| `title` | string \| null | 動画タイトル。経路の優先順（VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER）で、応答を組み立てた時点で有効だった経路の中から、空でない文字列の最初の値がそのまま入ります（欠けた・空文字・文字列でない値は次の経路へフォールバックし、すべて欠ければ `null`。空白のみの文字列もそのまま入ります）。切り詰めはされません |
-| `duration` | number \| null | 長さ（秒）。`title` と同じ経路の優先順でフォールバックし、数値として読める有限の最初の値がそのまま入ります（負の値・小数もそのままです。空・空白のみの文字列、数値として読めない値、溢れて有限でなくなる表記は欠損として扱われ、次の経路の値で補われます。すべて欠ければ `null`） |
-| `expiresInSeconds` | number | 取得時点で上流が示したURLの有効期間（秒）。成功応答では常に数値です。詳細は下記 |
-| `streams` | object | ストリーム一覧（下記2グループ） |
+| `id` | string | Video ID |
+| `title` | string \| null | Video title. Taken in route priority order (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER): among the routes still valid at assembly time, the first non-empty string is used unchanged (a missing, empty, or non-string value falls back to the next route; if all are missing, it is `null`. A whitespace-only string is also used unchanged). It is not truncated |
+| `duration` | number \| null | Length in seconds. Falls back in the same route priority order as `title`; the first value that reads as a finite number is used unchanged (negative values and fractions included. An empty or whitespace-only string, a value that does not read as a number, and a form that overflows to a non-finite value count as missing, so the next route's value is used instead. If all are missing, it is `null`) |
+| `expiresInSeconds` | number | How long the URLs remain valid, in seconds, as reported by upstream at fetch time. Always a number in a successful response. See below for details |
+| `streams` | object | Stream list (the two groups below) |
 
 #### expiresInSeconds
 
-- 複数の取得経路を統合した場合は、応答を組み立てた時点で有効だった各経路が示した値の最小値です。
-- 欠損・型崩れ・数値として読めない値・空または空白のみの文字列・溢れて有限でなくなる表記・1秒未満を示した経路は、その経路の取得失敗（502相当）として扱われ、その経路の形式は含まれません。数値文字列は、前後の空白・16進表記なども含めて数値として読める表記なら読まれます。成功応答で `null` になることはありません。
-- キャッシュ応答では取得時点の値が返り、経過分が減算されないため、残り時間ではありません。
-- 応答を組み立てる時点で有効期間（取得時刻＋この値）が経過していた経路は、取得失敗ではなく除外として扱われ、その経路の形式は含まれません。残りの経路で応答できる場合は部分的な結果が返り、応答した全経路が除外された場合は502になります（除外が予備経路の発動や次回リクエストに与える影響は[期限切れ経路の除外](architecture.md#期限切れ経路の除外)を参照してください）。
+- When multiple fetch routes are merged, this is the smallest value reported by the routes still valid at assembly time.
+- A route whose value is missing, has the wrong type, does not read as a number, is an empty or whitespace-only string, uses a form that overflows to a non-finite value, or is less than 1 second counts as a fetch failure for that route (equivalent to a 502), and that route's formats are not included. A numeric string is accepted in any form that reads as a number, including surrounding whitespace and hexadecimal. It is never `null` in a successful response.
+- In a cached response, the value from fetch time is returned and the elapsed time is not subtracted, so it is not the remaining time.
+- A route whose validity window (fetch time plus this value) had already ended by assembly time is excluded rather than counted as a fetch failure, and that route's formats are not included. If the remaining routes can produce a response, a partial result is returned; if every route that responded is excluded, the result is a 502 (for how exclusion affects fallback-route triggering and the next request, see [Excluding expired routes](architecture.md#excluding-expired-routes)).
 
-### streams の2グループ
+### The two streams groups
 
-映像と音声は別々に返ります。再生・保存は `video` と `audio` を組み合わせてください。`video` / `audio` の両キーは、対象グループが空でも省略されず、空配列で返ります（両方とも空になる応答は返らず、エラーになります。[エラー](#エラー)）。
+Video and audio are returned separately. Combine `video` and `audio` for playback or saving. Both the `video` and `audio` keys are present even when the corresponding group is empty, returned as an empty array (a response in which both are empty is never returned; it is an error. See [Errors](#errors)).
 
-| グループ | 内容 | 並び順 |
+| Group | Contents | Order |
 |---|---|---|
-| `video` | 映像のみ。再生には `audio` と組み合わせる | 画質の良い順（高さ → fps → ビットレート）。`null` の高さ・fps・ビットレートは0として扱われるため、0のエントリと同順位で、正の値のエントリより後ろに、負の値のエントリより前に並びます。**先頭がこの基準の最上位** |
-| `audio` | 音声のみ（取得できた範囲で言語トラックとサラウンド音声を含む） | **先頭群**が先に並び、その後に非既定トラックがトラックごとに続く。先頭群の中では、既定トラックの音声がビットレートの高い順に並び、その後にトラック情報のない音声がビットレートの高い順に続く。トラックの順は、そのトラックの最高ビットレートの高い順で、同点は初出順。トラック内はビットレートの高い順。`null` のビットレートは0として扱われ、負のビットレートは0より後ろに並ぶ。映像・音声とも同点の場合は、経路の優先順と上流内の出現順が保たれる。**既定トラックの音声がある場合は先頭がその最良**で、ない場合はトラック情報のない音声の最良、先頭群が空の場合は非既定トラックの最良が先頭になる |
+| `video` | Video only. Combine with `audio` for playback | Best quality first (height → fps → bitrate). A `null` height, fps, or bitrate counts as 0, so such entries rank alongside 0 values: after positive values and before negative ones. **The first entry is the best by this criterion** |
+| `audio` | Audio only (including language tracks and surround audio, as far as they could be fetched) | The **leading group** comes first, followed by the non-default tracks, track by track. Within the leading group, the default track's audio comes first in descending bitrate order, followed by audio with no track information in descending bitrate order. Tracks are ordered by their highest bitrate, descending; ties keep first-appearance order. Within a track, entries are in descending bitrate order. A `null` bitrate counts as 0, and a negative bitrate comes after 0. For both video and audio, ties keep route priority order, then order of appearance in the upstream response. **If there is default-track audio, the first entry is the best of it**; if not, it is the best audio with no track information, and if the leading group is empty, it is the best of the non-default tracks |
 
-**トラック完全経路**は、言語トラックを含む形式集合を返す経路（VISIONOS、その失敗時または片グループ補完時はIOS）です。成功しても全言語トラックが揃うとは限りません。上流が返さないトラックと、重複排除・DRC除外・形式URL／MIMEタイプの条件で除外される形式は含まれず、取得できなかった経路にしかないトラックは欠けます。サラウンド音声はトラック情報のない音声として、既定トラックの音声の後に並びます。重複排除とトラックのグループ化の詳細は[重複排除と音声トラック](format-selection.md#重複排除と音声トラック)を参照してください。
+A **track-complete route** is a route that returns a set of formats including language tracks (VISIONOS, or IOS when VISIONOS fails or when filling in a missing group; for complete-set purposes, a responding VISIONOS takes that role and an IOS used only for completion does not). Even on success, not all language tracks are guaranteed to be present. Tracks upstream does not return, formats excluded by deduplication, DRC exclusion, or the format URL / MIME type conditions, and tracks present only on a route that could not be fetched are missing. Surround audio, when obtained, has no track information in current upstream responses and therefore comes after the default track's audio; grouping follows the upstream adaptive list and MIME type, and the code does not separately verify that a `video/*` entry has no audio or an `audio/*` entry has no video. For details of deduplication and track grouping, see [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks).
 
-### 映像フィールド（video）
+### Video fields (video)
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 |---|---|---|
-| `itag` | number \| null | 形式を識別する番号 |
-| `quality` | string \| null | 画質ラベル（例: `1080p60`、`720p`）。上流が提供しない場合・空文字の場合は `null` で、高さ等から導出はされません。空白のみの文字列はそのまま返ります |
-| `container` | string | コンテナ形式（例: `mp4`、`webm`。MIMEタイプのサブタイプを小文字化したものが入るため、これ以外の場合もあります） |
-| `codecs` | string \| null | コーデック（例: `avc1.64002A`、`vp9`。MIMEタイプの `codecs=` の定義は[形式URLの条件](format-selection.md#形式urlの条件)を参照してください） |
-| `width` | number \| null | 幅（px） |
-| `height` | number \| null | 高さ（px） |
-| `fps` | number \| null | フレームレート |
-| `bitrate` | number \| null | ビットレート（bps） |
-| `size` | number \| null | ファイルサイズ（バイト） |
-| `url` | string | ストリームURL（有効期限つき） |
+| `itag` | number \| null | Number identifying the format |
+| `quality` | string \| null | Quality label (for example, `1080p60`, `720p`). It is `null` when upstream does not provide it or it is an empty string, and it is not derived from the height or anything else. A whitespace-only string is returned as-is |
+| `container` | string | Container format (for example, `mp4`, `webm`). This is the MIME subtype, lowercased, so other values are possible |
+| `codecs` | string \| null | Codec (for example, `avc1.64002A`, `vp9`). For how `codecs=` is read from the MIME type, see [Format URL conditions](format-selection.md#format-url-conditions) |
+| `width` | number \| null | Width (px) |
+| `height` | number \| null | Height (px) |
+| `fps` | number \| null | Frame rate |
+| `bitrate` | number \| null | Bitrate (bps) |
+| `size` | number \| null | File size (bytes) |
+| `url` | string | Stream URL (with an expiry) |
 
-HDRかどうかを示す専用フィールドはありません。`codecs` が vp09.02 や av01 の10bitプロファイルの場合はHDRである可能性が高いですが、色空間情報は返らないため、`codecs` だけではHDRと断定できません。
+There is no dedicated field indicating whether a format is HDR. If `codecs` is a 10-bit profile of vp09.02 or av01, it is likely to be HDR, but no color-space information is returned, so `codecs` alone cannot establish that it is HDR.
 
-### 音声フィールド（audio）
+### Audio fields (audio)
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 |---|---|---|
-| `itag` | number \| null | 形式を識別する番号 |
-| `container` | string | コンテナ形式（例: `mp4`、`webm`。MIMEタイプのサブタイプを小文字化したものが入るため、これ以外の場合もあります） |
-| `codecs` | string \| null | コーデック（例: `mp4a.40.2`、`opus`。MIMEタイプの `codecs=` の定義は[形式URLの条件](format-selection.md#形式urlの条件)を参照してください） |
-| `bitrate` | number \| null | ビットレート（bps） |
-| `sampleRate` | number \| null | サンプリングレート（Hz） |
-| `size` | number \| null | ファイルサイズ（バイト） |
-| `track` | object \| null | 音声トラック情報。詳細は下記 |
-| `url` | string | ストリームURL（有効期限つき） |
+| `itag` | number \| null | Number identifying the format |
+| `container` | string | Container format (for example, `mp4`, `webm`). This is the MIME subtype, lowercased, so other values are possible |
+| `codecs` | string \| null | Codec (for example, `mp4a.40.2`, `opus`). For how `codecs=` is read from the MIME type, see [Format URL conditions](format-selection.md#format-url-conditions) |
+| `bitrate` | number \| null | Bitrate (bps) |
+| `sampleRate` | number \| null | Sample rate (Hz) |
+| `size` | number \| null | File size (bytes) |
+| `track` | object \| null | Audio track information. See below for details |
+| `url` | string | Stream URL (with an expiry) |
 
 #### track
 
-- 複数トラックがある動画では `{ "id": "en.4", "label": "English original", "isDefault": true }` の形で、トラックID・表示名・既定かどうかが入ります。
-- 上流がトラック情報を付けていないエントリ（単一トラックの動画やサラウンド音声など）では `null` です。
-- `track` がある場合でも、上流が提供しなかった `id` / `label` / `isDefault` はそれぞれ `null` になります。数値の `id` は文字列化されて返ります。`id` が欠けていても `isDefault: true` のエントリは既定トラックとして先頭群の先頭側に入ります。上流の `audioTrack` がオブジェクトでない（文字列・数値・配列・`null` 等）エントリはトラック情報なしとして扱われ、`track: null` で先頭群の既定トラックの後に入ります。欠損・空白・型崩れの扱いの詳細は[トラック情報の欠損と空白](format-selection.md#トラック情報の欠損と空白)を参照してください。
+- For a video with multiple tracks, this holds the track ID, display name, and whether it is the default, in the form `{ "id": "en.4", "label": "English original", "isDefault": true }`.
+- It is `null` for entries to which upstream attached no track information (such as a single-track video or surround audio).
+- Even when `track` is present, any of `id` / `label` / `isDefault` that upstream did not provide is `null`. A numeric `id` is returned converted to a string. Even if `id` is missing, an entry with `isDefault: true` still counts as the default track and is placed at the front of the leading group. An entry whose upstream `audioTrack` is not an object (a string, number, array, `null`, etc.) is treated as having no track information, with `track: null`, and goes in the leading group after the default track. For details of how missing values, whitespace, and wrong types are handled, see [Missing and blank track information](format-selection.md#missing-and-blank-track-information).
 
-## 利用例
+## Usage examples
 
-### mp4で保存したい（再エンコードなし）
+### Save as MP4 (no re-encoding)
 
-mp4 の映像・音声の先頭同士を ffmpeg に渡すと、再エンコードなしで1ファイルに結合して保存できます（ffmpegはRange取得に対応しているため、そのまま渡せます。jq が必要です）。
+Passing the first MP4 video and the first MP4 audio to ffmpeg combines them
+into a single file with no re-encoding. This requires `curl`, `jq`, and an
+ffmpeg build that can fetch the returned URLs with Range requests; if your
+ffmpeg cannot, download each stream with a Range-capable downloader first
+(see [Download one stream with a Range GET](#download-one-stream-with-a-range-get)).
 
-- mp4 の映像は通常1080p系までで、2160p等の最高画質は webm の場合が多く、この例は最高画質の保存ではありません。
-- 最高画質が欲しい場合は `streams.video[0]` と、目的のトラックの最良の音声（既定トラックの音声がない場合は先頭がサラウンド等のトラック情報のない音声や非既定トラックの場合があるため、目的のトラックが既定でない場合は単に `streams.audio[0]` とは限りません）を使い、コーデックと出力コンテナの組み合わせによっては再エンコードしてください。
-- この例が使えるのは、mp4の映像と、トラック情報のない、または既定トラックのmp4音声の**両方**がある場合だけです。どちらか一方でも無い動画（mp4音声が非既定トラックにしかない場合を含みます）ではこの例は使えません。
+- MP4 video usually tops out around 1080p, and the highest quality, such
+  as 2160p, is often WebM, so this example does not save the highest quality.
+- If you want the highest quality, use `streams.video[0]` and the best audio
+  of the track you want (if there is no default-track audio, the first entry
+  may be audio with no track information, such as surround, or a non-default
+  track, so `streams.audio[0]` is not necessarily the track you want), and
+  re-encode if the combination of codecs and output container requires it.
+- This example works only when **both** MP4 video and MP4 audio with no track
+  information or from the default track are present. It stops with an error
+  when either one is missing.
 
 ```bash
-curl -s "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" > stream.json
-V=$(jq -r '[.streams.video[] | select(.container == "mp4")][0].url' stream.json)
-A=$(jq -r '[.streams.audio[] | select(.container == "mp4" and (.track == null or .track.isDefault == true))][0].url' stream.json)
+set -eu
+curl --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" > stream.json
+V=$(jq -er '[.streams.video[] | select(.container == "mp4")][0].url // empty' stream.json)
+A=$(jq -er '[.streams.audio[] | select(.container == "mp4" and (.track == null or .track.isDefault == true))][0].url // empty' stream.json)
 ffmpeg -i "$V" -i "$A" -c copy movie.mp4
 ```
 
-### 特定の画質が欲しい
+### Get a specific quality
 
-`streams.video` から `height` が目的の値のものを選びます。同じ高さが複数ある場合は、並び順が早い方（高さ→fps→ビットレートの辞書式順序で先に来る方）が高品質です。mp4が欲しい場合は `container` が `mp4` のものを選んでください。
+Pick from `streams.video` the entry whose `height` is the value you want. If
+there are several with the same height, the earlier one in height → fps →
+bitrate order is the higher quality. If you want MP4, pick the one whose
+`container` is
+`mp4`. The `-e` flag makes `jq` fail instead of printing `null` when no
+entry matches.
 
 ```bash
-# 1080p の先頭（最良）のURL
-curl -s "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" | jq -r '[.streams.video[] | select(.height == 1080)][0].url'
+# URL of the first (best) 1080p entry
+curl --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
+  jq -er '[.streams.video[] | select(.height == 1080)][0].url // empty'
 ```
 
-## レスポンスヘッダー
+### Select a language track
 
-このサーバーが生成する応答の主なヘッダーは次のとおりです。条件付きのヘッダーは説明欄の条件を満たす場合にのみ付きます。HTTPパーサーによる応答（400・408・417・431）ではこの表のヘッダーは保証されません。
+Audio entries carry `track.id`, `track.label`, and `track.isDefault` when
+upstream provides track information. Select by the ID or label you want;
+entries are already ordered within a track by descending bitrate, so the
+first match is that track's best entry. Replace `en.4` with a track ID from
+the response.
 
-| ヘッダー | 説明 |
+```bash
+curl --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
+  jq -er '[.streams.audio[] | select(.track.id == "en.4")][0].url // empty'
+```
+
+### Download one stream with a Range GET
+
+Returned URLs are meant to be fetched with a Range request from the same
+egress as at fetch time, before they expire. For example, with the URL of
+one entry in `URL`:
+
+```bash
+curl --fail -L -H 'Range: bytes=0-' "$URL" -o stream.part
+```
+
+A `206` response (possibly after a redirect) is what to expect. A plain
+GET without the `Range` header is not guaranteed to work.
+
+## Response headers
+
+The main headers on responses generated by this server are listed below. A header that depends on a condition is present only when that condition, stated in its description, is met. For responses from the HTTP parser (400, 408, 417, 431), the headers in this table are not guaranteed.
+
+| Header | Description |
 |---|---|
-| `Content-Type` | 常に `application/json; charset=utf-8` |
-| `Content-Length` | 常に付与（圧縮時は圧縮後のバイト数） |
-| `Cache-Control` | 常に `no-store`（期限つきURLを含むため、途中経路やブラウザに保存させない） |
-| `X-Cache` | `HIT` / `MISS`。詳細は下記 |
-| `X-Response-Time` | サーバー側の処理時間（例: `212.4ms`。小数第1位まで表示されます） |
-| `Date` | 応答日時（HTTPサーバーが付与します） |
-| `Connection` | HTTPサーバーが接続の再利用可否に応じて `keep-alive` または `close` を付けます（本文付きリクエストへの応答やCONNECTへの応答では常に `close`）。再利用可の場合は `Keep-Alive: timeout=75` も付きます |
-| `Content-Encoding` | gzip圧縮時に `gzip`。詳細は下記 |
-| `Vary` | 常に `Accept-Encoding` |
-| `X-Content-Type-Options` | 常に `nosniff` |
-| `Allow` | 405応答では `GET` |
+| `Content-Type` | Always `application/json; charset=utf-8` |
+| `Content-Length` | Always present (when compressed, the byte count after compression) |
+| `Cache-Control` | Always `no-store` (so that intermediaries and browsers do not store the response, which contains expiring URLs) |
+| `X-Cache` | `HIT` / `MISS`. See below for details |
+| `X-Response-Time` | Server-side processing time (for example, `212.4ms`. Shown to one decimal place) |
+| `Date` | Response date and time (set by the HTTP server) |
+| `Connection` | The HTTP server sets `keep-alive` or `close` depending on whether the connection can be reused (always `close` in responses to requests with a body and in responses to CONNECT). When reuse is possible, `Keep-Alive: timeout=75` is also present |
+| `Content-Encoding` | `gzip` when gzip-compressed. See below for details |
+| `Vary` | Always `Accept-Encoding` |
+| `X-Content-Type-Options` | Always `nosniff` |
+| `Allow` | `GET` in 405 responses |
 
 ### X-Cache
 
-- `HIT`: このリクエストで経路ごとの新規取得が1回も発生しなかった場合。
-  - 取得結果キャッシュだけでなく、失敗キャッシュ（[キャッシュと状態](#キャッシュと状態)）から応答した場合も `HIT` になります。本文キャッシュ命中も `HIT` です。
-  - セッション取得の有無はこの判定に含まれません。新規player取得が起きたラウンドでは、ホームページ取得に失敗してセッションなしで取得を試みた場合も `MISS` です（キャッシュのみで応答するラウンドではセッション解決自体が起きず `HIT` になります）。
-- `MISS`: 1回でも新規取得があった場合。一部だけキャッシュで残りを新規取得した場合は `MISS` です。
-  - 入力エラー（400・未知パスの404・405）は常に `MISS` です（HTTPパーサーによる応答ではこのヘッダー自体が付きません）。
-  - 500では、応答判定がキャッシュのみで済んでいれば `HIT`、そうでなければ `MISS` です。gzip生成に失敗して平文で返した応答も、判定は同じです。
+- `HIT`: no route was fetched anew for this request.
+  - This covers not only the fetch-result cache but also responses from the failure cache (see [Caching and state](#caching-and-state)). A body-cache hit is also a `HIT`.
+  - Whether a session was fetched does not affect this. A round in which a new player fetch occurred is a `MISS` even if fetching the home page failed and the fetch was attempted without a session (a round answered from cache alone does not resolve a session at all and is a `HIT`).
+- `MISS`: at least one new fetch occurred. If only part came from cache and the rest was fetched anew, it is a `MISS`.
+  - Input errors (400, unknown-path 404, 405) are always a `MISS` (in responses from the HTTP parser, this header itself is absent).
+  - For a 500, it is a `HIT` if the response could be decided from cache alone, and a `MISS` otherwise. The same applies to a response returned uncompressed because gzip generation failed.
 
-### Content-Encoding（gzip）
+### Content-Encoding (gzip)
 
-- パス・メソッド・`id` の検証を通過した応答でのみ圧縮の対象になります（検証で弾かれた400・404・405は圧縮されません）。
-- gzipを受け付ける `Accept-Encoding` を送った場合、1,024バイト以上の対象レスポンスは `gzip` で返ります。
-- `gzip;q=0` の場合は圧縮しません。
-- `*` はgzipの受け入れとして扱われます（`*;q=0` の場合は圧縮しません）が、`gzip` の明示指定がある場合はそちらが `*` より優先されます（例: `gzip;q=0, *` では圧縮せず、`gzip, *;q=0` では圧縮します）。
-- 同じトークンが重複した場合は最後の指定が優先されます。
-- トークン名と q パラメータ名の大文字・小文字は区別されません（`GZIP;Q=0` は `gzip;q=0` と同じです）。
-- q の値は数字と小数点だけからなる表記（`0`・`0.5`・`.5`・`1.` など）だけが読まれ、正の値なら受け入れ、0なら拒否です。1を超える値（`q=1.5`）も正の値として受け入れます。符号・指数表記を含む値や引用符で囲んだ値は q として読まれず、その指定は q なし（受け入れ）として扱われます。数字と小数点だけでも数値にならない値（`q=..` など）は拒否として扱われます。q 以外のパラメータは無視され、q が複数ある場合は最後に読めたものが優先されます。
-- gzip生成に失敗した場合は、元の本文を平文で返します。成功応答・本文キャッシュ命中・エラー応答のいずれでも同じで、`X-Cache` の判定は変わりません。本文キャッシュのgzip生成は次回の命中で再試行されます。
+- Only responses that passed path, method, and `id` validation are eligible for compression (a 400, 404, or 405 rejected by validation is not compressed).
+- If the request's `Accept-Encoding` accepts gzip, an eligible response of 1,024 bytes or more is returned as `gzip`.
+- With `gzip;q=0`, it is not compressed.
+- `*` is treated as accepting gzip (with `*;q=0`, it is not compressed), but if `gzip` is specified explicitly, that takes precedence over `*` (for example, `gzip;q=0, *` does not compress, and `gzip, *;q=0` does).
+- If the same token is repeated, the last specification takes precedence.
+- Token names and the q parameter name are case-insensitive (`GZIP;Q=0` is the same as `gzip;q=0`).
+- A q value is read only if it consists solely of digits and decimal points (`0`, `0.5`, `.5`, `1.`, etc.); a positive value means acceptance and 0 means refusal. A value above 1 (`q=1.5`) is also accepted as a positive value. A value containing a sign or exponent notation, or enclosed in quotes, is not parsed as q, so that entry counts as having no q value (acceptance). A value consisting solely of digits and decimal points but not forming a number (`q=..`, etc.) counts as refusal. Parameters other than q are ignored, and if there are multiple q parameters, the last readable one takes precedence.
+- If gzip generation fails, the original body is returned uncompressed. This applies alike to a successful response, a body-cache hit, and an error response, and the `X-Cache` value does not change. Gzip generation for the body cache is retried on the next hit.
 
-### CORS
+## Errors
 
-CORS用の `Access-Control-Allow-Origin` 等は返しません。
-`OPTIONS` は正しいパスでは他のGET以外のメソッドと同様に405で、未知パスでは404です。CORS用の応答は返しません。
-そのため他サイトのブラウザJSは応答を読み取れません
-（単純リクエスト自体がサーバーに届く場合や、その処理が上流取得を伴う場合はあります）。
-curlやサーバー側からの利用には影響しません。
+On error, `{"error": "message"}` is returned together with the status code (for HEAD, the body is not sent, per the HTTP specification).
 
-## エラー
+**The wording of error messages is not part of the contract.** Go by the status code. Only when a playability error is the one returned to the caller does the message carry the upstream reason: the non-empty string reason and subreason joined with a single space (a whitespace-only value is included as-is; an empty or non-string value is omitted), or, if neither is present, `playability: <status>` (`playability: unknown` if the status is an empty string or not a string; a whitespace-only status is included as-is). Other errors carry this server's own wording. The 500 message is fixed.
 
-エラー時はステータスコードとともに `{"error": "メッセージ"}` を返します（HEADではHTTP仕様により本文は送られません）。
-
-**エラーメッセージの文言は契約ではありません。** 判定はステータスコードで行ってください。再生可否のエラーが外向きのエラーとして選ばれた場合に限り、メッセージは上流の理由です。空でない文字列のreasonとsubreasonを半角スペースで連結した文字列が入り（空白のみの値もそのまま入ります。空文字・文字列でない値は省略されます）、どちらも無い場合は `playability: <ステータス>`（ステータスが空文字・文字列でない場合は `playability: unknown`。空白のみのステータスはそのまま入ります）が入ります。それ以外のエラーでは、このサーバー側の文面が入ります。500のメッセージは固定文面です。
-
-| ステータス | 意味 |
+| Status | Meaning |
 |---|---|
-| 400 | `id` がない、または形式が不正。HTTPパーサーが認識しないメソッド名などリクエストとして解釈できない場合も400で接続が閉じられます（この場合の本文は `{"error": ...}` 形式ではありません） |
-| 403 | 上流がボット判定等で取得を拒否した（年齢制限と判定されない `LOGIN_REQUIRED`。ログインすれば取得できるという意味ではありません）、または年齢制限で取得できない場合。全経路が失敗した場合のみ返ります。詳細は下記 |
-| 404 | 未知パス（メソッドによらず404。CONNECTは405）、または動画が存在しない／再生できない。詳細は下記 |
-| 405 | 正しいパスへのGET以外のメソッド、およびCONNECT（パス判定によらず405） |
-| 408 | リクエストの受信が完了しないまま受信タイムアウトに達した場合（本文は `{"error": ...}` 形式ではありません） |
-| 417 | `Expect: 100-continue` 以外の `Expect` ヘッダーが送られた場合（HTTPパーサーによる応答で、本文は `{"error": ...}` 形式ではありません） |
-| 431 | リクエストラインとヘッダーの合計が上限16KiB（16,384バイト）を超えた場合（HTTPパーサーによる応答で、本文はありません） |
-| 500 | サーバー内部エラー |
-| 502 | 上流への接続エラー等。詳細は下記 |
+| 400 | `id` is missing or malformed. Anything that cannot be interpreted as a request, such as a method name the HTTP parser does not recognize, is also a 400 and the connection is closed (in that case the body is not in `{"error": ...}` form) |
+| 403 | Upstream refused the fetch due to bot detection or similar (a `LOGIN_REQUIRED` not classified as an age restriction; this does not mean logging in would make it fetchable), or the video cannot be fetched due to an age restriction. Returned only when all routes fail. See below for details |
+| 404 | Unknown path (404 regardless of method; CONNECT is a 405), or the video does not exist / cannot be played. See below for details |
+| 405 | A method other than GET on the correct path, and CONNECT (405 regardless of the path) |
+| 408 | The request was not fully received before the receive timeout (the body is not in `{"error": ...}` form) |
+| 417 | An `Expect` header other than `Expect: 100-continue` was sent (a response from the HTTP parser; the body is not in `{"error": ...}` form) |
+| 431 | The request line and headers together exceeded the limit of 16 KiB (16,384 bytes) (a response from the HTTP parser; there is no body) |
+| 500 | Internal server error |
+| 502 | An upstream connection error, etc. See below for details |
 
-部分的にでも取得できた場合は200で返ります（応答した全経路が組み立て時点で期限切れ除外された場合を除きます）。
+If anything could be fetched, even partially, the response is a 200 (except when all routes that responded were excluded as expired at assembly time).
 
-### 404になる場合
+### When you get 404
 
-- 未知パスの場合（GET以外のメソッドでも404です。CONNECTだけは常に405です）。
-- 動画が存在しない／再生できない場合（非公開・地域制限など）。
-  - 上流の再生可否が既知の再生不可ステータス3件（`UNPLAYABLE`・`ERROR`・`LIVE_STREAM_OFFLINE`）のいずれかの場合や、地域制限と判定された場合は、消失扱いに寄せて404です（判定条件は[取得経路](architecture.md#取得経路)が正です）。
-  - 両主経路が404の場合でも、消失を確定する前に予備経路IOSを1回試します。IOSも404の場合に消失が確定します（最終予備IOS_PRODUCERは試しません）。失敗キャッシュの期間は、消失確定時だけでなく両主経路が404ならIOSの成否によらず長い方になります（[キャッシュと状態](#キャッシュと状態)）。
-  - 未知の再生可否ステータス自体は404ではなく502相当の通常の取得失敗です（理由に地域制限の語句を含む場合は地域制限404が優先されます）。拒否ではないためセッション差し替えの対象にはならず、クールダウン集計では拒否として数えられません（分母には入ります）が、予備経路・片グループ補完・最終予備の発動条件は通常の失敗と同じです（[用語](architecture.md#用語)）。全経路が失敗した場合にどちらが外向きステータスになるかは[判定の優先順位](#判定の優先順位)に従います。
+- An unknown path (404 even for methods other than GET. Only CONNECT is always a 405).
+- The video does not exist / cannot be played (private, region-restricted, etc.).
+  - If the upstream playability status is one of the three known unplayable statuses (`UNPLAYABLE`, `ERROR`, `LIVE_STREAM_OFFLINE`), or the video is classified as region-restricted, it is treated as gone and gets a 404 (see [Fetch routes](architecture.md#fetch-routes) for the exact conditions).
+  - Even if both main routes return 404, the fallback route IOS is tried once before the video is confirmed gone. It is confirmed gone only if IOS also returns 404 (the final fallback IOS_PRODUCER is not tried). The longer failure-cache period applies not only when the video is confirmed gone but whenever both main routes return 404, regardless of whether IOS succeeds (see [Caching and state](#caching-and-state)).
+  - An unknown playability status is not itself a 404 but an ordinary fetch failure equivalent to a 502 (if the reason contains region-restriction wording, the region-restriction 404 takes precedence). Because it is not a refusal, it is not subject to session replacement, and in cooldown counting it does not count as a refusal (it does count in the denominator); but the conditions for triggering fallback routes, single-group completion, and the final fallback are the same as for an ordinary failure (see [Terminology](architecture.md#terminology)). When all routes fail, which status is returned to the caller follows [Decision priority](#decision-priority).
 
-### 403になる場合
+### When you get 403
 
-- 上流がボット判定等で取得を拒否した場合（年齢制限と判定されない `LOGIN_REQUIRED`）。
-- 年齢制限と判定された場合（判定条件は[取得経路](architecture.md#取得経路)が正です）。
-  - 年齢制限による403は拒否ではなく、セッション差し替え・予備経路・片グループ補完・最終予備・クールダウン集計のいずれにも入りません。地域制限（404）も同様で、両主経路404時のIOS 1回だけが例外です。失敗キャッシュの期間は[キャッシュと状態](#キャッシュと状態)を参照してください。
+- Upstream refused the fetch due to bot detection or similar (a `LOGIN_REQUIRED` not determined to be an age restriction).
+- The video was classified as age-restricted (see [Fetch routes](architecture.md#fetch-routes) for the exact conditions).
+  - A 403 due to an age restriction is not a refusal: it does not trigger session replacement, fallback routes, single-group completion, or the final fallback, and it is excluded from cooldown counting. The same applies to a region restriction (404), with the single exception of the one IOS attempt when both main routes return 404. For the failure-cache period, see [Caching and state](#caching-and-state).
 
-### 502になる場合
+### When you get 502
 
-- 上流への接続エラー（一時的な障害、タイムアウトなど）。
-- 上流HTTPエラー。リダイレクト（3xx）は追わず、その経路の取得失敗として扱います。（セッション取得のリダイレクトはセッション取得の失敗であり、それ自体は502にはならず、代替セッションまたはセッションなしでplayer取得を試みます。）101への切り替えも取得失敗です。
-- 上流応答がJSONとして読めない場合、またはJSONでもオブジェクトでない場合。
-- 上流が再生可能と答えた応答が、要求と異なる動画のものと示された場合（再生可否が `OK` でない応答では動画IDを照合せず、再生可否の判定が優先されます。応答に動画IDが欠けている・`null` の場合は、不一致としては扱われません）。
-- 上流のHTTP 403/429による拒否が最終的に失敗した場合は502で返ります（`LOGIN_REQUIRED` による拒否も返っている場合の優先順位は[判定の優先順位](#判定の優先順位)を参照）。
-  - HTTP 403と429はどちらも拒否で、クールダウン集計と背景セッション差し替えの対象になります。短間隔のセッション差し替えリトライの対象は新規の拒否（`LOGIN_REQUIRED` と上流HTTP 403）で、上流HTTP 429は再試行しません。リトライの条件の全量は[拒否時のリトライ](architecture.md#拒否時のリトライ)を参照してください。HTTP 429の `Retry-After` は読みません。
-- 次の場合も、その経路の取得失敗（502相当）として扱われます。
-  - 上流が再生可能と答えても使用可能な形式が1つも無い場合
-  - `expiresInSeconds` が欠損・型崩れ・1秒未満・溢れる表記の場合
-  - player取得の200応答で、上流応答のコンテンツ符号化が、単独のgzipでも、ヘッダーなし・`identity` でもない場合（復号は単独のgzipのみで、それ以外は不支持です。非200応答ではステータス側の扱いが優先され、セッション取得ではセッション取得の失敗として扱われます。[上流への接続と状態](architecture.md#上流への接続と状態)）
-  - 未知の再生可否ステータスの場合（拒否ではない通常の取得失敗で、外向きは502です）
-  - 上流応答のヘッダー・本文が内部上限を超えた場合、または取得中の復号済みバイトの合計上限を超えた場合（上限の数値は[状態と上限](state-and-limits.md)が正です）
-- 応答を組み立てる時点で有効期間が経過していた経路は取得失敗ではなく除外として扱われ（予備経路・補完・最終予備の発動条件は変わりません）、残りの経路で応答できる場合は部分的な結果が返り、応答した全経路が除外された場合に限り502で返ります。
+- An upstream connection error (a transient failure, a timeout, etc.).
+- An upstream HTTP error. Redirects (3xx) are not followed and count as a fetch failure for that route. (A redirect during session fetching is a session-fetch failure; it does not itself become a 502, and a player fetch is attempted with an alternative session or with no session.) A 101 response is also a fetch failure.
+- The upstream response cannot be read as JSON, or is JSON but not an object.
+- Upstream says the video is playable, but the response is for a different video than the one requested (if the playability status is not `OK`, the video ID is not checked and the playability outcome takes precedence. If the video ID is missing from the response or is `null`, it is not treated as a mismatch).
+- A refusal via upstream HTTP 403/429 that ultimately fails is returned as a 502 (if a `LOGIN_REQUIRED` refusal also occurred, see [Decision priority](#decision-priority) for which one wins).
+  - HTTP 403 and 429 are both refusals and are subject to cooldown counting and background session replacement. The short-interval session-replacement retry applies to new refusals (`LOGIN_REQUIRED` and upstream HTTP 403); upstream HTTP 429 is not retried. For the full retry conditions, see [Retry on refusal](architecture.md#retry-on-refusal). The `Retry-After` of an HTTP 429 is not read.
+- The following are also treated as a fetch failure for that route (equivalent to a 502).
+  - Upstream said the video is playable but there is not a single usable format
+  - `expiresInSeconds` is missing, has the wrong type, is less than 1 second, or uses an overflowing form
+  - In a 200 response to a player fetch, the upstream content encoding is neither a single gzip nor absent / `identity` (decoding supports a single gzip only; anything else is unsupported. In a non-200 response, status handling takes precedence, and during session fetching this counts as a session-fetch failure. See [Upstream connections and state](architecture.md#upstream-connections-and-state))
+  - An unknown playability status (an ordinary fetch failure, not a refusal; the status returned is 502)
+  - The upstream response headers or body exceed an internal limit, or the total decoded bytes during fetching exceed the limit (see [State and limits](state-and-limits.md) for the values)
+- A route whose validity period had elapsed by the time the response was assembled is excluded rather than counted as a fetch failure (the conditions for triggering fallback routes, single-group completion, and the final fallback do not change); if the remaining routes can produce a response, a partial result is returned, and a 502 is returned only if every route that responded is excluded.
 
-### 判定の優先順位
+### Decision priority
 
-1. HTTPパーサーによる応答（400・408・417・431）が返る場合はそれが最優先です。入力チェックはパス不正（404）→ メソッド不正（405）→ `id` 欠落・形式不正（400）の順に判定します。たとえば不正なパスへのPOSTは405ではなく404です（CONNECTは例外で、パス判定によらず405です）。
-2. 上流取得が全経路失敗した場合の外向きステータスは、次の優先順で決まります。ただし、応答した経路がすべて組み立て時点で期限切れ除外された場合は、制限・403を含め他の経路のエラーより除外による502が優先されます。
-   - 年齢制限・地域制限の回答を最優先します。制限は動画自体の性質のため、他経路の拒否や通常の失敗に隠されません。制限が複数ある場合は、経路の優先順（VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER）で最初のものを返します。
-   - 次に、外向き403（`LOGIN_REQUIRED` の拒否）です。
-   - 次に、上流HTTP 403/429由来の502です。403由来と429由来が混在する場合も経路の優先順で決まります。
-   - それ以外は、同じ経路の優先順で最初のエラーを返します。
-   - 片方の経路が404でも、他経路に制限・外向き403・上流HTTP 403/429由来の502があれば、そちらが返ります。
-   - 未知の再生可否ステータス（502相当）と404が混在し、上記の優先されるエラーがどちらもない場合は、経路の優先順で先に来る経路のエラーが返ります。
-     - VISIONOSが404で他経路が未知のステータスなら404です。
-     - VISIONOSが未知のステータスで他経路が404なら502です。
+1. A response from the HTTP parser (400, 408, 417, 431), if one is returned, takes top priority. Input validation runs in this order: invalid path (404) → invalid method (405) → missing or malformed `id` (400). For example, a POST to an invalid path gets a 404, not a 405 (CONNECT is the exception and gets a 405 regardless of the path).
+2. When upstream fetching fails on all routes, the status returned to the caller is chosen in the following priority order. However, if every route that responded was excluded as expired at assembly time, the resulting 502 takes precedence over errors from other routes, including restrictions and 403s.
+   - An age-restriction or region-restriction answer takes top priority. Because a restriction is a property of the video itself, it is not hidden by another route's refusal or ordinary failure. If there are multiple restrictions, the first in route priority order (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER) is returned.
+   - Next is the 403 returned for a `LOGIN_REQUIRED` refusal.
+   - Next is a 502 originating from upstream HTTP 403/429. If 403-derived and 429-derived results are mixed, route priority order decides.
+   - Otherwise, the first error in the same route priority order is returned.
+   - Even if one route returns 404, if another route has a restriction, a `LOGIN_REQUIRED` 403, or a 502 originating from upstream HTTP 403/429, that one is returned.
+   - If an unknown playability status (equivalent to a 502) and a 404 are mixed and neither of the prioritized errors above is present, the error from the route earlier in route priority order is returned.
+     - If VISIONOS returns 404 and another route has an unknown status, it is a 404.
+     - If VISIONOS has an unknown status and another route returns 404, it is a 502.
 
-## 同時実行と待ち時間
+## Concurrency and wait time
 
-- player取得は全体で同時12件までで、超過分は上限のないキューで順番待ちになります。同時実行枠はセッション解決中も占有され、背景セッション取得はこの枠とは別です。
-  - このサーバー自体は待ち行列の拒否（503等）も、受信が完了したリクエストの待ち時間の上限も設けません。
-  - 受信側の接続数にも上限は設けていません（上限はOSとメモリ次第です）。
-  - これは呼び出し元ごとのレート制限ではなく、サーバー全体の上限です。
-- 接続まわりの時間上限は次のとおりです。再利用待ちのアイドル接続は75秒で閉じられますが、リクエストの受信中ではないため408応答は返りません。ヘッダー・本文の受信が上限内に完了しない接続は408で切断されます。受信タイムアウトは受信自体に対するもので、受信完了後の順番待ちを打ち切ることはありません。期限の確認は5秒間隔で行われるため、切断は期限から最大でその間隔分遅れます。
+- At most 12 player fetches run at once across the whole server; any excess waits its turn in an unbounded queue. A concurrency slot is held even during session resolution; background session fetching is separate from this limit.
+  - The server itself imposes no queue-full rejection (such as a 503) and no upper bound on how long a fully received request may wait.
+  - There is also no upper limit on the number of inbound connections (the limit depends on the OS and memory).
+  - This is not per-caller rate limiting; it is a server-wide limit.
+- The time limits around connections are as follows. An idle connection waiting for reuse is closed after 75 seconds, but because no request is being received on it, no 408 response is returned. A connection whose headers and body are not fully received within the limit is disconnected with a 408. The receive timeout applies to receiving itself and does not cut off queue waiting once reception is complete. Deadlines are checked at 5-second intervals, so disconnection can lag the deadline by up to that interval.
 
-  | 対象 | 上限 |
+  | Target | Limit |
   |---|---|
-  | 再利用待ちのアイドル接続 | 75秒 |
-  | ヘッダー受信（新規・再利用接続とも） | 80秒 |
-  | ヘッダーと本文を合わせた受信全体 | 90秒 |
+  | Idle connection waiting for reuse | 75 seconds |
+  | Header reception (both new and reused connections) | 80 seconds |
+  | Reception overall, headers and body combined | 90 seconds |
 
-- 同じ動画のラウンドを共有するリクエストが残っている間、切断したリクエストの待ちだけが終わり、ラウンドは続きます。待ち・実行中の上流取得が破棄されるのは、最後の合流リクエストが切断した場合だけです。
-- 切断されたラウンドの後始末と猶予時間の間は、同じ動画の新規取得を開始せず到着したリクエストは待機します（[同時実行の制限](architecture.md#同時実行の制限)）。同じ動画への同時リクエストは1回の取得ラウンドを共有し、同じペイロード（または同じエラー判定）と `X-Cache` 判定を受け取ります。圧縮の有無・`X-Response-Time` 等のヘッダーはリクエストごとに決まり、gzip生成に失敗したリクエストは平文で返ります。ラウンド完了後に到着したリクエストは通常キャッシュから応答されるため（失敗が記録されなかった場合等は再取得になります）、`X-Cache` が異なることがあります。
-- 優先実行やセッション解決が枠を占有する仕組みは[同時実行の制限](architecture.md#同時実行の制限)を参照してください。
+- As long as other requests remain joined to the same round, a disconnecting request simply stops waiting and the round continues. A queued or in-progress upstream fetch is abandoned only when the last joined request disconnects.
+- During cleanup of a disconnected round and the grace period, no new fetch for the same video is started and arriving requests wait (see [Concurrency limit](architecture.md#concurrency-limit)). Concurrent requests for the same video share one fetch round and receive the same payload (or the same error outcome) and the same `X-Cache` value. Compression and `X-Response-Time` are decided per request, and a request for which gzip generation fails is returned uncompressed. A request arriving after the round completes is normally answered from cache (it is fetched again in cases such as when a failure was not recorded), so its `X-Cache` can differ.
+- For how priority execution and session resolution occupy slots, see [Concurrency limit](architecture.md#concurrency-limit).
 
-## URLの有効期限と使う場所
+## URL expiry and where to use URLs
 
-- **有効期限**: 応答の `expiresInSeconds`（成功応答では常に数値）が示す期間です。キャッシュ応答の値は取得時点の値で、経過分は減算されていないため残り時間ではありません。期限切れになったらAPIを呼び直してください。
-- **使う場所**: URLは取得に使ったネットワーク（プロキシ経由の場合はその出口IP）向けに発行されます。別のネットワークから取得しようとすると403になる場合があります。ダウンロードは取得時と同じ出口から行ってください。
-- **ダウンロード方法**: ストリームURLは **Range GET で取得してください**
-  （例: `Range: bytes=0-`。リダイレクトを辿った先で `206` が返る場合を含みます）。
-  素のGETで取得できるURLも含まれますが、仕様としては保証しません。
-  Range 対応のプレイヤー / ダウンローダー（ffmpeg、mpv、aria2等）を使ってください。
+- **Expiry**: the period given by the response's `expiresInSeconds` (always a number in a successful response). In a cached response, the value is from fetch time and the elapsed time is not subtracted, so it is not the remaining time. Once it has expired, call the API again.
+- **Where to use them**: a URL is tied to the network used to fetch it (if fetched via a proxy, that proxy's egress IP). Trying to fetch it from a different network can result in a 403. Download from the same egress as at fetch time.
+- **How to download**: fetch stream URLs with a **Range GET**
+  (for example, `Range: bytes=0-`; this includes cases where a `206` is returned at the redirect destination).
+  Some URLs can be fetched with a plain GET, but that is not guaranteed.
+  Use a player / downloader that supports Range (ffmpeg, mpv, aria2, etc.).
 
-## 画質・形式の有無
+## Quality and format availability
 
-- 動画によって存在する画質は異なります。元の動画にない画質は `streams` に含まれません。
-- 上流の応答によっては、`video` / `audio` の片方だけが返ります。片グループが欠ける場合は補完の取得を試みますが（[取得経路](architecture.md#取得経路)）、補完できなければそのまま返ります。その場合もエラーにはならず、欠けたグループは空配列で返ります（キー自体は省略されません）。利用側は各グループが空の場合を考慮してください。両方とも空になる応答は返らず、エラーになります（[エラー](#エラー)）。
-- 返るのは適応ストリームのみで、映像と音声が一体になった形式は含まれません。
+- The available qualities vary by video; a quality the source does not have will not appear in `streams`.
+- Depending on the upstream response, only one of `video` / `audio` may be returned. If one group is missing, a completion fetch is attempted (see [Fetch routes](architecture.md#fetch-routes)), but if the group still cannot be completed, the result is returned as-is. That is not an error either, and the missing group is returned as an empty array (the key itself is not omitted). Callers should allow for either group being empty. A response in which both are empty is never returned; it is an error (see [Errors](#errors)).
+- Only entries from upstream's adaptive-format list are returned, grouped by MIME type; combined formats are not separately fetched or included.
 
-## フィールドが null の場合
+## When fields are null
 
-- 上流が提供しなかったフィールドは、キーが消えるのではなく `null` で返ります。`url` は常に存在します。
-- 数値フィールドは、有限の数値と、数値として読める有限の文字列がそのまま返ります。負の値・小数もそのままです。符号・小数・指数表記・先行ゼロ・前後の空白・16進・2進・8進表記など、数値として読める表記は読まれます。アンダースコア入りの数値は読めません。空・空白のみの文字列、数値として読めない値、溢れて有限でなくなる表記（`1e999` など）、上流が数値型で返した非有限数は `null` になります。
-  - 並び順では、`null` の高さ・fps・ビットレートは0として扱われ、負の値は0より後ろに並びます（[streams の2グループ](#streams-の2グループ)）。
+- A field upstream did not provide is returned as `null`, rather than the key being omitted. `url` is always present.
+- For numeric fields, a finite number, and a string that reads as a finite number, are returned as-is. Negative values and fractions are also returned as-is. Any form that reads as a number is accepted, including signs, fractions, exponent notation, leading zeros, surrounding whitespace, and hexadecimal, binary, and octal forms. Underscores are not accepted. An empty or whitespace-only string, a value that does not read as a number, a form that overflows to a non-finite value (`1e999`, etc.), and a non-finite number supplied by upstream as a numeric type all become `null`.
+  - In ordering, a `null` height, fps, or bitrate is treated as 0, and negative values come after 0 (see [The two streams groups](#the-two-streams-groups)).
 
-## 互換性と再試行
+## Compatibility and retries
 
-- 返すフィールドはこのドキュメントに列挙したものだけです。字幕・チャプター・サムネイル・色空間等の上流情報は返しません。リクエストヘッダーは、判定に使うもの（`Accept-Encoding`、`Expect`、本文の有無や接続再利用に関わるもの等）以外は無視されます。上流取得ではCookieとPOトークンを使わず、訪問者識別子だけを使います（[セッション付き取得](architecture.md#セッション付き取得)）。
-- レスポンスには未知のフィールドや未知のヘッダーが増えることがあります。利用側は未知のフィールドとヘッダーを無視してください。エラーの判定はメッセージの文言ではなくステータスコードで行ってください（[エラー](#エラー)）。
-- 失敗は短期間キャッシュされるため（[キャッシュと状態](#キャッシュと状態)）、403・404・502の直後に同じ動画を再試行しても、失敗キャッシュが効いている間は同じエラーが返ることがあります（`X-Cache: HIT` が目安です。失敗キャッシュは経路ごとであり、期限・破棄・削除・未記録の場合は次回結果が変わります）。再試行する場合は間隔を空けてください。404は動画が存在しない・再生できない場合にも返るため、再試行で解消するとは限りません。
+- The only fields returned are those listed in this document. Upstream information such as subtitles, chapters, thumbnails, and color space is not returned. Request headers other than the ones the server acts on (`Accept-Encoding`, `Expect`, those concerning the presence of a body or connection reuse, etc.) are ignored. Upstream fetching uses no cookies and no PO token, only a visitor identifier (see [Fetching with a session](architecture.md#fetching-with-a-session)).
+- Unknown fields and unknown headers may be added to responses. Callers should ignore unknown fields and headers. Go by the status code for errors, not by the message wording (see [Errors](#errors)).
+- Because failures are cached for a short period (see [Caching and state](#caching-and-state)), retrying the same video immediately after a 403, 404, or 502 may return the same error while the failure cache is in effect (`X-Cache: HIT` is an indication. The failure cache is per route, and the next result changes if it has expired, been discarded or deleted, or was not recorded). Leave some time before retrying. A 404 is also returned when the video does not exist or cannot be played, so retrying does not necessarily resolve it.
 
-## キャッシュと状態
+## Caching and state
 
-状態の保持場所とスケーリングへの影響は[状態とスケーリング](deployment.md#状態とスケーリング)、仕組みの詳細は[キャッシュ](architecture.md#キャッシュ)を参照してください。キャッシュは3つあります。経路ごとの取得結果を保持する**取得結果キャッシュ**、経路ごとの失敗を保持する**失敗キャッシュ**、整形済みレスポンス本文を保持する**本文キャッシュ**です。利用側に影響する点は次のとおりです。
+For where state is kept and its effect on scaling, see [State and scaling](deployment.md#state-and-scaling); for details of the mechanism, see [Caches](architecture.md#caches). There are three caches: the **fetch-result cache**, which holds per-route fetch results; the **failure cache**, which holds per-route failures; and the **body cache**, which holds formatted response bodies. The points affecting callers are as follows.
 
-- 取得結果キャッシュの保持期間は、[設定](configuration.md)の `CACHE_TTL_MS`（既定値は同文書が正です）と上流が示すURL有効期間の短い方です。その間は同じ動画への再リクエストで上流取得が省略され、部分的に欠けた結果がそのまま返ることがあります。取得結果キャッシュと本文キャッシュは別々に保持され、どちらもLRUとバイト予算により期限前に破棄されることがあります。その場合は期限内でも再組み立てまたは再取得されます（予算の内訳は[状態と上限](state-and-limits.md)を参照してください）。
-- **完全セット**と**部分セット**の判定は[本文キャッシュの保持期間](architecture.md#本文キャッシュの保持期間)が正です。失敗した経路を伴わない完全セットの本文はURLと取得結果キャッシュの残り期間まで、失敗した経路を伴う完全セットと部分セットの本文は、取得結果側の期限と失敗キャッシュの残り期間の短い方まで保持されます。失敗経路があっても失敗記録がない場合は本文を保存せず、失敗経路のない部分セットは組み立て時点から失敗キャッシュの通常期間までです。
-- 失敗は失敗した時点から原則15秒キャッシュされます。例外は次の2つで、どちらも60秒です。
-  - 両主経路が404の場合。IOSの成否によらず主経路の失敗記録が60秒になり、IOSが失敗した場合はその記録も60秒で、期限は最も遅いものに揃えられます（整列により、その経路自身の失敗時点から60秒を超えて保持されることがあります。命中側の記録が消えていた場合は揃えた期限で作り直されます）。最終予備IOS_PRODUCERの失敗記録はこの整列に入らず15秒です。ただし最終予備自身が年齢制限・地域制限を返した場合は、下記のとおり60秒です。
-  - 年齢制限・地域制限の回答の場合。その回答の失敗記録が60秒です（最終予備の回答を含みます）。
-  失敗キャッシュはLRU・バイト予算による破棄で期限前に消えることがあります（件数・予算は[状態と上限](state-and-limits.md)を参照してください）。理由の全文が予算全体より大きい失敗は記録されません。失敗キャッシュに命中しただけの拒否では、セッション差し替えリトライも背景差し替えも行われません（新規の拒否が対象です）。
-- 経路の取得が成功すると、その経路の失敗キャッシュは削除されます（取得結果キャッシュ命中で成功した場合を含みます）。
-- 部分的な拒否時の背景セッション差し替えが完了すると、失敗キャッシュが削除されて次回リクエストで再取得されることがあります。ただし完全セットの本文がキャッシュされている間は、その本文から応答され、再取得は行われません。完全セットの本文が破棄されるのは、期限切れ、LRU・バイト予算による破棄、より新しい本文への置き換えに限られ、背景差し替えの完了では破棄されません（[本文キャッシュの保持期間](architecture.md#本文キャッシュの保持期間)）。
+- Fetch results are retained for the shorter of `CACHE_TTL_MS` in [Configuration](configuration.md) (see that document for the default) and the URL validity period reported by upstream. During that period, a repeat request for the same video skips upstream fetching, and a partially missing result may be returned as-is. The fetch-result cache and the body cache are kept separately, and either may be evicted before its expiry under the LRU and byte budgets. In that case, the response is reassembled or refetched even within the period (for the budget breakdown, see [State and limits](state-and-limits.md)).
+- The **complete set** / **partial set** distinction in [Body cache retention](architecture.md#body-cache-retention) governs retention. The body of a complete set with no failed route is kept for the remaining URL and fetch-result cache period; the body of a complete set with a failed route, and of a partial set, is kept until the earlier of the fetch-result expiry and the end of the failure cache's remaining period. If there is a failed route but no failure record, the body is not stored, and a partial set with no failed route is kept from assembly time for the failure cache's usual period.
+- A failure is generally cached for 15 seconds from the time it failed. The exceptions are the following two, both 60 seconds.
+  - When both main routes return 404. Regardless of whether IOS succeeds, the main routes' failure records become 60 seconds, and if IOS fails, its record is also 60 seconds, with the expiries aligned to the latest one (because of this alignment, a record may be kept for more than 60 seconds from that route's own failure time. If the record that was hit had disappeared, it is recreated with the aligned expiry). The final fallback IOS_PRODUCER's failure record is not part of this alignment and is 15 seconds. However, if the final fallback itself returns an age restriction or region restriction, it is 60 seconds as below.
+  - An age-restriction or region-restriction answer. That answer's failure record is 60 seconds (including an answer from the final fallback).
+  A failure-cache entry may be evicted before its expiry under the LRU / byte budgets (for counts and budgets, see [State and limits](state-and-limits.md)). A failure whose full reason is larger than the entire budget is not recorded. A refusal that only hit the failure cache triggers neither a session-replacement retry nor background replacement (only new refusals do).
+- When a route's fetch succeeds, that route's failure cache entry is deleted (including when it succeeds via a fetch-result cache hit).
+- When background session replacement on a partial refusal completes, the failure-cache entry may be deleted and the next request may refetch. However, while a complete-set body is cached, responses come from that body and no refetch occurs. A complete-set body is discarded only on expiry, LRU / byte-budget eviction, or replacement by a newer body; completion of background replacement does not discard it (see [Body cache retention](architecture.md#body-cache-retention)).
 
-## 利用条件
+## Terms of use
 
-本APIはYouTubeの公式APIではありません。利用条件は[トップのREADME](../README.md#注意)を参照してください。
+This API is not an official YouTube API. For the terms of use, see the [top-level README](../README.md#notes).
 
-## 形式の選別条件
+## Format selection rules
 
-重複排除、DRC除外、形式URLとMIMEタイプの条件など、どの形式が返るかの詳細は[形式の選別条件](format-selection.md)を参照してください。
+For details of which formats are returned, such as deduplication, DRC exclusion, and the format URL and MIME type conditions, see [Format selection rules](format-selection.md).

@@ -1,75 +1,76 @@
-# デプロイと運用
+# Deployment and operations
 
-## 動作環境
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/deployment.md)
 
-- Node.js 22以降
-- 依存パッケージなし（インストール作業は不要）
-- CIでテストしている組み合わせは[開発](development.md#ci)が正です。それ以外の環境（Node.js 22.8未満、奇数版、他のOSなど）での動作は確認していません。CIのランナーとNode.jsのメジャー版は浮動するため、テストした版は固定されません。Windowsでは `SIGTERM` が配送されないため、段階的終了は働きません（下記）
+## Runtime environment
 
-## 起動と終了
+- Node.js 22 or later (the `engines` floor in `package.json`)
+- No dependencies (no installation step is needed)
+- [Development](development.md#ci) is the source of truth for the combinations tested in CI. CI tests the Node.js 22, 24, and 26 major lines; the minor/patch release within a line and the runner image float, so the exact versions tested are not fixed. Running on Node.js below 22.8 (where the coverage-gate flags are unavailable), odd-numbered releases, future major lines not yet in CI, and other operating systems has not been verified, even though `engines` does not block them. On Windows, `SIGTERM` is not delivered, so graceful shutdown does not work (see below)
 
-起動方法は[クイックスタート](../README.md#クイックスタート)、設定は[設定](configuration.md)を参照してください。
+## Starting and stopping
 
-listenに失敗した場合（ポートが使用中、権限不足など）は、エラーを出力して非ゼロで終了します。この場合セッションのウォームアップは行われません。待ち受け開始後のサーバーエラーはログに出力されるだけで、プロセスは終了しません。環境変数の値が不正な場合も起動時にエラーで終了します（[設定](configuration.md)）。設定不正など起動時に例外で終了する場合は、スタックトレースが出力されます。
+For how to start the server, see [Quick start](../README.md#quick-start); for settings, see [Configuration](configuration.md).
 
-常駐させる場合は、任意のプロセスマネージャやサービス管理で `node server.js` を起動してください（例: `PORT=18080 node server.js`）。再起動ポリシーは運用側で決めてください。
+If listening fails (the port is in use, insufficient permissions, and so on), an error is printed and the process exits with a non-zero status. In that case, session warm-up is not performed. A server error after listening has started is only logged; the process does not exit. An invalid environment variable value also causes an error exit at startup (see [Configuration](configuration.md)). When the process exits at startup because of an exception, such as invalid configuration, a stack trace is printed.
 
-終了は `SIGTERM` / `SIGINT` で行います。
+To keep it running, start `node server.js` under any process manager or service manager (for example, `PORT=18080 node server.js`). The restart policy is up to whoever operates it.
 
-- 新規受付を止め、処理中の応答を完了させてから終了します（最大10秒で強制終了。終了コードは0です）。終了中の新規接続は即座に切断され、未完成ヘッダーやアイドルの既存ソケットは待たずに切断されます。
-- もう一度シグナルを送ると即座に終了します（終了コードは0です）。
-- Windowsでは `SIGTERM` は配送されず、プロセスの終了は強制終了になるため、この段階的終了は働きません（`SIGINT` はCtrl+Cで配送されます）。
+Stop it with `SIGTERM` / `SIGINT`.
 
-## 公開時の注意
+- It stops accepting new connections and finishes in-flight responses before exiting (forced exit after at most 10 seconds; the exit code is 0). New connections during shutdown are disconnected immediately, and existing sockets with incomplete headers or in an idle state are disconnected without waiting.
+- Sending another signal exits immediately (the exit code is 0).
+- On Windows, `SIGTERM` is not delivered and process termination is forced, so this graceful shutdown does not work (`SIGINT` is delivered by Ctrl+C).
 
-> **警告**: このAPIには認証も、呼び出し元ごとのレート制限もありません。そのままインターネットに公開すると、誰でも利用でき、上流へのリクエスト増によるIPの拒否（ボット判定）や帯域消費の原因になります。
+## Before exposing it publicly
 
-公開する場合は、リバースプロキシ等で認証、レート制限、アクセス制限（IP許可リスト等）のいずれか、または組み合わせを別途かけてください。受信接続数と上流取得の待ちキューにも上限がないため、接続数・レートの制限もリバースプロキシ等で行ってください。待ち受けは全インターフェースで、`X-Forwarded-For` 等も読まないため、プロキシに制限をかけても、直接ポートへ届く経路があれば迂回できます。直接アクセスを遮断してください。
+> **Warning**: This API has no authentication and no per-caller rate limiting. If you expose it to the internet as-is, anyone can use it, and the increased upstream requests can lead to IP refusal (bot detection). This server does not proxy stream bytes: its own bandwidth is API JSON plus upstream player/homepage fetches, while callers download stream bytes directly from the returned URLs.
 
-あわせて次の点に注意してください。
+When exposing it publicly, add authentication, rate limiting, access restrictions (such as an IP allowlist), or a combination of these, using a reverse proxy or similar. Restrict methods and paths at the reverse proxy as well. There is also no limit on the number of inbound connections or on the wait queue for upstream fetches, so limit connections and rate at the reverse proxy or similar too. The server listens on all interfaces and does not read `X-Forwarded-For` or similar headers, so even with a restricted proxy in front, it can be bypassed if the port can be reached directly. Block direct access.
 
-- CORS用のヘッダーは返しません（[CORS](api.md#cors)）。
-- 待ち受けは全インターフェースで平文のHTTP/1.x（HTTP/2・HTTP/3には対応しません）です。TLS終端が必要な場合はリバースプロキシ等で行ってください。
-- 返るストリームURLは取得時と同じ出口からダウンロードしてください（[URLの有効期限と使う場所](api.md#urlの有効期限と使う場所)）。
-- プロキシ認証には固有の注意があります（[プロキシ認証](security.md#プロキシ認証)）。
+Also note the following.
 
-## 状態とスケーリング
+- The server listens on all interfaces over plaintext HTTP/1.x (HTTP/2 and HTTP/3 are not supported). If TLS termination is needed, do it at a reverse proxy or similar.
+- Download the returned stream URLs from the same egress as at fetch time (see [URL expiry and where to use URLs](api.md#url-expiry-and-where-to-use-urls)).
+- Proxy authentication has its own caveats (see [Proxy authentication](security.md#proxy-authentication)).
 
-状態はすべてプロセス内メモリに保持され、再起動で消え、複数プロセス／複数インスタンス間では共有されません（保持する主要な状態の一覧は[状態と上限](state-and-limits.md)を参照してください）。インスタンスを増やすと状態もインスタンスごとに独立し、上流への取得もその分増えます。再起動直後はキャッシュが空のため、初回リクエストは上流取得から行われます。
+## State and scaling
 
-保持量の上限や破棄の仕組みは[状態と上限](state-and-limits.md)を参照してください。
+All state is kept in process memory, is lost on restart, and is not shared across multiple processes or instances (for a list of the main state kept, see [State and limits](state-and-limits.md)). Adding instances makes the state independent per instance, and upstream fetches increase accordingly. Right after a restart the cache is empty, so the first request starts with an upstream fetch.
 
-## 監視
+For limits on how much is retained and the eviction mechanism, see [State and limits](state-and-limits.md).
 
-ヘルスチェック用エンドポイント、メトリクス、リクエストログはありません。通常のログは起動成功・listen失敗・待ち受け開始後のサーバーエラーのみで、動画IDやセッションは出しません。
+## Monitoring
 
-監視は次の組み合わせで行ってください。
+There is no health-check endpoint, no metrics, and no request logging. The normal logs cover only successful startup, listen failure, and server errors after listening has started; video IDs and sessions are not logged.
 
-- プロセスの生存と待ち受けポートへの疎通（運用側の仕組みで確認します）
-- 前段のリバースプロキシ等のアクセスログ（ステータスコードの分布や応答時間）
-- 応答ヘッダーの `X-Cache`（キャッシュ命中かどうか）と `X-Response-Time`（サーバー側処理時間）。HTTPパーサーによる応答では付きません（[レスポンスヘッダー](api.md#レスポンスヘッダー)）
+Monitor it with a combination of the following.
 
-待ち受け開始はセッションのウォームアップ完了を意味しません。リバースプロキシのタイムアウトは、受信側の時間上限（[同時実行と待ち時間](api.md#同時実行と待ち時間)）と合わせて調整してください。
+- Process liveness and connectivity to the listen port (checked with your own operational tooling)
+- Access logs of the front reverse proxy or similar (status code distribution and response times)
+- The response headers `X-Cache` (whether it was a cache hit) and `X-Response-Time` (server-side processing time). They are not present on responses produced by the HTTP parser (see [Response headers](api.md#response-headers))
 
-## アップグレード
+Listening having started does not mean session warm-up has completed. Tune the reverse proxy timeout together with the receiving-side time limit (see [Concurrency and wait time](api.md#concurrency-and-wait-time)).
 
-取得する版はタグで固定してください（例: `git clone --branch vX.Y.Z https://github.com/Yosshy-123/youtube-stream-api.git`。X.Y.Zは使う版に読み替えてください）。既存の配置を更新する場合は、対象タグを取得して切り替えてください。新しい版のコードを配置したら、プロセスを再起動してください。設定は起動時に読まれるため、環境変数の変更も再起動で反映されます。再起動でプロセス内の状態（キャッシュ・セッション等）は消えます。問題があれば前のタグへ戻して再起動してください。版の確認は配置したコードの `package.json` の `version` で行ってください。
+## Upgrading
 
-## 性能
+Fetch a pinned version by tag from the [Releases page](https://github.com/Yosshy-123/youtube-stream-api/releases) (for example, `git clone --branch vX.Y.Z https://github.com/Yosshy-123/youtube-stream-api.git`; replace X.Y.Z with the version you use). To update an existing deployment, fetch the target tag and switch to it. Once the new version's code is in place, restart the process. Settings are read at startup, so environment variable changes also take effect on restart. Restarting clears in-process state (cache, sessions, and so on). If there is a problem, go back to the previous tag and restart. Check the version in the `version` field of the deployed code's `package.json`.
 
-応答時間は、キャッシュ未命中時は上流取得が支配的で、キャッシュ命中時は上流取得そのものが省略されます。具体的な所要時間はネットワーク・プロキシ・セッション・上流の状態で変動します（サーバー側処理時間は `X-Response-Time` ヘッダーで確認できます）。
+## Performance
 
-効いている施策と、その詳細の所在は次のとおりです。
+On a cache miss, response time is dominated by the upstream fetch; on a cache hit, the upstream fetch itself is skipped. Actual elapsed time varies with the network, proxy, session, and upstream conditions (server-side processing time can be checked in the `X-Response-Time` header).
 
-| 施策 | 詳細 |
+The measures in place, and where each is documented, are as follows.
+
+| Measure | Details |
 |---|---|
-| 主経路の並列取得 | [取得経路](architecture.md#取得経路) |
-| 上流取得でのgzip要求と、単独gzipのみの復号 | [上流への接続と状態](architecture.md#上流への接続と状態) |
-| keep-alive HTTPS agentの共有（ソケット上限・アイドル保持） | [上流への接続と状態](architecture.md#上流への接続と状態) |
-| 同時実行数の制限と順番待ち | [同時実行の制限](architecture.md#同時実行の制限)、利用側の契約は[同時実行と待ち時間](api.md#同時実行と待ち時間) |
-| 起動時ウォームアップ | [セッション付き取得](architecture.md#セッション付き取得) |
-| レスポンスのgzip圧縮 | [Content-Encoding（gzip）](api.md#content-encodinggzip) |
-| 取得結果キャッシュと本文キャッシュ | [キャッシュと状態](api.md#キャッシュと状態)、件数・バイト予算は[状態と上限](state-and-limits.md) |
-| 拒否時のリトライと予備経路 | [ボット判定への対策](architecture.md#ボット判定への対策) |
+| Parallel fetching on the main routes | [Fetch routes](architecture.md#fetch-routes) |
+| Requesting gzip on upstream fetches and decoding only a single gzip | [Upstream connections and state](architecture.md#upstream-connections-and-state) |
+| Sharing a keep-alive HTTPS agent (socket limit and idle retention) | [Upstream connections and state](architecture.md#upstream-connections-and-state) |
+| Limiting concurrency and queueing | [Concurrency limit](architecture.md#concurrency-limit); the caller-facing contract is [Concurrency and wait time](api.md#concurrency-and-wait-time) |
+| Warm-up at startup | [Fetching with a session](architecture.md#fetching-with-a-session) |
+| gzip compression of responses | [Content-Encoding (gzip)](api.md#content-encoding-gzip) |
+| Fetch-result cache and body cache | [Caching and state](api.md#caching-and-state); entry counts and byte budgets are in [State and limits](state-and-limits.md) |
+| Retry on refusal and fallback routes | [Bot-detection countermeasures](architecture.md#bot-detection-countermeasures) |
 
-リトライ・予備経路・順番待ちが走る場合は、その分だけ直列に時間が加わります。上流取得・セッション取得・接続には個別の期限がありますが、受信完了後の処理全体には総期限がなく、キュー待ちは無制限です（クライアントが切断したジョブは破棄されます）。混雑時の待ち時間に上限はありません。
+When a retry, a fallback route, or queueing runs, that time is added serially. Upstream fetches, session fetching, and connections each have their own deadline, but there is no overall deadline for processing after receipt completes, and queue waiting is unlimited (a job whose client has disconnected is discarded). There is no upper bound on wait time under congestion.

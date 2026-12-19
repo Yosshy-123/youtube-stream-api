@@ -1,25 +1,29 @@
-# ドキュメント
+# Documentation
 
-プロジェクトの概要とクイックスタートは[トップのREADME](../README.md)を参照してください。
+English | [日本語](ja/README.md)
 
-## 読む順
+For the project overview and quick start, see the [top-level README](../README.md).
 
-1. APIを使う人: [APIリファレンス](api.md)
-2. 動かす人: [設定](configuration.md) → [デプロイと運用](deployment.md) → [セキュリティ](security.md)
-3. 仕組みを知りたい人・変更する人: [アーキテクチャ](architecture.md) → [状態と上限](state-and-limits.md) → [開発](development.md)
+The English documentation is the authoritative version; the Japanese documentation under [ja/](ja/README.md) is a translation of it.
 
-困ったときは [FAQ](faq.md) を参照してください。
+## Reading order
 
-| ドキュメント | 対象読者 | 内容 |
+1. If you use the API: [API reference](api.md) → [Format selection rules](format-selection.md) when you need the exact inclusion rules
+2. If you run it: [Configuration](configuration.md) → [Deployment and operations](deployment.md) → [Security](security.md)
+3. If you want to understand how it works, or change it: [Architecture](architecture.md) → [State and limits](state-and-limits.md) → [Development](development.md)
+
+When something goes wrong, see the [FAQ](faq.md). To contribute, start with [CONTRIBUTING.md](../CONTRIBUTING.md), then [Development](development.md).
+
+| Document | Audience | Contents |
 |---|---|---|
-| [APIリファレンス](api.md) | APIを使う人 | エンドポイント、レスポンス、利用例、レスポンスヘッダー、エラー、URLの有効期限と使う場所、画質・形式の有無、フィールドが null の場合、互換性と再試行、キャッシュと状態、利用条件 |
-| [形式の選別条件](format-selection.md) | APIを使う人・変更する人 | トラック情報の欠損と空白、重複排除と音声トラック、形式URLの条件 |
-| [設定](configuration.md) | 動かす人 | 環境変数 |
-| [デプロイと運用](deployment.md) | 動かす人 | 動作環境、起動と終了、公開時の注意、状態とスケーリング、監視、アップグレード、性能 |
-| [セキュリティ](security.md) | 動かす人 | 認証・レート制限・CORS、プロキシ認証、上流応答と形式URLの検証、上流への接続、その他の注意、利用条件 |
-| [アーキテクチャ](architecture.md) | 仕組みを知りたい人・変更する人 | 用語、上流への接続と状態、取得経路、ボット判定への対策、失敗キャッシュ、同時実行の制限、キャッシュ、モジュール構成 |
-| [状態と上限](state-and-limits.md) | 仕組みを知りたい人・変更する人 | 状態の一覧、取得・接続の上限、キャッシュ期限の決め方 |
-| [開発](development.md) | 変更する人 | ローカルでの確認、スクリプト一覧、Innertubeクライアント定義を変更するとき、CI、変更とversion運用、リリース自動化 |
-| [FAQ](faq.md) | 全員 | よくある疑問とトラブルシューティング |
+| [API reference](api.md) | API users | Endpoint, response, usage examples, response headers, errors, concurrency and wait time, URL expiry and where to use URLs, quality and format availability, when fields are null, compatibility and retries, caching and state, terms of use |
+| [Format selection rules](format-selection.md) | API users and contributors | Missing and blank track information, deduplication and audio tracks, format URL conditions |
+| [Configuration](configuration.md) | Operators | Environment variables |
+| [Deployment and operations](deployment.md) | Operators | Runtime environment, starting and stopping, before exposing it publicly, state and scaling, monitoring, upgrading, performance |
+| [Security](security.md) | Operators | Authentication and rate limiting; proxy authentication; validating upstream responses and format URLs; connecting upstream; other notes; terms of use |
+| [Architecture](architecture.md) | Readers who want to understand how it works; contributors | Terminology, upstream connections and state, fetch routes, bot-detection countermeasures, failure cache, concurrency limit, caches, module layout |
+| [State and limits](state-and-limits.md) | Readers who want to understand how it works; contributors | Main state inventory, fetch and connection limits, how cache expiries are decided |
+| [Development](development.md) | Contributors | Local checks, scripts, changing the Innertube client definitions, CI, changes and versioning, changing files and layout, CI failures and flakes, release automation |
+| [FAQ](faq.md) | Everyone | Common questions and troubleshooting |
 
-数値の正本は、利用側の契約が[APIリファレンス](api.md)、環境変数が[設定](configuration.md)、公開・運用が[デプロイと運用](deployment.md)、内部の状態・上限が[状態と上限](state-and-limits.md)です。他の文書では重複させず参照します。
+Each set of numbers has one source of truth: the [API reference](api.md) for the caller-facing contract, [Configuration](configuration.md) for environment variables, [Deployment and operations](deployment.md) for public exposure and operations, and [State and limits](state-and-limits.md) for internal state and limits. Other documents link to these rather than duplicating the numbers.

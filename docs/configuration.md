@@ -1,6 +1,8 @@
-# 設定
+# Configuration
 
-このAPIの設定はすべて環境変数で行い、読み取るのは下表の3つだけです。設定ファイルはありません。Node.js自体の環境変数は実行環境として効きますが、このAPIの設定ではありません。値は起動時に読まれるため、変更には再起動が必要です。値は表記どおりに読まれ、前後の空白は取り除かれません（`HTTPS_PROXY` は権限部分の後段が無視されるため、その部分の空白は判定されません）。未設定と空文字はどちらも既定値です（`HTTPS_PROXY` の既定値は「プロキシなし」です）。待ち受けホストを指定する設定はなく、全インターフェースで待ち受けます（[公開時の注意](deployment.md#公開時の注意)）。
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/configuration.md)
+
+This API is configured entirely through environment variables, and only the three variables in the table below are read. There is no configuration file. Node.js's own environment variables take effect as part of the runtime environment, but they are not settings of this API. Values are read at startup, so changing them requires a restart. Values are read exactly as written; leading and trailing whitespace is not stripped (for `HTTPS_PROXY`, everything after the authority is ignored, so whitespace there is not checked). An unset variable and an empty string both mean the default value (the default for `HTTPS_PROXY` is "no proxy"). There is no setting for the listen host; the server listens on all interfaces (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
 
 ```bash
 PORT=18080 CACHE_TTL_MS=3600000 node server.js
@@ -8,38 +10,38 @@ HTTPS_PROXY=http://proxy.example.com:3128 node server.js
 HTTPS_PROXY=http://user:pass@proxy.example.com:3128 node server.js
 ```
 
-## 環境変数
+## Environment variables
 
-| 変数 | 既定値 | 説明 |
+| Variable | Default | Description |
 |---|---|---|
-| `PORT` | `8080` | 待ち受けポート |
-| `CACHE_TTL_MS` | `7200000`（2時間） | 取得結果キャッシュの保持期間の上限（ミリ秒） |
-| `HTTPS_PROXY` | （なし） | YouTubeへの接続に使うプロキシ |
+| `PORT` | `8080` | Listen port |
+| `CACHE_TTL_MS` | `7200000` (2 hours) | Upper bound on how long the fetch-result cache is retained (milliseconds) |
+| `HTTPS_PROXY` | (none) | Proxy used for connections to YouTube |
 
 ### PORT
 
-- 1〜65,535の整数です。通常の数値表記（符号・先行ゼロ・小数・指数表記を含み、`8080.` のような表記も含みます）で書けますが、整数でない値・範囲外・数値として読めない表記（16進表記、`NaN`、`1_000` など）は起動時にエラーになります。例: `PORT=18080 node server.js`。
-- 待ち受けの公開範囲と平文のHTTP/1.xの注意は[公開時の注意](deployment.md#公開時の注意)を参照してください。
+- An integer from 1 to 65,535. It can be written in ordinary numeric form (including a sign, leading zeros, a decimal point, exponent notation, and forms such as `8080.`), but a non-integer value, an out-of-range value, or a form that does not read as a number (hexadecimal, `NaN`, `1_000`, and so on) causes an error at startup. Example: `PORT=18080 node server.js`.
+- For which addresses the server listens on, and the note about plaintext HTTP/1.x, see [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
 
 ### CACHE_TTL_MS
 
-- 通常の数値表記（符号・小数・指数表記・先行ゼロを含む）で書けますが、**1未満の値（0・負の値・`0.5` など）は起動時にエラーになります**。数値として読めない表記（`Infinity`・16進表記（`0x10`）など）や、溢れて有限でなくなる表記も起動時にエラーになります。1以上の小数（`1.5` など）は有効です。キャッシュ無効化はできません。
-- 上限はありません。
-- 実際の保持期間は、取得時刻から数え、上流が示すURL有効期間（`expiresInSeconds`）がこれより短い場合はそちらで頭打ちになります。キャッシュに命中しても期限は延びません。失敗キャッシュの期間はこの設定の影響を受けません（[キャッシュと状態](api.md#キャッシュと状態)）。
-- 本文キャッシュ（整形済みレスポンス本文）の期限も、取得結果キャッシュの残り期間で頭打ちになります（決め方は[キャッシュ期限の決め方](state-and-limits.md#キャッシュ期限の決め方)が正です）。
+- It can be written in ordinary numeric form (including a sign, a decimal point, exponent notation, and leading zeros), but **a value below 1 (0, a negative value, `0.5`, and so on) causes an error at startup**. A form that does not read as a number (`Infinity`, hexadecimal (`0x10`), and so on), or one that overflows to a non-finite value, also causes an error at startup. A decimal value of 1 or more (`1.5`, and so on) is valid. The cache cannot be disabled.
+- There is no upper bound.
+- The actual retention period is counted from the fetch time, and if the URL validity period reported by upstream (`expiresInSeconds`) is shorter than this, it is capped at that. A cache hit does not extend the expiry. The failure-cache period is not affected by this setting (see [Caching and state](api.md#caching-and-state)).
+- The body cache's expiry (for the shaped response body) is likewise capped at the fetch-result cache's remaining period (see [How cache expiries are decided](state-and-limits.md#how-cache-expiries-are-decided) for how it is worked out).
 
 ### HTTPS_PROXY
 
-設定すると、YouTubeへの接続をそのプロキシ経由にします。
+When set, connections to YouTube go through that proxy.
 
-- 形式は `http://[ユーザー名[:パスワード]@]ホスト:ポート` で、`http://` スキーム（スラッシュ2つまで含む表記）とポートの明示が必須です。IPv6リテラルは角括弧表記（`http://[::1]:8080`）です。明示した `:80` も有効です。スキームの大文字表記 `HTTP://` や、単一ラベル・アンダースコア入りのホスト名も有効です。権限部分の後に `/` で始まるパス・クエリ・ハッシュがあっても無視されます（その中のバックスラッシュも無視されます）。権限部分の中のバックスラッシュは、パスを区切る表記（`http://ホスト:ポート\パス`）を含め、位置によらずエラーになります。
-- 空白・タブの扱いは位置で分かれます。値の先頭の空白・タブ、ポート直後の空白、権限部分（ホスト名・認証情報を含む）の中のタブ・改行等の制御文字はエラーになります。認証情報の中の空白と非ASCII文字は受理され、Basic認証はUTF-8で送られます。権限部分の後段（パス・クエリ・ハッシュ）の中の空白は無視されます。
-- 次のものは起動時にエラーになります。
-  - `http://` 以外のスキーム（`https://` やスラッシュの欠けた `http:ホスト:ポート` を含む）
-  - ホスト名の形式不正（空、末尾ドット1個を除いて253文字超、64文字以上のラベル、ハイフンで始まる・終わるラベル、パーセント符号化を含むホスト、末尾ドット2個など。長さはURLパーサによる正規化後（国際化ドメイン名はpunycode化後）の名前で判定されます。単一ラベル、アンダースコア（ラベルの端や単独でも）、末尾ドット1個は有効です。URLパーサが正規化するIPv4表記は正規化後の形で受理されます）
-  - ポートの欠落・数字以外・1〜65,535の範囲外（先行ゼロ付きのポートは受理されます）
-  - ユーザー名なしの認証情報（`:pass@` や `@` のみ）
-  - 認証情報のパーセント復号に失敗するもの、復号後のユーザー名に `:` や制御文字を含むもの（`a%3Ab@` 等）。パスワード側は、復号後に `:` や制御文字を含んでいても受理されます。パスワード中の生の `@`・`:` も受理され、最後の `@` が区切りになります。空のパスワード（`user@`、`user:@`）では `user:` でBasic認証を送ります
-- 読み取るのは大文字の `HTTPS_PROXY` のみで、小文字の `https_proxy` は読み取りません。ただし環境変数名の大文字・小文字を区別しない環境（Windows）では、小文字で設定した値も同じ変数として読まれます。
+- The form is `http://[username[:password]@]host:port`; the `http://` scheme (with both slashes) and an explicit port are required. An IPv6 literal uses brackets (`http://[::1]:8080`). An explicit `:80` is also valid. An uppercase scheme, `HTTP://`, and a single-label hostname or a hostname containing underscores are also valid. A path, query, or fragment beginning with `/` after the authority is ignored (backslashes within it are also ignored). A backslash inside the authority causes an error wherever it appears, including one delimiting a path (`http://host:port\path`).
+- How spaces and tabs are handled depends on their position. A space or tab at the start of the value, a space immediately after the port, and control characters such as tabs and newlines inside the authority (including the hostname and credentials) cause an error. Spaces and non-ASCII characters inside the credentials are accepted, and Basic authentication is sent in UTF-8. Spaces after the authority (in the path, query, or fragment) are ignored.
+- The following cause an error at startup.
+  - A scheme other than `http://` (including `https://` and `http:host:port`, which is missing the slashes)
+  - A malformed hostname (empty; more than 253 characters excluding a single trailing dot; a label of 64 or more characters; a label starting or ending with a hyphen; a host containing percent-encoding; two trailing dots; and so on. Length is measured on the name after normalization by the URL parser (after punycode conversion for internationalized domain names). A single label, underscores (even at the edge of a label or on their own), and a single trailing dot are valid. IPv4 forms that the URL parser normalizes are accepted in their normalized form)
+  - A missing port, a non-numeric port, or a port outside 1 to 65,535 (a port with leading zeros is accepted)
+  - Credentials without a username (`:pass@`, or `@` alone)
+  - Credentials that fail percent-decoding, or whose decoded username contains `:` or a control character (`a%3Ab@`, and so on). On the password side, containing `:` or a control character after decoding is accepted. A raw `@` or `:` in the password is also accepted, and the last `@` is the delimiter. With an empty password (`user@`, `user:@`), Basic authentication is sent as `user:`
+- Only the uppercase `HTTPS_PROXY` is read; the lowercase `https_proxy` is not read. However, in an environment where environment variable names are case-insensitive (Windows), a value set in lowercase is also read as the same variable.
 
-> **警告**: プロキシ認証情報は平文HTTPとしてプロキシへ送られます。詳細は[プロキシ認証](security.md#プロキシ認証)を参照してください。
+> **Warning**: Proxy credentials are sent to the proxy as plaintext HTTP. For details, see [Proxy authentication](security.md#proxy-authentication).
