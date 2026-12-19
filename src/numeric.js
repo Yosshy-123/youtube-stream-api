@@ -1,12 +1,14 @@
 'use strict';
-// Unsigned integer text only: digits with no leading zero,
-// nothing else. Number() alone would also accept spellings no
-// numeric field here means -- signs, fractions, exponents,
-// hex, "Infinity", the empty string, surrounding whitespace --
-// so the PORT and CACHE_TTL_MS values and upstream numeric
-// fields share this one spelling check.
+// Plain numeric text for operator-supplied environment values
+// (config.js): optional sign, digits with optional fraction
+// (or leading-dot fraction), optional exponent. This rejects
+// spellings Number() would also accept (hex, "Infinity",
+// surrounding whitespace, empty string), so a mistyped setting
+// fails startup instead of being read as another value.
+// Upstream values are not judged here; streams.js reads them
+// as stated.
 
-const NUMERIC_RE = /^(0|[1-9]\d*)$/;
+const NUMERIC_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 
 const isNumericText = (text) => NUMERIC_RE.test(text);
 

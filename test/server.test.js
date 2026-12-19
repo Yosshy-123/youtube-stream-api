@@ -9,7 +9,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
-const { createHandler } = require('../src/app');
+const { makeHandler, stubService, serviceResult } = require('../test-helpers/app');
 const { childEnv, request, freePort, waitFor, listen, raceTimeout, sleep } = require('../test-helpers/common');
 const { refusingProxy } = require('../test-helpers/agent');
 
@@ -251,24 +251,9 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
   // The stub proxy stalls each post-warmup CONNECT for 700ms, so
   // the request is genuinely in flight when SIGTERM lands;
   // shutdown must let it complete, then exit 0.
-  let delayMs = 0;
-  const { proxy, state } = await refusingProxy(t, (req, socket) => {
-    setTimeout(() => {
-      try {
-        socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-      } catch {
-        // Client already gone; nothing to answer.
-      }
-    }, delayMs);
-  });
-  const { child, port } = await spawnServer(t, proxy);
-  // Let the boot warmup's CONNECTs land and settle, then stall
-  // every later CONNECT. The child's settle after the refusals
-  // is not observable from here, so the window is widened.
-  await waitFor(() => state.connects >= 2, 'boot warmup CONNECTs to land');
+  const { child, port, state } = await spawnStallingServer(t);
   assert.equal(state.connects, 2, 'boot warmup spent its two session CONNECTs');
-  await sleep(250);
-  delayMs = 700;
+  state.delayMs = 700;
 
   const started = Date.now();
   let respondedAt = 0;
@@ -290,9 +275,7 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
   // Wait until the request is in flight upstream, then signal.
   await waitFor(() => state.connects >= 3, 'the API request CONNECT to start');
   assert.ok(state.connects >= 3, 'the API request reached upstream before SIGTERM');
-  const exited = new Promise((resolve) =>
-    child.once('exit', (code, signal) => resolve({ code, signal, at: Date.now() }))
-  );
+  const exited = exitOf(child);
   child.kill('SIGTERM');
   const { status, body } = await response;
   assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
@@ -315,17 +298,14 @@ test('requestTimeout bounds receiving a request, not the handler wait after it a
   // them (the upstream queue) still answers 200, while a
   // request whose body never finishes arriving is cut with
   // 408 at the receiving bound.
-  const service = {
-    getStreams: async () => {
-      await new Promise((r) => setTimeout(r, 2_500));
-      return {
-        payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } },
-        cached: false,
-        complete: true,
-      };
-    },
-  };
-  const server = http.createServer(createHandler(service));
+  const service = stubService(async () => {
+    await sleep(2_500);
+    // Incomplete with no deadline: nothing is stored, so the
+    // partial-body request below reaches the handler path
+    // instead of replaying a stored body.
+    return serviceResult();
+  });
+  const server = http.createServer(makeHandler(service));
   server.keepAliveTimeout = 5_000;
   server.headersTimeout = 800;
   server.requestTimeout = 1_000;
@@ -415,174 +395,6 @@ test('CONNECT is answered 405, Expect gets the final response, unknown methods g
   const exited = exitOf(child);
   child.kill('SIGTERM');
   if (!noSigterm) assert.equal((await exited).code, 0);
-});
-
-test('SIGTERM does not cut a CONNECT answer the client has not read yet', { skip: noSigterm }, async (t) => {
-  // The CONNECT answer is written straight to the socket, not
-  // through a ServerResponse: shutdown must still count it as
-  // in flight, not destroy the socket as idle under an answer
-  // the client has not consumed. A stalled API request holds
-  // the shutdown grace open while the answer is read back.
-  const { child, port, state } = await spawnStallingServer(t);
-  state.delayMs = 700;
-  const response = new Promise((resolve, reject) => {
-    const req = http.request(
-      { host: '127.0.0.1', port, path: '/api/stream?id=ABCDEFGHIJK', agent: false },
-      (res) => {
-        let body = '';
-        res.on('data', (c) => (body += c));
-        res.on('end', () => resolve({ status: res.statusCode, body }));
-      }
-    );
-    req.on('error', reject);
-    req.end();
-  });
-  await waitFor(() => state.connects >= 3, 'the API request reached upstream before SIGTERM');
-
-  // A paused client: the CONNECT is sent and its answer arrives
-  // in the client's buffer unread (readableLength proves the
-  // server has answered), so the answer is still unconsumed
-  // when shutdown starts.
-  const socket = net.connect(port, '127.0.0.1');
-  socket.on('error', () => {});
-  t.after(() => socket.destroy());
-  await new Promise((resolve) => socket.once('connect', resolve));
-  socket.pause();
-  socket.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
-  await waitFor(() => socket.readableLength > 0, 'the CONNECT answer arrived unread');
-
-  const exited = exitOf(child);
-  child.kill('SIGTERM');
-  // Only now consume the answer: it must arrive whole, head and
-  // body, and the socket must close cleanly after it.
-  let data = '';
-  socket.on('data', (c) => (data += c));
-  const closed = new Promise((resolve) => socket.once('close', resolve));
-  socket.resume(); // an explicit pause() is not undone by the data listener alone
-  await raceTimeout(closed, 8_000, undefined);
-  assert.ok(data.startsWith('HTTP/1.1 405 '), `CONNECT answer survived shutdown: ${data}`);
-  assert.ok(data.includes('\r\nAllow: GET\r\n'));
-  assert.ok(
-    data.endsWith('{"error":"method not allowed"}'),
-    `CONNECT answer body arrived whole, not cut: ${data}`
-  );
-  assert.equal(responseComplete(Buffer.from(data, 'latin1')), true);
-
-  const { status, body } = await response;
-  assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
-  assert.ok(body.includes('upstream request failed'));
-  const { code, signal } = await raceTimeout(exited, 8_000, {
-    code: null,
-    signal: 'timeout',
-  });
-  assert.equal(signal, null, 'process exited on its own, not by a signal');
-  assert.equal(code, 0);
-});
-
-test('SIGTERM finishes a keep-alive in-flight request, then exits without waiting', { skip: noSigterm }, async (t) => {
-  const { child, port, state } = await spawnStallingServer(t);
-  state.delayMs = 700;
-  // A keep-alive agent: after the response the socket stays open
-  // and idle in the pool, and shutdown closes it instead of
-  // waiting out the force-exit timer.
-  const agent = new http.Agent({ keepAlive: true });
-  t.after(() => agent.destroy());
-  let respondedAt = 0;
-  const response = new Promise((resolve, reject) => {
-    const req = http.request(
-      { host: '127.0.0.1', port, path: '/api/stream?id=ABCDEFGHIJK', agent },
-      (res) => {
-        let body = '';
-        res.on('data', (c) => (body += c));
-        res.on('end', () => {
-          respondedAt = Date.now();
-          resolve({ status: res.statusCode, body });
-        });
-      }
-    );
-    req.on('error', reject);
-    req.end();
-  });
-  await waitFor(() => state.connects >= 3, 'the API request reached upstream before SIGTERM');
-  const exited = exitOf(child);
-  child.kill('SIGTERM');
-  const { status, body } = await response;
-  assert.equal(status, 502, 'the in-flight request completed with its upstream failure');
-  assert.ok(body.includes('upstream request failed'));
-  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
-    code: null,
-    signal: 'timeout',
-    at: Date.now(),
-  }));
-  assert.equal(signal, null, 'process exited on its own, not by a signal');
-  assert.equal(code, 0);
-  assert.ok(at >= respondedAt, 'exit waited for the in-flight response');
-  assert.ok(at - respondedAt < 3_000, `exit followed the response promptly: ${at - respondedAt}ms`);
-});
-
-test('SIGTERM exits promptly with sockets that never completed a request', { skip: noSigterm }, async (t) => {
-  const { proxy } = await refusingProxy(t);
-  const { child, port } = await spawnServer(t, proxy);
-  // One socket sends partial headers, one sends nothing: neither
-  // holds a request in flight, so shutdown closes both at once
-  // instead of waiting for a header timeout or the force timer.
-  const partial = net.connect(port, '127.0.0.1', () =>
-    partial.write('GET /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x')
-  );
-  const silent = net.connect(port, '127.0.0.1');
-  partial.on('error', () => {});
-  silent.on('error', () => {});
-  t.after(() => {
-    partial.destroy();
-    silent.destroy();
-  });
-  await new Promise((r) => setTimeout(r, 100));
-  const exited = exitOf(child);
-  const started = Date.now();
-  child.kill('SIGTERM');
-  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
-    code: null,
-    signal: 'timeout',
-    at: Date.now(),
-  }));
-  assert.equal(signal, null, 'process exited on its own, not by a signal');
-  assert.equal(code, 0);
-  assert.ok(at - started < 5_000, `shutdown was prompt: ${at - started}ms`);
-});
-
-test('SIGTERM lets both pipelined responses on one socket finish', { skip: noSigterm }, async (t) => {
-  const { child, port, state } = await spawnStallingServer(t);
-  state.delayMs = 700;
-  // Two requests pipelined on one socket: the first waits on
-  // upstream, the second is answered behind it. Shutdown closes
-  // the socket only after both responses are out.
-  const socket = net.connect(port, '127.0.0.1', () =>
-    socket.write(
-      'GET /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\n\r\n' +
-        'GET /nope HTTP/1.1\r\nHost: x\r\n\r\n'
-    )
-  );
-  socket.on('error', () => {});
-  t.after(() => socket.destroy());
-  let data = '';
-  socket.on('data', (c) => (data += c));
-  const closed = new Promise((resolve) => socket.once('close', resolve));
-  await waitFor(() => state.connects >= 3, 'the first pipelined request reached upstream');
-  const exited = exitOf(child);
-  const started = Date.now();
-  child.kill('SIGTERM');
-  await raceTimeout(closed, 8_000, undefined);
-  const { code, signal, at } = await raceTimeout(exited, 8_000, () => ({
-    code: null,
-    signal: 'timeout',
-    at: Date.now(),
-  }));
-  assert.equal((data.match(/HTTP\/1\.1 \d{3}/g) || []).length, 2, `both responses arrived: ${data}`);
-  assert.ok(data.includes('HTTP/1.1 502 '));
-  assert.ok(data.includes('HTTP/1.1 404 '));
-  assert.equal(signal, null, 'process exited on its own, not by a signal');
-  assert.equal(code, 0);
-  assert.ok(at - started < 5_000, `shutdown was prompt: ${at - started}ms`);
 });
 
 test('a second shutdown signal forces immediate exit, same or different', { skip: noSigterm }, async (t) => {

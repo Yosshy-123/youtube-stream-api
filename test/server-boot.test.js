@@ -5,7 +5,7 @@
 // src/app.js / src/config.js), and the boot's process signal
 // handlers must not be shared with another test. Keep this file
 // to this one test; top-level requires stay free of src/ modules
-// (the shared helpers only load Node builtins).
+// (the shared helpers load no src/ module).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -81,18 +81,18 @@ test('server.js also boots in-process and logs its listening port', async (t) =>
     const notFound = await request(port, 'GET', '/nope');
     assert.equal(notFound.status, 404);
     // An error after listen is not a listen failure: it is logged
-    // as a server error and the process keeps serving, instead of
-    // exiting through the startup handler.
+    // as a server error and the process keeps serving, instead
+    // of exiting through the startup handler.
     const errors = [];
     const originalError = console.error;
     console.error = (...args) => errors.push(args.join(' '));
     try {
-      server.emit('error', new Error('boom-after-listen'));
+      server.emit('error', new Error('boom\tafter-listen'));
     } finally {
       console.error = originalError;
     }
     assert.ok(
-      errors.some((l) => l.includes('youtube-stream-api server error: boom-after-listen')),
+      errors.some((l) => l.includes('youtube-stream-api server error: boom\tafter-listen')),
       `post-listen error logged as a server error, got: ${errors.join(' | ')}`
     );
     assert.ok(!errors.some((l) => l.includes('failed to listen')), 'not reported as a listen failure');

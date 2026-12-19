@@ -1,14 +1,14 @@
 'use strict';
 // Release-creation tests against a scripted gh/git runner: missing
 // releases are created oldest first, Latest is kept on the highest
-// stable version, and malformed or wedged state stops the scan.
+// stable version, and wedged state stops the scan.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { childEnv } = require('../test-helpers/common');
+const { childEnv, withEnv } = require('../test-helpers/common');
 const {
   collectVersions,
   createReleases,
@@ -29,13 +29,11 @@ function fakeRun({
   listError = null,
   listStdout = null,
   tagsError = null,
-  tagsStdout = null,
   createFails = false,
   latestTag = null,
   latestError = null,
   latestStdout = null,
   editError = null,
-  headSha = 'a'.repeat(40),
   mainSha = null,
   headError = null,
   headStdout = null,
@@ -45,6 +43,7 @@ function fakeRun({
   mainError = null,
   mainStdout = null,
 }) {
+  const headSha = 'a'.repeat(40);
   const calls = [];
   const envs = [];
   const known = new Map(Object.entries(releases));
@@ -73,14 +72,12 @@ function fakeRun({
     }
     if (command === 'git' && args[0] === 'show') {
       const commit = args[1].split(':')[0];
-      const entry =
-        commit === 'HEAD' ? history[history.length - 1] : history.find(([c]) => c === commit);
+      const entry = history.find(([c]) => c === commit);
       if (!entry || entry[1] === null) return { code: 128, stdout: '', stderr: 'fatal' };
       return { code: 0, stdout: JSON.stringify({ version: entry[1] }), stderr: '' };
     }
     if (command === 'git' && args[0] === 'ls-remote') {
       if (tagsError) return { code: 128, stdout: '', stderr: tagsError };
-      if (tagsStdout !== null) return { code: 0, stdout: tagsStdout, stderr: '' };
       const lines = tags.map((tag) => `${'a'.repeat(40)}\trefs/tags/${tag}`);
       // An annotated tag also lists its peeled line.
       if (tags.length > 0) lines.push(`${'b'.repeat(40)}\trefs/tags/${tags[0]}^{}`);
@@ -255,11 +252,13 @@ test('a failed create stops the scan instead of skipping ahead', async () => {
 
 test('an invalid version at HEAD fails even when HEAD did not touch package.json', async () => {
   // c2 carried the invalid version, c3 (HEAD) changed something
-  // else: the history walk alone would skip c2 as historical.
+  // else: c2 is still the commit HEAD's package.json comes
+  // from, so its version is judged as HEAD's, not skipped as
+  // historical.
   const history = [['c1', '1.0.0'], ['c2', 'oops'], ['c3', 'oops']];
   const { run, calls } = fakeRun({ history });
-  // Make HEAD report c3 while the log only lists c1 and c2, as
-  // git log -- package.json would.
+  // The log lists only c1 and c2, as git log -- package.json
+  // would when HEAD did not touch the file.
   const wrapped = async (command, args) => {
     if (command === 'git' && args[0] === 'log') {
       return { code: 0, stdout: 'c1\nc2\n', stderr: '' };
@@ -316,26 +315,6 @@ test('an existing release with the wrong prerelease flag stops the scan', async 
   assert.equal(creates(prereleaseAsStable.calls).length, 0);
 });
 
-test('malformed gh output in the release listing stops the scan', async () => {
-  for (const listStdout of [
-    'not json\n',
-    '{"tagName":"v1.0.0","isDraft":false}\n',
-    '{"tagName":"v1.0.0","isDraft":"false","isPrerelease":false}\n',
-    '{"tagName":"","isDraft":false,"isPrerelease":false}\n',
-    '{"isDraft":false,"isPrerelease":false}\n',
-    // The same tag listed twice is not a state to guess through.
-    '{"tagName":"v1.0.0","isDraft":false,"isPrerelease":false}\n' +
-      '{"tagName":"v1.0.0","isDraft":false,"isPrerelease":false}\n',
-  ]) {
-    const { run, calls } = fakeRun({
-      history: [['c1', '1.0.0']],
-      listStdout,
-    });
-    await assert.rejects(createReleases({ run, ...quiet }), /could not list releases/, listStdout);
-    assert.equal(creates(calls).length, 0, listStdout);
-  }
-});
-
 test('a draft naming no tag does not wedge the scan', async () => {
   for (const isPrerelease of [false, true]) {
     const { run, calls } = fakeRun({
@@ -345,55 +324,6 @@ test('a draft naming no tag does not wedge the scan', async () => {
     await createReleases({ run, ...quiet });
     assert.equal(creates(calls).length, 1, `isPrerelease=${isPrerelease}`);
   }
-});
-
-test('only the exact untagged-draft shape is skipped; near misses stop the scan', async () => {
-  for (const listStdout of [
-    // Published, yet naming no tag: not a shape to reason about.
-    '{"tagName":null,"isDraft":false,"isPrerelease":false}\n',
-    // Untagged draft with a malformed prerelease flag.
-    '{"tagName":null,"isDraft":true,"isPrerelease":"false"}\n',
-    '{"tagName":null,"isDraft":true}\n',
-    '{"tagName":null,"isPrerelease":false}\n',
-    // An empty-string tag is not how the API spells an untagged
-    // draft (that is null), so it stops the scan even as a draft.
-    '{"tagName":"","isDraft":true,"isPrerelease":false}\n',
-  ]) {
-    const { run, calls } = fakeRun({ history: [['c1', '1.0.0']], listStdout });
-    await assert.rejects(createReleases({ run, ...quiet }), /could not list releases/, listStdout);
-    assert.equal(creates(calls).length, 0, listStdout);
-  }
-});
-
-test('a malformed line in the tag listing stops the scan instead of reading as absence', async () => {
-  const sha = 'a'.repeat(40);
-  for (const tagsStdout of [
-    'not-a-ref-line\n',
-    `${sha} refs/tags/v1.0.0\n`, // space, not the tab ls-remote emits
-    `${sha}\trefs/heads/main\n`,
-    `${sha}\trefs/tags/\n`,
-    `${sha}\trefs/tags/^{}\n`,
-    `xyz\trefs/tags/v1.0.0\n`,
-    // Hex of an in-between length is neither a SHA-1 nor a
-    // SHA-256 object name.
-    `${'a'.repeat(41)}\trefs/tags/v1.0.0\n`,
-    `${'a'.repeat(63)}\trefs/tags/v1.0.0\n`,
-    `${sha}\trefs/tags/v0.9.0\ngarbage\n`,
-  ]) {
-    const { run, calls } = fakeRun({ history: [['c1', '1.0.0']], tagsStdout });
-    await assert.rejects(createReleases({ run, ...quiet }), /could not list tags/, tagsStdout);
-    assert.equal(creates(calls).length, 0, tagsStdout);
-  }
-  // Well-formed lines, peeled annotated tags and a trailing
-  // blank line included, still parse.
-  const { run, calls } = fakeRun({
-    history: [['c1', '1.0.0']],
-    tagsStdout:
-      `${sha}\trefs/tags/v0.9.0\n${sha}\trefs/tags/v0.9.0^{}\n` +
-      `${'c'.repeat(64)}\trefs/tags/v0.8.0\n\n`,
-  });
-  await createReleases({ run, ...quiet });
-  assert.equal(creates(calls).length, 1);
 });
 
 test('existing releases are listed once, however long the history', async () => {
@@ -419,6 +349,12 @@ test('existing releases are listed once, however long the history', async () => 
     1
   );
   assert.equal(missing.calls.filter((c) => c[1] === 'ls-remote').length, 1);
+  // The highest stable release was created with --latest in
+  // this run, so its label is not read back.
+  assert.ok(
+    !missing.calls.some((c) => c.some((a) => a.includes('/releases/latest'))),
+    JSON.stringify(missing.calls)
+  );
 });
 
 test('failing to read the Latest label fails the run, 404 included', async () => {
@@ -454,78 +390,42 @@ test('build-metadata versions are invalid: skipped in history, fatal at HEAD', a
 });
 
 test('the default runner kills a subprocess that outlives its timeout', async () => {
-  const result = await defaultRun(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], undefined, {
-    timeoutMs: 100,
-  });
+  const result = await defaultRun(
+    process.execPath,
+    ['-e', 'setTimeout(() => {}, 10000)'],
+    {},
+    { timeoutMs: 500 }
+  );
   assert.notEqual(result.code, 0);
-  assert.match(result.stderr, /timed out after 100ms/);
+  assert.match(result.stderr, /timed out after 500ms/);
 });
 
-test('an empty Latest lookup and a failed Latest repair both fail the run', async () => {
-  // A successful lookup naming no tag is output this scan
-  // cannot reason about, never a label to wave through — and
-  // no repair is attempted on the strength of it.
-  for (const latestStdout of ['', '\n', '  \n']) {
-    const { run, calls } = fakeRun({
-      history: [['c1', '1.0.0']],
-      releases: { 'v1.0.0': 'exists' },
-      latestStdout,
-    });
-    await assert.rejects(
-      createReleases({ run, ...quiet }),
-      /could not check the latest release: unexpected gh output/,
-      JSON.stringify(latestStdout)
-    );
-    assert.ok(!calls.some((c) => c[1] === 'edit'), JSON.stringify(calls));
-  }
+test('an empty Latest lookup goes to repair; a failed repair fails the run', async () => {
+  // A lookup naming no tag is simply not the highest stable
+  // tag, so the repair marks it Latest.
+  const { run, calls } = fakeRun({
+    history: [['c1', '1.0.0']],
+    releases: { 'v1.0.0': 'exists' },
+    latestStdout: '\n',
+  });
+  await createReleases({ run, ...quiet });
+  assert.ok(
+    calls.some((c) => c.join(' ') === 'gh release edit v1.0.0 --latest'),
+    JSON.stringify(calls)
+  );
 
   // The repair itself failing surfaces instead of leaving the
   // wrong label in place behind a green run.
-  const { run, calls } = fakeRun({
+  const failing = fakeRun({
     history: [['c1', '1.0.0'], ['c2', '1.1.0']],
     releases: { 'v1.0.0': 'exists', 'v1.1.0': 'exists' },
     latestTag: 'v1.0.0',
     editError: 'HTTP 422: Validation Failed',
   });
   await assert.rejects(
-    createReleases({ run, ...quiet }),
+    createReleases({ run: failing.run, ...quiet }),
     /could not mark v1\.1\.0 as latest: HTTP 422/
   );
-  assert.ok(
-    calls.some((c) => c.join(' ') === 'gh release edit v1.1.0 --latest'),
-    JSON.stringify(calls)
-  );
-});
-
-test('a UTF-8 BOM in package.json does not hide its version', async () => {
-  const { run, calls } = fakeRun({ history: [['c1', '1.0.0'], ['c2', '1.1.0']] });
-  const bomRun = async (command, args) => {
-    const result = await run(command, args);
-    if (command === 'git' && args[0] === 'show' && result.code === 0) {
-      return { ...result, stdout: '\uFEFF' + result.stdout };
-    }
-    return result;
-  };
-  const warnings = [];
-  await createReleases({ run: bomRun, log: () => {}, warn: (m) => warnings.push(m) });
-  assert.deepEqual(warnings, []);
-  assert.deepEqual(
-    creates(calls).map((c) => c[3]),
-    ['v1.0.0', 'v1.1.0']
-  );
-
-  // Only the one leading BOM is dropped: a second one leaves
-  // the version unreadable, which at HEAD fails the run.
-  const double = fakeRun({ history: [['c1', '1.0.0']] });
-  const doubleRun = async (command, args) => {
-    const result = await double.run(command, args);
-    if (command === 'git' && args[0] === 'show' && result.code === 0) {
-      return { ...result, stdout: '\uFEFF\uFEFF' + result.stdout };
-    }
-    return result;
-  };
-  await assert.rejects(createReleases({ run: doubleRun, ...quiet }), /at HEAD/);
-  assert.equal(creates(double.calls).length, 0);
 });
 
 test('a stale run creates missing releases but never touches Latest', async () => {
@@ -641,17 +541,18 @@ test('subprocess environment overrides: GH_REPO for gh, no token for git', async
     assert.equal(bare.envs[i].GIT_CONFIG_COUNT, undefined, call.join(' '));
   });
 
-  // GITHUB_TOKEN is the fallback token and the extraheader
-  // follows the server URL. Ambient GIT_CONFIG_*/GH_HOST values
-  // in the given environment are not inherited: the extraheader
-  // is the sole config entry, and gh sees no GH_HOST that could
-  // redirect it (and its token) to another host.
-  const ghe = fakeRun({ history: [['c1', '1.0.0']] });
+  // GH_TOKEN is the only token read: a GITHUB_TOKEN in the
+  // environment is not picked up, and ambient
+  // GIT_CONFIG_*/GH_HOST values are not inherited either — the
+  // extraheader is the sole config entry, and gh sees no
+  // GH_HOST that could redirect it (and its token) to another
+  // host.
+  const ambient = fakeRun({ history: [['c1', '1.0.0']] });
   await createReleases({
-    run: ghe.run,
+    run: ambient.run,
     env: {
-      GITHUB_TOKEN: 'fallback-token',
-      GITHUB_SERVER_URL: 'https://ghe.example.com/',
+      GH_TOKEN: token,
+      GITHUB_TOKEN: 'ignored-token',
       GIT_CONFIG_COUNT: '2',
       GIT_CONFIG_KEY_0: 'core.fsmonitor',
       GH_HOST: 'evil.example.com',
@@ -659,31 +560,31 @@ test('subprocess environment overrides: GH_REPO for gh, no token for git', async
     },
     ...quiet,
   });
-  const lsRemoteAt = ghe.calls.findIndex((c) => c[1] === 'ls-remote');
-  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_COUNT, '1');
+  const lsRemoteAt = ambient.calls.findIndex((c) => c[1] === 'ls-remote');
+  assert.equal(ambient.envs[lsRemoteAt].GIT_CONFIG_COUNT, '1');
   assert.equal(
-    ghe.envs[lsRemoteAt].GIT_CONFIG_KEY_0,
-    'http.https://ghe.example.com/.extraheader'
+    ambient.envs[lsRemoteAt].GIT_CONFIG_KEY_0,
+    'http.https://github.com/.extraheader'
   );
   assert.equal(
-    ghe.envs[lsRemoteAt].GIT_CONFIG_VALUE_0,
-    `AUTHORIZATION: basic ${Buffer.from('x-access-token:fallback-token').toString('base64')}`
+    ambient.envs[lsRemoteAt].GIT_CONFIG_VALUE_0,
+    `AUTHORIZATION: basic ${basic}`
   );
-  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_NOSYSTEM, '1');
-  assert.equal(ghe.envs[lsRemoteAt].GIT_CONFIG_GLOBAL, os.devNull);
-  ghe.calls.forEach((call, i) => {
+  assert.equal(ambient.envs[lsRemoteAt].GIT_CONFIG_NOSYSTEM, '1');
+  assert.equal(ambient.envs[lsRemoteAt].GIT_CONFIG_GLOBAL, os.devNull);
+  ambient.calls.forEach((call, i) => {
     if (call[0] === 'gh') {
-      assert.equal(ghe.envs[i].GH_HOST, undefined, call.join(' '));
-      assert.equal(ghe.envs[i].GH_CONFIG_DIR, undefined, call.join(' '));
-      assert.equal(ghe.envs[i].GITHUB_TOKEN, 'fallback-token', call.join(' '));
+      assert.equal(ambient.envs[i].GH_TOKEN, token, call.join(' '));
+      assert.equal(ambient.envs[i].GITHUB_TOKEN, undefined, call.join(' '));
+      assert.equal(ambient.envs[i].GH_HOST, undefined, call.join(' '));
+      assert.equal(ambient.envs[i].GH_CONFIG_DIR, undefined, call.join(' '));
     }
   });
 });
 
 test('the default runner starts from an allowlisted environment', async () => {
-  process.env.CREATE_RELEASES_TEST_GONE = 'present';
-  try {
-    const result = await defaultRun(
+  const result = await withEnv({ CREATE_RELEASES_TEST_GONE: 'present' }, () =>
+    defaultRun(
       process.execPath,
       [
         '-e',
@@ -694,15 +595,13 @@ test('the default runner starts from an allowlisted environment', async () => {
       ],
       { CREATE_RELEASES_TEST_SET: 'set' },
       { timeoutMs: 10000 }
-    );
-    assert.equal(result.code, 0, result.stderr);
-    // The override lands, PATH is inherited from the allowlist,
-    // and an arbitrary ambient variable is not inherited at all
-    // (no removal entry needed to keep it out).
-    assert.equal(result.stdout.trim(), 'set|undefined|true');
-  } finally {
-    delete process.env.CREATE_RELEASES_TEST_GONE;
-  }
+    )
+  );
+  assert.equal(result.code, 0, result.stderr);
+  // The override lands, PATH is inherited from the allowlist,
+  // and an arbitrary ambient variable is not inherited at all
+  // (no removal entry needed to keep it out).
+  assert.equal(result.stdout.trim(), 'set|undefined|true');
 });
 
 test('the CLI entry creates releases through real git and a fake gh', (t) => {
@@ -749,7 +648,6 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
       `echo "GH_REPO=$GH_REPO $*" >> "${callsFile}"`,
       'case "$*" in',
       '  *"/git/ref/heads/main"*) git rev-parse HEAD ;;',
-      '  *"/releases/latest"*) echo v1.0.0 ;;',
       '  *"/releases?"*) ;;',
       '  "release create"*) ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
@@ -791,89 +689,25 @@ test('the CLI entry creates releases through real git and a fake gh', (t) => {
   assert.doesNotMatch(failed.stderr, /at Object|node:internal/);
 });
 
-test('Latest is re-verified immediately before it is set, at creation and at repair', async () => {
-  // The first main-tip check passes; every later one reports
-  // main advanced past HEAD, as if a newer commit landed while
-  // the scan ran.
-  const goStaleAfterFirstCheck = (fake) => {
-    let refChecks = 0;
-    return async (command, args, env) => {
-      if (command === 'gh' && args.some((a) => a.includes('/git/ref/'))) {
-        refChecks++;
-        if (refChecks > 1) return { code: 0, stdout: `${'b'.repeat(40)}\n`, stderr: '' };
-      }
-      return fake.run(command, args, env);
-    };
-  };
-
-  // Creation: the highest stable release is still created,
-  // but without Latest, and the repair read-back is skipped.
-  const creating = fakeRun({
+test('HEAD is verified against main once, at the start of the run', async () => {
+  // Main advancing after that one check does not stop the
+  // run: the highest stable release is created with Latest.
+  const fake = fakeRun({
     history: [['c1', '1.0.0'], ['c2', '1.1.0']],
     releases: { 'v1.0.0': 'exists' },
   });
-  const createWarnings = [];
-  await createReleases({
-    run: goStaleAfterFirstCheck(creating),
-    log: () => {},
-    warn: (m) => createWarnings.push(m),
-  });
-  const [create] = creates(creating.calls);
-  assert.ok(create.includes('--latest=false'), create.join(' '));
-  assert.ok(!create.includes('--latest'), create.join(' '));
-  assert.ok(
-    !creating.calls.some((c) => c.some((a) => a.includes('/releases/latest'))),
-    JSON.stringify(creating.calls)
-  );
-  assert.ok(!creating.calls.some((c) => c[1] === 'edit'), JSON.stringify(creating.calls));
-  assert.equal(createWarnings.length, 1);
-  assert.match(createWarnings[0], /is not the tip of main/);
-
-  // Repair: the label is read back, found wrong, and then
-  // left alone because the re-verification finds the run stale.
-  const repairing = fakeRun({
-    history: [['c1', '1.0.0'], ['c2', '1.1.0']],
-    releases: { 'v1.0.0': 'exists', 'v1.1.0': 'exists' },
-    latestTag: 'v1.0.0',
-  });
-  const repairWarnings = [];
-  await createReleases({
-    run: goStaleAfterFirstCheck(repairing),
-    log: () => {},
-    warn: (m) => repairWarnings.push(m),
-  });
-  assert.ok(!repairing.calls.some((c) => c[1] === 'edit'), JSON.stringify(repairing.calls));
-  assert.equal(repairWarnings.length, 1);
-  assert.match(repairWarnings[0], /is not the tip of main/);
-
-  // A re-verification that cannot be read stops the run
-  // before Latest is touched, at creation and at repair alike.
-  const failAfterFirstCheck = (fake) => {
-    let refChecks = 0;
-    return async (command, args, env) => {
-      if (command === 'gh' && args.some((a) => a.includes('/git/ref/'))) {
-        refChecks++;
-        if (refChecks > 1) return { code: 1, stdout: '', stderr: 'HTTP 500: Server Error' };
-      }
-      return fake.run(command, args, env);
-    };
+  let refChecks = 0;
+  const run = async (command, args, env) => {
+    if (command === 'gh' && args.some((a) => a.includes('/git/ref/'))) {
+      refChecks++;
+      if (refChecks > 1) return { code: 0, stdout: `${'b'.repeat(40)}\n`, stderr: '' };
+    }
+    return fake.run(command, args, env);
   };
-  const createFails = fakeRun({ history: [['c1', '1.0.0']] });
-  await assert.rejects(
-    createReleases({ run: failAfterFirstCheck(createFails), ...quiet }),
-    /could not check the tip of main/
-  );
-  assert.equal(creates(createFails.calls).length, 0);
-  const repairFails = fakeRun({
-    history: [['c1', '1.0.0'], ['c2', '1.1.0']],
-    releases: { 'v1.0.0': 'exists', 'v1.1.0': 'exists' },
-    latestTag: 'v1.0.0',
-  });
-  await assert.rejects(
-    createReleases({ run: failAfterFirstCheck(repairFails), ...quiet }),
-    /could not check the tip of main/
-  );
-  assert.ok(!repairFails.calls.some((c) => c[1] === 'edit'), JSON.stringify(repairFails.calls));
+  await createReleases({ run, ...quiet });
+  assert.equal(refChecks, 1, 'the tip of main is checked once');
+  const [create] = creates(fake.calls);
+  assert.ok(create.includes('--latest'), create.join(' '));
 });
 
 test('a shallow clone stops the scan instead of reading a truncated history', async () => {
@@ -887,31 +721,52 @@ test('a shallow clone stops the scan instead of reading a truncated history', as
     JSON.stringify(shallow.calls)
   );
 
-  // A failed or unparseable shallow check fails closed too: a
-  // history whose completeness is unknown is not scanned.
-  for (const options of [
-    { shallowError: 'fatal: not a git repository' },
-    { shallowStdout: 'maybe\n' },
-    { shallowStdout: '' },
-  ]) {
-    const fake = fakeRun({ history: [['c1', '1.0.0']], ...options });
-    await assert.rejects(
-      createReleases({ run: fake.run, ...quiet }),
-      /could not check whether the repository is shallow/,
-      JSON.stringify(options)
-    );
-    assert.equal(creates(fake.calls).length, 0, JSON.stringify(options));
-  }
+  // A failed shallow check fails closed: a history whose
+  // completeness is unknown is not scanned.
+  const failed = fakeRun({
+    history: [['c1', '1.0.0']],
+    shallowError: 'fatal: not a git repository',
+  });
+  await assert.rejects(
+    createReleases({ run: failed.run, ...quiet }),
+    /could not check whether the repository is shallow/
+  );
+  assert.equal(creates(failed.calls).length, 0);
+  // Any answer but "false" fails closed: completeness that
+  // cannot be confirmed is not scanned either.
+  const odd = fakeRun({ history: [['c1', '1.0.0']], shallowStdout: 'maybe\n' });
+  await assert.rejects(
+    createReleases({ run: odd.run, ...quiet }),
+    /could not check whether the repository is shallow/
+  );
+  assert.equal(creates(odd.calls).length, 0);
 });
 
 test('the default runner names a maxBuffer overflow as such, not as a timeout', async () => {
   const result = await defaultRun(
     process.execPath,
-    ['-e', 'process.stdout.write("x".repeat(4096))'],
-    undefined,
+    ['-e', 'process.stderr.write("child words\\n", () => process.stdout.write("x".repeat(4096)))'],
+    {},
     { maxBuffer: 1024 }
   );
   assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /child words/);
   assert.match(result.stderr, /output exceeded the 1024-byte limit/);
   assert.doesNotMatch(result.stderr, /timed out/);
+});
+
+test('the default runner works with its optional arguments omitted', async () => {
+  const result = await defaultRun(process.execPath, ['-e', 'console.log("bare")']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'bare');
+});
+
+test('the CLI refuses extra arguments with usage', () => {
+  const result = spawnSync(
+    process.execPath,
+    [path.join(__dirname, '..', 'scripts', 'create-releases.js'), 'extra'],
+    { encoding: 'utf8', env: childEnv(), timeout: 10_000 }
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /usage: node scripts\/create-releases\.js/);
 });

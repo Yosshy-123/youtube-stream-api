@@ -1,135 +1,93 @@
 'use strict';
-// Stream service: fetch (and cache) player responses for one video and
-// shape them into the payload. Bot-wall strategy:
-// 1. Session: requests normally carry a visitor session
-//    (visitorData, session.js); without one, datacenter IPs
-//    usually get LOGIN_REQUIRED ("bot") refusals for public videos.
-// 2. Merge: VISIONOS (usually every quality/track) and ANDROID_VR
-//    (usually the only surround source) in parallel, unioned. If
-//    VISIONOS fails but ANDROID_VR answered, IOS replaces it at once on the
-//    same session; a usable payload never waits for refresh retries.
-//    An age- or region-restricted answer earns no fallback: the
-//    restriction is a property of the video, not of the route.
-//    The one exception is layer 4: a region restriction answers
-//    404, so both primaries answering it still try IOS once.
-//    Neither restriction earns a retry, an IOS_PRODUCER fetch, a
-//    background replacement, or a cooldown tally. An unknown
-//    playability status is the opposite: a refusal-like failure
-//    earning fallback, retry, background replacement and the
-//    cooldown tally alike, never the gone judgement.
-// 3. Retry: only when no adaptive source answered, a fresh refusal
-//    earns backoff (config.retryDelaysMs + jitter), session
-//    replacement, and a retry of the refused primaries bypassing
-//    their failure-cache entries. Replacement itself deletes no
-//    failure entry; retry success deletes its own, failure records
-//    a new one, subject to layer 5. IOS then runs if VISIONOS is
-//    rejected and the video is not gone or restricted.
-// 4. Both primaries answering 404 is not yet the gone judgement:
-//    IOS is tried once, because some videos the primaries cannot
-//    play are playable through IOS. IOS answering 404 as well
-//    confirms gone; IOS_PRODUCER is not fetched then. Otherwise
-//    IOS_PRODUCER runs only when VISIONOS, IOS and ANDROID_VR all
-//    failed and the video is not gone or restricted. The longer
-//    gone failure window (config.goneCacheMs) applies whenever
-//    both primaries answered 404, whatever IOS then did --
-//    answered, refused or restricted -- to the primaries' and
-//    IOS's failure entries alike (never IOS_PRODUCER's), with
-//    their expiries aligned to the latest of the three.
-// 5. Cooldown: both primaries freshly refusing arms a provisional
-//    window; a round arms one when at least two sources refused
-//    and refusals are at least half of the tally's denominator.
-//    The denominator is every attempted source except
-//    failure-cache hits and restricted answers: fresh and
-//    cache-hit successes and other fresh failures all count in
-//    it, while only fresh refusals count in the numerator. A
-//    round predating the last fresh adaptive success is stale
-//    evidence and arms nothing. An IOS_PRODUCER-only payload arms it the
-//    same way: IOS_PRODUCER success alone neither clears the
-//    window nor counts as that success. Length is
-//    config.refusalCooldownMs. Only a round that started the
-//    window is exempt for its retries. Other rounds try each
-//    client at most once and skip layer 3. A fresh adaptive
-//    success fetched at/after the last arming clears the window;
-//    cache-only or earlier-fetched success clears nothing, and a
-//    provisional window otherwise runs its course.
-// 6. Partial refusal: answer from what arrived; replace the refused
-//    session in the background (throttled in session.js). Entries
-//    are deleted only when a different session actually lands --
-//    including a throttled call joining an in-flight landing -- and
-//    the exact recorded entry is present. No landing or an
-//    already-replaced target deletes nothing for that refusal.
-// Failure entries are per client/video from the failure moment
-// (config.failureCacheMs; config.goneCacheMs if gone; gone-pair
-// alignment is the exception). Success TTL is capped at the URLs'
-// stated lifetime. Empty, wrong-video, over-large, already-expired
-// or invalid-lifetime answers are failures, never cached
-// successes; a source expiring mid-round is dropped with its cache
-// entry, leaves no failure entry, and a partial set missing it for
-// that reason is not body-cached. With nothing usable, the outward
-// error is LOGIN_REQUIRED or age-restricted (403), then an HTTP
-// 403/429 refusal (502), then the first attempted source in
-// VISIONOS/IOS/ANDROID_VR/IOS_PRODUCER order (known-unplayable and
-// region-restricted 404; unknown and other failures 502). The
-// session resolves lazily at the first limiter job's start,
-// memoized and shared within the round until a replacement is
-// adopted, so a cache-only round may never resolve one. Concurrent
-// callers share a round as subscribers; it aborts only when the
-// last disconnects. An aborted started round leaves a tombstone:
-// the next round waits for both its unwinding and
-// TOMBSTONE_GRACE_MS from the disconnect, unless the cap evicted
-// that delay (a round already waiting keeps waiting).
+// Stream service: fetch/cache player responses, shape payload.
+// Invariants (details at each site below):
+// - VISIONOS + ANDROID_VR in parallel, unioned. IOS replaces
+//   VISIONOS only as specified at its call sites; ANDROID_VR
+//   failure alone is not compensated by IOS (it adds no
+//   surround), but a merged adaptive set missing a whole
+//   group (video or audio) is complemented by IOS if it has
+//   not run, and then by IOS_PRODUCER if a whole group is
+//   still missing — whether IOS ran as the replacement or
+//   as the complement does not decide the producer.
+// - A restriction is the video's: no fallback, retry, producer,
+//   background replacement or cooldown tally — except the
+//   both-primaries-404 IOS attempt, which a region restriction
+//   (404) rides. Unknown status is a plain 502 failure, never
+//   gone and never a refusal.
+// - Retry only with no adaptive answer, on fresh refusal
+//   other than HTTP 429 (rate limiting: no short-interval
+//   retry; the failure cache and cooldown receive it, and
+//   Retry-After is not read).
+// - IOS_PRODUCER only when no adaptive source answered, or
+//   IOS already ran and the merged adaptive set is still
+//   missing a whole group, and the video is neither
+//   confirmed gone nor restricted.
+// - Empty, wrong-video, expired or invalid-lifetime answers
+//   are failures, never cached successes. A source expiring
+//   mid-round is dropped with its cache entry and leaves no
+//   failure entry.
+// - Concurrent callers share a round; it aborts only when the
+//   last disconnects.
 
 const CLIENTS = require('./clients');
-const { httpError, abortError, isAbortError } = require('./errors');
+const { httpError, abortError, isAbortError, isHttpError } = require('./errors');
 const { sameSession } = require('./session');
 const {
   buildPayload,
   hasUsableStreams,
   hasVideoAndAudio,
+  streamGroups,
   expiresInSecondsOf,
-  adaptiveFormats,
-  trimPlayerResponse,
-  MAX_FORMATS_PER_SOURCE,
+  cacheablePlayerResponse,
   MIN_EXPIRES_IN_SECONDS,
 } = require('./streams');
 
-// The primaries fetched in parallel. IOS is not a primary: it
-// joins as VISIONOS's replacement, after retries, and once when
-// both primaries answer 404 (see the header layers).
+// IOS is not a primary (see its call sites). The adaptive
+// clients in merging order (IOS in VISIONOS's slot); the
+// producer merges last and is not adaptive. Fallbacks queue
+// ahead of new primaries in the limiter.
 const PRIMARY_CLIENTS = ['visionos', 'android_vr'];
-// The one spelling of a per-client cache key, for the success
-// cache and the failure cache alike.
+const ADAPTIVE_CLIENTS = ['visionos', 'ios', 'android_vr'];
+const MERGE_ORDER = [...ADAPTIVE_CLIENTS, 'ios_producer'];
+const PRIORITY_CLIENTS = new Set(['ios', 'ios_producer']);
+// One key spelling for success and failure caches.
 const cacheKey = (name, id) => `${name}:${id}`;
+// Caps below are design choices. Generation records are a
+// different map with a different lifetime from failure entries.
 const FAILURE_CACHE_MAX_ENTRIES = 1_000;
-// Failure-deletion generation records have their own cap
-// (FAILURE_DELETION_GENERATION_MAX_ENTRIES): a different map
-// with a different lifetime from the failure entries.
+// Failure entries carry the upstream reason text, so the entry
+// cap alone does not bound what they retain. Like the success
+// and body caches, they also carry a string-length-estimated
+// byte budget with LRU eviction; an entry over the whole
+// budget is not stored (as in the body cache), so one huge
+// reason cannot flush every other entry. The reason itself is
+// never truncated. The 8 MiB figure and the not-stored
+// disposition are design choices.
+const FAILURE_CACHE_MAX_BYTES = 8 * 1_024 * 1_024;
 const FAILURE_DELETION_GENERATION_MAX_ENTRIES = 1_000;
-// Aborted rounds' tombstones (see getStreams): the grace a
-// repeat waits out, and the cap past which the oldest
+// Tombstone grace/cap (getStreams); past the cap the oldest
 // tombstone's delay is dropped.
 const TOMBSTONE_GRACE_MS = 1_000;
 const TOMBSTONE_MAX_ENTRIES = 1_000;
-// Playability statuses meaning the video itself is not playable
-// (gone, private, not yet live): 404. LOGIN_REQUIRED is the
-// refusal (403), except when its reason names an age restriction:
-// that is a property of the video, answered 403 without refusal
-// treatment (no session replacement, fallback or cooldown tally).
-// A reason or subreason naming a region restriction is answered
-// 404 like a gone video. Any other status, including a missing
-// one, is unknown: a refusal-like failed fetch (502) that earns
-// fallbacks and retries and never counts toward the gone
-// judgement.
+// Retry jitter, so rounds refused together do not retry in
+// lockstep (design choice).
+const RETRY_JITTER_MS = 100;
+const evictOldest = (map, maxEntries) => {
+  while (map.size > maxEntries) map.delete(map.keys().next().value);
+};
+// Known-unplayable: 404. LOGIN_REQUIRED: refusal (403), except
+// an age-restriction reason, answered 403 without refusal
+// treatment. Region restriction: 404. Any other/missing status
+// is unknown: a plain 502 failure, never counts toward gone
+// and earns no session replacement or cooldown tally.
 const KNOWN_UNPLAYABLE_STATUSES = new Set([
   'UNPLAYABLE',
   'ERROR',
   'LIVE_STREAM_OFFLINE',
 ]);
 const AGE_STATUSES = new Set(['AGE_VERIFICATION_REQUIRED', 'CONTENT_CHECK_REQUIRED']);
-// One case-insensitive pattern per restriction, matched against
-// the reason text as stated: lower-casing a copy first would
-// allocate and scan the whole (potentially very long) text
-// before the phrases are even looked for.
+// Matched as stated: lower-casing a copy would allocate and
+// scan the whole text first.
 const AGE_REASON_RE = /confirm your age|age-restricted|inappropriate/i;
 const REGION_REASON_RE = /in your country|in your region|region-restricted/i;
 
@@ -140,14 +98,11 @@ const settled = (p) =>
   );
 
 const throwIfAborted = (signal) => {
-  if (signal?.aborted) throw abortError();
+  if (signal.aborted) throw abortError();
 };
 
-// Await a shared promise (session resolution) without letting a
-// disconnect wait for it; the underlying work continues for whoever
-// else needs it.
+// A disconnect does not wait; shared work continues for others.
 function raceAbort(promise, signal) {
-  if (!signal) return promise;
   if (signal.aborted) return Promise.reject(abortError());
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(abortError());
@@ -165,21 +120,9 @@ function raceAbort(promise, signal) {
   });
 }
 
-// Truncate to a UTF-16 code-unit cap without splitting a
-// surrogate pair. The JSON round-trip makes the result a flat
-// copy, so a short string kept in the failure cache does not
-// retain the upstream text it was cut from.
-const truncateUtf16 = (text, maxLength) => {
-  if (text.length <= maxLength) return text;
-  let cut = text.slice(0, maxLength);
-  const last = cut.charCodeAt(cut.length - 1);
-  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-  return JSON.parse(JSON.stringify(cut));
-};
-
 const sleep = (ms, signal) =>
   new Promise((resolve, reject) => {
-    if (signal?.aborted) {
+    if (signal.aborted) {
       reject(abortError());
       return;
     }
@@ -187,103 +130,111 @@ const sleep = (ms, signal) =>
       clearTimeout(timer);
       reject(abortError());
     };
+    // Ref'd: an awaited wait must settle even if nothing else
+    // holds the process (contrast the unref'd background timers).
     const timer = setTimeout(() => {
-      if (signal) signal.removeEventListener('abort', onAbort);
+      signal.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 
 function createStreamService({
   fetchPlayer,
   cache,
-  session,
+  session: sessionProvider,
   retryDelaysMs,
   refusalCooldownMs,
   failureCacheMs,
   goneCacheMs,
-  bodyCacheTtlMs = 0,
 }) {
-  // A partial body's span: the plain failure window, named for
-  // the body cache it bounds here.
-  const partialBodyCacheMs = failureCacheMs;
-  // Layer 5 state: when the refusal cooldown ends (0 = none).
-  let cooldownUntil = 0;
-  // When the window was last armed or extended; only an
-  // adaptive success fetched at or after this moment is
-  // evidence against it.
+  // A partial body with no failed source is held for the plain
+  // failure window; with failed sources its bound is their
+  // failure entries instead (which may run the longer window).
+  const partialBodyNoFailureMs = failureCacheMs;
+  // When the refusal cooldown ends (0 = none).
+  let cooldownUntilAt = 0;
+  // Only an adaptive success fetched at/after arming is
+  // evidence against the window.
   let cooldownArmedAt = 0;
-  // Rounds that started the current window, exempt from it for
-  // their own retries. The generation stops an exemption from
-  // carrying into a later window; several starters can overlap.
-  const cooldownExempt = new Map(); // round -> generation
+  // Window starters, exempt for their own retries. The
+  // generation stops an exemption carrying into a later window.
+  const cooldownExempt = new Map();
   let cooldownGeneration = 0;
   const cooldownBlocks = (round) =>
-    Date.now() < cooldownUntil && cooldownExempt.get(round) !== cooldownGeneration;
-  // Arm or extend. Starting a fresh window exempts the round;
-  // extending a running one does not.
-  const armCooldown = (round, until) => {
-    if (until > cooldownUntil) {
+    Date.now() < cooldownUntilAt && cooldownExempt.get(round) !== cooldownGeneration;
+  // Starting a fresh window exempts the round; extending does not.
+  const armCooldown = (round, untilAt) => {
+    if (untilAt > cooldownUntilAt) {
       const now = Date.now();
-      if (now >= cooldownUntil) {
+      if (now >= cooldownUntilAt) {
         cooldownGeneration++;
         cooldownExempt.set(round, cooldownGeneration);
       }
-      cooldownUntil = until;
+      cooldownUntilAt = untilAt;
       cooldownArmedAt = now;
     }
   };
-  // Arm from a set of refused results. Both arming sites (the
-  // provisional arm when both primaries freshly refuse, and the
-  // round-end tally) go through here so the two cannot drift.
+  // Both arming sites go through here so they cannot drift.
   const armRefusalCooldown = (round) =>
     armCooldown(round, Date.now() + refusalCooldownMs);
-  // Last fresh adaptive success (VISIONOS / IOS / ANDROID_VR; a
-  // IOS_PRODUCER-only success is not evidence the egress recovered).
-  // A round that started before it is stale evidence and must
-  // not arm the cooldown; the sequence orders a success landing
-  // in the round's starting millisecond.
+  // Last fresh adaptive success (producer-only is not evidence
+  // of recovery). A round predating it must not arm cooldown;
+  // the sequence orders a success in its starting millisecond.
   let lastSuccessAt = 0;
   let lastSuccessSeq = 0;
-  // Round sequence for app.js, taken once at payload build:
-  // coalesced subscribers share it, so a late-storing subscriber
-  // never looks newer than a round that completed after its own.
+  // Taken once at payload build; coalesced subscribers share
+  // it, so a late store never looks newer than a later round.
   let nextRoundSeq = 0;
-  // Failure cache: a failed client fetch is not repeated inside
-  // its window. LRU-ordered; a hit re-inserts as newest.
-  const failures = new Map(); // cacheKey(name, id) -> { error, until, failedAt }
-  // Earliest failure expiry, gating the expired-entry sweep.
-  // Deletions never raise it, so a sweep can run early, never late.
-  let nextFailureExpiry = Infinity;
-  const noteFailureExpiry = (until) => {
-    if (until < nextFailureExpiry) nextFailureExpiry = until;
+  const failures = new Map();
+  // Estimated retained strings (key, message, restriction
+  // kind) under FAILURE_CACHE_MAX_BYTES; every deletion goes
+  // through deleteFailure so the charge cannot drift.
+  let failureBytes = 0;
+  const failureEntryBytes = (key, error) =>
+    key.length + error.message.length + (error.restricted?.length ?? 0);
+  const deleteFailure = (key) => {
+    const entry = failures.get(key);
+    if (entry) {
+      failureBytes -= entry.bytes;
+      failures.delete(key);
+    }
   };
-  // Sweep expired failures once the earliest expiry has passed,
-  // recomputing the watermark. Inserts sweep before evicting.
+  const evictFailures = () => {
+    while (
+      failures.size > FAILURE_CACHE_MAX_ENTRIES ||
+      failureBytes > FAILURE_CACHE_MAX_BYTES
+    ) {
+      deleteFailure(failures.keys().next().value);
+    }
+  };
+  // Earliest failure expiry; deletions never raise it, so a
+  // sweep can run early, never late.
+  let nextFailureExpiryAt = Infinity;
+  const noteFailureExpiry = (untilAt) => {
+    if (untilAt < nextFailureExpiryAt) nextFailureExpiryAt = untilAt;
+  };
+  // Inserts sweep before evicting.
   const sweepExpiredFailures = (now) => {
-    if (now < nextFailureExpiry) return;
-    nextFailureExpiry = Infinity;
+    if (now < nextFailureExpiryAt) return;
+    nextFailureExpiryAt = Infinity;
     for (const [key, entry] of failures) {
-      if (now >= entry.until) failures.delete(key);
-      else noteFailureExpiry(entry.until);
+      if (now >= entry.untilAt) deleteFailure(key);
+      else noteFailureExpiry(entry.untilAt);
     }
   };
-  // Per-video generation record. A partial body's token carries
-  // the record object; currency is identity, so a replaced or
-  // evicted record can never match again. Currency proves only
-  // that no background deletion bumped this video since the token
-  // was issued -- not that the sources are the same. A bump
-  // happens only when such a deletion actually removes an entry.
-  const failureDeletionGenerations = new Map(); // id -> record object
-  const trimGenerations = () => {
-    while (failureDeletionGenerations.size > FAILURE_DELETION_GENERATION_MAX_ENTRIES) {
-      failureDeletionGenerations.delete(failureDeletionGenerations.keys().next().value);
-    }
-  };
-  // Touch: a video whose partial body keeps being served must
-  // not lose its record to colder videos.
+  // Partial-token currency is record identity: a replaced or
+  // evicted record can never match again. It proves only that
+  // no background deletion bumped this video since issuance —
+  // not that sources are the same. A bump happens only when a
+  // deletion actually removes an entry.
+  const failureDeletionGenerations = new Map();
+  const evictOldestGenerations = () =>
+    evictOldest(failureDeletionGenerations, FAILURE_DELETION_GENERATION_MAX_ENTRIES);
+  // A served partial body must not lose its record to colder
+  // videos.
   const touchGeneration = (id, record) => {
-    failureDeletionGenerations.delete(id); // re-insert as the newest entry
+    failureDeletionGenerations.delete(id);
     failureDeletionGenerations.set(id, record);
   };
   const generationRecordFor = (id) => {
@@ -293,41 +244,25 @@ function createStreamService({
     } else {
       record = {};
       failureDeletionGenerations.set(id, record);
-      trimGenerations();
+      evictOldestGenerations();
     }
     return record;
   };
   const partialTokenFor = (id) => ({ id, record: generationRecordFor(id) });
-  // Bumps carry a sequence number on the replacement record.
-  // A partial token is issued lazily, when app.js actually
-  // stores the body (see the result getter in getStreamsOnce),
-  // which can be after a bump that landed between payload
-  // build and store; the sequence is how that late issuance
-  // still tells a bumped record from one another round merely
-  // issued a token against.
+  // Tokens issue lazily at store time, possibly after a bump
+  // landed since build; the sequence tells that apart from a
+  // record another round merely issued against.
   let failureDeletionBumpSeq = 0;
   const bumpFailureDeletion = (id) => {
     touchGeneration(id, { bumpSeq: ++failureDeletionBumpSeq });
-    trimGenerations();
+    evictOldestGenerations();
   };
-  // Issue a partial token for a payload built when the video's
-  // generation record was generationAtBuild (null when none
-  // existed) and the bump sequence was bumpSeqAtBuild. A
-  // record that existed at build time is carried as-is:
-  // currency is identity, judged by the caller and on hits,
-  // and issuing creates and touches nothing. With no record
-  // at build time, any bump since the build makes the token
-  // born stale (a detached record that can never be current)
-  // instead of adopting whatever record now stands and
-  // keeping a stale partial body standing: the bump may have
-  // been this video's, and its record may since have been
-  // evicted or replaced by another round's issuance, so the
-  // standing record cannot prove otherwise. The sequence is
-  // global, so another video's bump in that window also
-  // costs the body its store -- a lost cache entry, never a
-  // stale one. With no bump since the build, another
-  // round's issuance record, or none yet, is the ordinary
-  // issuance path.
+  // A record existing at build is carried as-is; issuing
+  // creates/touches nothing. With none at build, any bump since
+  // makes the token born stale rather than adopting the
+  // standing record, which cannot prove the bump was not this
+  // video's. The sequence is global, so another video's bump
+  // also costs the store — a lost entry, never a stale one.
   const issuePartialToken = (id, generationAtBuild, bumpSeqAtBuild) => {
     if (generationAtBuild) return { id, record: generationAtBuild };
     if (failureDeletionBumpSeq !== bumpSeqAtBuild) {
@@ -335,22 +270,13 @@ function createStreamService({
     }
     return partialTokenFor(id);
   };
-  // One player fetch for (video, client), cached. Non-OK
-  // playability and OK with no usable format are errors, never
-  // cached successes; the session used rides on the error for
-  // layer 6, and the result carries the fetch start. An OK answer
-  // naming a different video (a missing videoId is not a
-  // mismatch) or stating too many formats is likewise a failure.
-  // Only validated answers enter the success cache, so a hit is
-  // served as stored.
-  // bypassFailureCache is set only by layer 3, whose retry
-  // would otherwise re-read the entry its first attempt wrote.
-  const isThisVideosAnswer = (id, data) => {
-    const statedId = data?.videoDetails?.videoId;
-    return (statedId === undefined || statedId === null || statedId === id) &&
-      adaptiveFormats(data).length <= MAX_FORMATS_PER_SOURCE;
-  };
-
+  // One cached player fetch. Non-OK, OK-but-unusable and
+  // wrong-video (missing videoId is not a mismatch) answers
+  // are errors, never cached successes; the
+  // session used rides on the error for background replacement.
+  // Only validated answers enter the success cache.
+  // bypassFailureCache is set only by the retry, which would
+  // otherwise re-read its own first attempt's entry.
   async function getPlayer(
     id,
     clientName,
@@ -362,106 +288,95 @@ function createStreamService({
     const key = cacheKey(clientName, id);
     const hit = cache.getEntry(key);
     if (hit) {
-      failures.delete(key); // a live success supersedes any failure entry
-      return { data: hit.value, cached: true, fetchedAt: hit.at, cacheExpiresAt: hit.expiresAt };
+      deleteFailure(key);
+      return {
+        data: hit.value,
+        cached: true,
+        fetchedAt: hit.storedAt,
+        cacheExpiresAt: hit.expiresAt,
+      };
     }
     if (!bypassFailureCache) {
       const failed = failures.get(key);
       if (failed) {
-        if (Date.now() < failed.until) {
-          failures.delete(key); // re-insert as the newest entry
+        if (Date.now() < failed.untilAt) {
+          failures.delete(key);
           failures.set(key, failed);
           const err = httpError(failed.error.code, failed.error.message);
           if (failed.error.upstreamStatusCode) err.upstreamStatusCode = failed.error.upstreamStatusCode;
-          // No sessionUsed on a hit: the recorded error has it
-          // stripped (see stripRecordedSessions), and a hit earns
-          // no background replacement that would need it.
-          if (failed.error.unknownPlayability) err.unknownPlayability = true;
+          // No sessionUsed on a hit (stripped when recorded);
+          // a hit earns no background replacement.
           if (failed.error.restricted) err.restricted = failed.error.restricted;
-          // The original failure moment rides along: the entry
-          // itself may be swept before the round-end pass reads
-          // it back (see recordFailures).
+          // Original failure moment: the entry may be swept
+          // before the round-end pass reads it.
           err.failedAt = failed.failedAt;
           err.fromFailureCache = true;
           throw err;
         }
-        failures.delete(key); // expired: do not leave it behind
+        deleteFailure(key);
       }
     }
-    // The session resolves inside the limiter job, not at queue
-    // time, so a queued round runs on the session current at its
-    // start. ensureSession memoizes that one resolution for the
-    // round; a job dropped from the queue resolves nothing, and a
-    // disconnect does not cancel a resolution others share.
-    let sess = null;
+    // Resolves inside the limiter job, not at queue time, so a
+    // queued round runs on the session current at its start. A
+    // queue-dropped job resolves nothing; disconnect does not
+    // cancel a shared resolution.
+    let session = null;
     let fetchedAt = null;
     const resolveSession = async () => {
-      sess = await raceAbort(ensureSession(), signal);
-      // Stamped once the session is in hand: no URL is minted during
-      // resolution, so that wait counts against neither the URLs'
-      // lifetime nor the success's freshness against the cooldown.
-      if (fetchedAt === null) fetchedAt = Date.now();
-      return sess;
+      session = await raceAbort(ensureSession(), signal);
+      // No URL is minted during resolution, so that wait counts
+      // against neither URL lifetime nor cooldown freshness.
+      fetchedAt = Date.now();
+      return session;
     };
     let data;
     try {
-      // The limiter's queue-drop signal and lane, explicit in
-      // one options object: fallbacks and retries finishing a
-      // round queue ahead of new primaries, same cap.
       data = await fetchPlayer(id, CLIENTS[clientName], resolveSession, { signal, priority });
     } catch (e) {
-      if (sess) e.sessionUsed = sess;
+      if (session) e.sessionUsed = session;
       throw e;
     }
-    // Every failure below carries the session it used, for
-    // layer 6's background replacement.
     const sessionFailure = (code, message) => {
       const err = httpError(code, message);
-      err.sessionUsed = sess;
+      err.sessionUsed = session;
       return err;
     };
     const { status, reason, subreason } = data.playabilityStatus ?? {};
     if (status !== 'OK') {
+      // Reason text as stated, whitespace-only included; only
+      // a non-string or empty value states nothing.
       const detailText = [reason, subreason]
-        .filter((v) => typeof v === 'string' && v)
+        .filter((v) => typeof v === 'string' && v !== '')
         .join(' ');
-      const detail = detailText ? truncateUtf16(detailText, 512) : null;
       const restricted = AGE_STATUSES.has(status) ||
         (status === 'LOGIN_REQUIRED' && AGE_REASON_RE.test(detailText))
         ? 'age'
         : REGION_REASON_RE.test(detailText)
           ? 'region'
           : null;
-      // Known-unplayable and region-restricted are 404;
-      // LOGIN_REQUIRED and age-restricted are 403; unknown is
-      // 502 (see the status sets).
       const unknown =
         !restricted && status !== 'LOGIN_REQUIRED' && !KNOWN_UNPLAYABLE_STATUSES.has(status);
       const err = sessionFailure(
         restricted === 'region' ? 404 : restricted === 'age' || status === 'LOGIN_REQUIRED' ? 403 : unknown ? 502 : 404,
-        detail || `playability: ${typeof status === 'string' && status ? truncateUtf16(status, 64) : 'unknown'}`
+        detailText ||
+          `playability: ${
+            typeof status === 'string' && status !== '' ? status : 'unknown'
+          }`
       );
-      if (unknown) err.unknownPlayability = true;
       if (restricted) err.restricted = restricted;
       throw err;
     }
-    if (!isThisVideosAnswer(id, data)) {
-      throw sessionFailure(
-        502,
-        adaptiveFormats(data).length > MAX_FORMATS_PER_SOURCE
-          ? 'upstream returned too many formats'
-          : 'upstream returned a different video'
-      );
+    const statedId = data?.videoDetails?.videoId;
+    const wrongVideo =
+      statedId !== undefined && statedId !== null && statedId !== id;
+    if (wrongVideo) {
+      throw sessionFailure(502, 'upstream returned a different video');
     }
     if (!hasUsableStreams(data)) {
       throw sessionFailure(502, 'upstream returned no usable streams');
     }
-    // A missing, malformed or over-long stated lifetime, and a
-    // stated lifetime under MIN_EXPIRES_IN_SECONDS, mean the URLs
-    // cannot be trusted to live: a failed fetch, failure-cached
-    // by the caller, never response-cached, never completing a
-    // set or reaching the body cache. expiresInSecondsOf reports
-    // the first group as NaN.
+    // Invalid or too-short lifetime: failed fetch, never
+    // response-cached or completing a set.
     const expiresInSeconds = expiresInSecondsOf(data);
     if (Number.isNaN(expiresInSeconds)) {
       throw sessionFailure(502, 'upstream returned an invalid stream lifetime');
@@ -469,92 +384,75 @@ function createStreamService({
     if (expiresInSeconds < MIN_EXPIRES_IN_SECONDS) {
       throw sessionFailure(502, 'upstream returned already-expired streams');
     }
-    failures.delete(key); // success: the failure it replaces is gone
-    // Cache only the fields shaping and validation read
-    // (trimPlayerResponse).
-    data = trimPlayerResponse(data);
-    // TTL capped at the URLs' stated lifetime. cacheExpiresAt is
-    // the expiry cache.set reports: the moment this copy stops
-    // being replayable if retained (an over-budget copy is not
-    // stored; the reported expiry bounds the body either way).
+    deleteFailure(key);
+    data = cacheablePlayerResponse(data);
+    // TTL capped at stated lifetime (and the cache-wide TTL in
+    // cache.js). The reported expiry bounds the body even if an
+    // over-budget copy is not retained.
     const cacheExpiresAt = cache.set(key, data, {
-      at: fetchedAt,
+      storedAt: fetchedAt,
       ttlMs: expiresInSeconds * 1_000,
     }).expiresAt;
     return { data, cached: false, fetchedAt, cacheExpiresAt };
   }
 
-  // A refusal is LOGIN_REQUIRED (403), an HTTP-level 403/429
-  // (502 carrying upstreamStatusCode, from player.js), or an
-  // unknown playability status (502): all mean the egress may
-  // have been refused, earning replacement, retry and cooldown
-  // treatment. The outward code is the one each already carries.
-  const refused = (r) =>
+  // Refusal: LOGIN_REQUIRED or HTTP-level 403/429. Restricted
+  // answers and unknown statuses are never refusals. A 429
+  // still tallies for the cooldown and earns background
+  // replacement, but is never retried at a short interval:
+  // it is rate limiting, and Retry-After is not read.
+  const isRefusal = (r) =>
     r?.status === 'rejected' &&
     !r.reason.restricted &&
     (r.reason.code === 403 ||
       r.reason.upstreamStatusCode === 403 ||
-      r.reason.upstreamStatusCode === 429 ||
-      // Unknown status: refusal treatment, outward 502.
-      r.reason.unknownPlayability === true);
-  // A refusal that reached upstream this round, not a
-  // failure-cache replay of an earlier one.
-  const isFreshRefusal = (r) => refused(r) && !r.reason.fromFailureCache;
-  // Layer 6: replace each freshly refused session in the
-  // background (throttle in session.js); failure-cache hits
-  // and session-less refusals earn none. The response never
-  // waits and no fetch is retried. Only a landed replacement -- a different
-  // session back, including via joining an in-flight landing
-  // while throttled -- deletes the exact failure entries this
-  // round recorded, so the next request re-fetches those clients
-  // (on whatever session the pool hands out). No landing, an
+      r.reason.upstreamStatusCode === 429);
+  // Reached upstream this round, not a failure-cache replay.
+  const isFreshRefusal = (r) => isRefusal(r) && !r.reason.fromFailureCache;
+  const isFreshRetryableRefusal = (r) =>
+    isFreshRefusal(r) && r.reason.upstreamStatusCode !== 429;
+  // Partial refusal: replace freshly refused sessions in the
+  // background; the response never waits, nothing is retried.
+  // Only a landed different session deletes the exact failure
+  // entries this round recorded. No landing, an
   // already-replaced target, or a newer entry deletes nothing.
-  function refreshRefusedSessionsInBackground(id, namedResults) {
-    const bySession = new Map(); // generation -> { sess, entries }
-    for (const [name, r] of namedResults) {
-      if (!refused(r) || r.reason.fromFailureCache) continue;
-      const sess = r.reason.sessionUsed;
-      if (!sess) continue;
-      const groupKey = sess.generation;
+  function refreshRefusalSessionsInBackground(id, entries) {
+    const bySession = new Map();
+    for (const [name, r] of entries) {
+      if (!isRefusal(r) || r.reason.fromFailureCache) continue;
+      const session = r.reason.sessionUsed;
+      if (!session) continue;
+      const groupKey = session.generation;
       let group = bySession.get(groupKey);
       if (!group) {
-        group = { sess, entries: [] };
+        group = { session, entries: [] };
         bySession.set(groupKey, group);
       }
       group.entries.push({ key: cacheKey(name, id), error: r.reason });
     }
-    for (const { sess, entries } of bySession.values()) {
-      session.refresh(sess, { background: true }).then(
-        (fresh) => {
-          if (!fresh || sameSession(fresh, sess)) return;
-          let deleted = false;
-          for (const { key, error } of entries) {
-            const entry = failures.get(key);
-            if (entry?.error !== error) continue;
-            failures.delete(key);
-            deleted = true;
-          }
-          if (deleted) bumpFailureDeletion(id);
-        },
-        () => {} // a background replacement never fails the response
-      );
+    for (const { session, entries } of bySession.values()) {
+      sessionProvider.refresh(session, { background: true }).then((fresh) => {
+        if (!fresh || sameSession(fresh, session)) return;
+        let deleted = false;
+        for (const { key, error } of entries) {
+          const entry = failures.get(key);
+          if (entry?.error !== error) continue;
+          deleteFailure(key);
+          deleted = true;
+        }
+        if (deleted) bumpFailureDeletion(id);
+      });
     }
   }
 
-  // In-flight coalescing: concurrent requests for one video
-  // share one round as subscribers. One disconnect rejects only
-  // its own wait; the round aborts when the last subscriber goes.
-  // The entry drops as the round settles.
-  const inflight = new Map(); // id -> { controller, subscribers, settled, started, promise }
-  // Aborted rounds' tombstones: id -> { readyAt, settled }. The
-  // next round waits for both the grace and the unwinding. The
-  // cap evicts the oldest tombstone past
-  // TOMBSTONE_MAX_ENTRIES, dropping that video's delay; a round
-  // already waiting on it holds the object and keeps waiting.
+  const inflight = new Map();
+  // Aborted rounds' tombstones: the next round waits for both
+  // grace and unwinding. Past the cap the oldest delay drops;
+  // a round already waiting holds the object and keeps waiting.
   const tombstones = new Map();
 
-  function getStreams(id, { signal } = {}) {
-    if (signal?.aborted) return Promise.reject(abortError());
+  function getStreams(id, { signal }) {
+    if (signal.aborted) return Promise.reject(abortError());
     let entry = inflight.get(id);
     if (!entry) {
       const controller = new AbortController();
@@ -562,9 +460,8 @@ function createStreamService({
       const tombstone = tombstones.get(id);
       const run = async () => {
         if (tombstone) {
-          // Wait for both the grace from the disconnect and the aborted
-          // round's unwinding, starting no upstream fetch. Disconnecting
-          // during the wait abandons this round; the tombstone stands.
+          // Disconnecting during the wait abandons this round;
+          // the tombstone stands.
           const waitMs = tombstone.readyAt - Date.now();
           if (waitMs > 0) await sleep(waitMs, controller.signal);
           await raceAbort(tombstone.settled, controller.signal);
@@ -587,9 +484,8 @@ function createStreamService({
       released = true;
       entry.subscribers--;
       if (entry.subscribers === 0 && !entry.settled) {
-        // Last subscriber gone: drop the entry and abort the round. A
-        // started round leaves a tombstone; one waiting out an earlier
-        // tombstone leaves that one standing, unextended.
+        // A started round leaves a tombstone; one still waiting
+        // out an earlier tombstone leaves it standing.
         if (inflight.get(id) === entry) inflight.delete(id);
         if (entry.started) {
           const tombstone = {
@@ -599,14 +495,13 @@ function createStreamService({
               () => {}
             ),
           };
-          tombstones.delete(id); // re-insert as the newest entry
+          tombstones.delete(id);
           tombstones.set(id, tombstone);
-          while (tombstones.size > TOMBSTONE_MAX_ENTRIES) {
-            tombstones.delete(tombstones.keys().next().value);
-          }
-          // Drop the tombstone once it can delay nobody. If a round is
-          // in flight then, reschedule: it either deletes the tombstone
-          // after its wait or disconnects and leaves it for this cleanup.
+          evictOldest(tombstones, TOMBSTONE_MAX_ENTRIES);
+          // Drop once it can delay nobody; if a round is in
+          // flight, reschedule for after its wait/disconnect.
+          // Unref'd: cleanup is background maintenance, and a
+          // waiting round holds the process itself.
           const cleanup = () => {
             if (tombstones.get(id) !== tombstone) return;
             if (inflight.has(id)) {
@@ -624,7 +519,6 @@ function createStreamService({
         entry.controller.abort();
       }
     };
-    if (!signal) return entry.promise.finally(release);
     return new Promise((resolve, reject) => {
       const onAbort = () => {
         release();
@@ -650,56 +544,58 @@ function createStreamService({
     const round = {};
     const roundStartedAt = Date.now();
     const successSeqAtStart = lastSuccessSeq;
-    // Lazy, memoized session resolution; adoptSession swaps in a
-    // replacement for the round's later fetches.
-    let sess = null;
-    let sessPromise = null;
+    // Lazy session resolution, shared until adoptSession swaps
+    // in a replacement for later fetches. A cache-only round may
+    // never resolve one.
+    let session = null;
+    let sessionPromise = null;
     const ensureSession = () => {
-      if (!sessPromise) {
-        sessPromise = session.get().then((s) => {
-          sess = s;
-          return s;
+      if (!sessionPromise) {
+        sessionPromise = sessionProvider.get().then((resolved) => {
+          session = resolved;
+          return resolved;
         });
-        sessPromise.catch(() => {}); // awaiters still see the rejection; this only marks it handled
       }
-      return sessPromise;
+      return sessionPromise;
     };
     const adoptSession = (fresh) => {
-      sess = fresh;
-      sessPromise = Promise.resolve(fresh);
+      session = fresh;
+      sessionPromise = Promise.resolve(fresh);
     };
 
-    // X-Cache HIT only when no upstream player fetch happened:
-    // every answer, failures included, came from cache.
+    // X-Cache HIT only when every answer came from cache.
     let allCached = true;
-    // The one failure-cache insert, for attempt() and
-    // recordFailures() alike: newest position, expired entries
-    // swept at the real now before the cap evicts anything live.
-    // A round-end entry whose window already lapsed is swept here
-    // rather than pushing a live entry out; the gone pair is
-    // aligned before it reaches this insert.
-    const insertFailure = (name, error, until, failedAt) => {
+    // The one failure insert: expired entries sweep at the real
+    // now before either cap evicts anything live, so a lapsed
+    // round-end entry does not push a live one out.
+    const insertFailure = (name, error, untilAt, failedAt) => {
+      // Only an HTTP-shaped failure is recorded. An internal
+      // error (no outward status: a session-provider failure,
+      // say) surfaces as itself and must not poison the window
+      // for a repeat that could succeed.
+      if (!isHttpError(error)) return;
       const key = cacheKey(name, id);
-      failures.delete(key);
-      failures.set(key, { error, until, failedAt });
-      noteFailureExpiry(until);
+      const bytes = failureEntryBytes(key, error);
+      // Over the whole budget: not stored, and the standing
+      // entry for this key (a retry's first attempt, say) is
+      // left in place, as an over-budget body leaves the stored
+      // body (app.js).
+      if (bytes > FAILURE_CACHE_MAX_BYTES) return;
+      deleteFailure(key);
+      failures.set(key, { error, untilAt, failedAt, bytes });
+      failureBytes += bytes;
+      noteFailureExpiry(untilAt);
       sweepExpiredFailures(Date.now());
-      while (failures.size > FAILURE_CACHE_MAX_ENTRIES) {
-        failures.delete(failures.keys().next().value); // oldest first
-      }
+      evictFailures();
     };
-    // Every error an attempt of this round produced, including
-    // ones a retry later replaces in the results: their
-    // sessionUsed is stripped at round end (see
-    // stripRecordedSessions), because a replaced primary's
-    // error can still be the object the failure cache holds
-    // when the retry itself aborts and records nothing over it.
+    // Every attempt error, including ones a retry replaces:
+    // a replaced primary's error can still be the object the
+    // failure cache holds if the retry aborts.
     const attemptErrors = [];
     const attempt = (name, options = {}) => {
-      // Fallbacks and retries finish a round in progress, so they
-      // queue ahead of new primaries in the limiter (see limit.js).
+      // Fallbacks/retries queue ahead of new primaries.
       const priority =
-        name === 'ios' || name === 'ios_producer' || options.bypassFailureCache === true;
+        PRIORITY_CLIENTS.has(name) || options.bypassFailureCache === true;
       return getPlayer(id, name, ensureSession, signal, { ...options, priority }).then(
         (r) => {
           if (!r.cached) allCached = false;
@@ -707,18 +603,15 @@ function createStreamService({
         },
         (e) => {
           attemptErrors.push(e);
-          // A failure-cache hit keeps its original failure
-          // moment (getPlayer put it on the error); every other
-          // failure is stamped as it completes.
+          // Failure-cache hits keep their original moment.
           e.failedAt = e.fromFailureCache ? e.failedAt : Date.now();
           if (!e.fromFailureCache) allCached = false;
-          // Record the failure as it completes, not only at round end:
-          // a disconnect or racing repeat must not re-spend a fetch that
-          // already failed. The window runs from this moment; the
-          // round-end pass re-derives it from the same moment. A later
-          // success for the client deletes the entry (getPlayer).
-          if (!e.fromFailureCache && !isAbortError(e) && failureCacheMs > 0) {
-            insertFailure(name, e, e.failedAt + failureCacheMs, e.failedAt);
+          // Record as it completes: a disconnect or racing
+          // repeat must not re-spend a failed fetch.
+          if (!e.fromFailureCache && !isAbortError(e)) {
+            // Restricted takes the longer window from the start.
+            const ttlMs = e.restricted ? goneCacheMs : failureCacheMs;
+            insertFailure(name, e, e.failedAt + ttlMs, e.failedAt);
           }
           throw e;
         }
@@ -729,25 +622,25 @@ function createStreamService({
     let androidVr = null;
     let ios = null;
     let iosProducer = null;
-    // The round's results by client name, in surfacing order.
-    const namedResults = () => [
-      ['visionos', visionos],
-      ['ios', ios],
-      ['android_vr', androidVr],
-      ['ios_producer', iosProducer],
-    ];
+    // Results by client, in surfacing/merging order (the
+    // clients.js table): IOS sits in VISIONOS's slot.
+    const resultsByName = () => ({
+      visionos,
+      ios,
+      android_vr: androidVr,
+      ios_producer: iosProducer,
+    });
+    const namedResults = () => {
+      const byName = resultsByName();
+      return MERGE_ORDER.map((name) => [name, byName[name]]);
+    };
 
-    // Layer 5 tally: arm when at least two sources freshly
-    // refused and refusals are at least half of the tally's
-    // denominator. The denominator is every attempted source
-    // except failure-cache hits and restricted answers: fresh
-    // and cache-hit successes and other fresh failures count in
-    // it, while only fresh refusals count in the numerator, so
-    // a lone refusal never arms it. A round predating the last
-    // fresh adaptive success is stale evidence and arms nothing
-    // (sequence check included). Never shorten a running
-    // window: it moves only to a later end, and extending earns
-    // no exemption.
+    // Cooldown tally: arm at two or more fresh refusals making
+    // up at least half the denominator. The denominator excludes
+    // failure-cache hits and restricted answers; successes and
+    // other fresh failures count in it, so a lone refusal never
+    // arms. A round predating the last fresh adaptive success
+    // arms nothing. A running window is never shortened.
     const maybeArmCooldown = (attempted) => {
       if (roundStartedAt < lastSuccessAt || lastSuccessSeq !== successSeqAtStart) return;
       const denominator = attempted.filter(
@@ -755,38 +648,27 @@ function createStreamService({
           r.status !== 'rejected' ||
           (!r.reason.fromFailureCache && !r.reason.restricted)
       );
-      const refusals = denominator.filter(refused).length;
+      const refusals = denominator.filter(isRefusal).length;
       if (refusals < 2 || refusals * 2 < denominator.length) return;
       armRefusalCooldown(round);
     };
 
-    // The session a fetch used is needed only inside the round: layer 6 grouping
-    // reads it, and the background landing compares the recorded
-    // error by identity. Once the round's failures are recorded
-    // and layer 6 has grouped them, strip it from every error
-    // this round's attempts produced -- the final results and
-    // the ones a retry replaced alike -- so the failure cache
-    // -- the same objects -- does not retain it for an entry's
-    // whole window. Identity is untouched, so the landing
-    // check still matches.
+    // Strip sessionUsed once grouping is done, so the failure
+    // cache (the same objects) does not retain it. Identity is
+    // untouched, so the landing check still matches.
     const stripRecordedSessions = () => {
       for (const reason of attemptErrors) delete reason.sessionUsed;
     };
 
     const rejected404 = (r) => r?.status === 'rejected' && r.reason.code === 404;
     const restrictedResult = (r) => r?.status === 'rejected' && Boolean(r.reason.restricted);
-    // Both primaries 404: gone or unplayable through them, but
-    // IOS is still tried once (layer 4). OK-but-empty is 502 and
-    // never counts here.
+    // OK-but-empty is 502 and never counts here.
     const videoGone = () => rejected404(visionos) && rejected404(androidVr);
-    // Gone is confirmed only when IOS also answers 404.
     const goneConfirmed = () => videoGone() && rejected404(ios);
 
-    // Record the round's final failures from their failure
-    // moments; a gone video gets the longer window. Recorded
-    // once: the round-end call and the catch below both reach
-    // here, and a second pass would only re-insert the same
-    // entries (churning the failure cache's order) for nothing.
+    // Record final failures from their failure moments, once:
+    // the round-end call and the catch both reach here, and a
+    // second pass would only churn cache order.
     let failuresRecorded = false;
     const recordFailures = () => {
       if (failuresRecorded) return;
@@ -796,48 +678,48 @@ function createStreamService({
       for (const [name, r] of names) {
         if (r?.status !== 'rejected' || r.reason.fromFailureCache) continue;
         if (isAbortError(r.reason)) continue;
-        const ttl = videoGone() && name !== 'ios_producer' ? goneCacheMs : failureCacheMs;
-        if (ttl > 0) {
-          // From the failure moment: time spent on retries or fallbacks
-          // afterwards does not push the window out. The gone alignment
-          // below is the exception.
-          const failedAt = r.reason.failedAt;
-          planned.push({ name, error: r.reason, until: failedAt + ttl, failedAt });
-        }
+        const ttlMs =
+          r.reason.restricted || (videoGone() && name !== 'ios_producer')
+            ? goneCacheMs
+            : failureCacheMs;
+        // Later retry/fallback time does not push the window
+        // out; gone alignment below is the exception.
+        const failedAt = r.reason.failedAt;
+        planned.push({ name, error: r.reason, untilAt: failedAt + ttlMs, failedAt });
       }
       if (videoGone()) {
-        // Align the primaries and IOS to the later expiry, before sweeping
-        // or inserting: the hit side must not lapse first and spend
-        // alternating lone re-fetches, and steady traffic must not
-        // slide the pair to a fresh window. Aligning first also keeps
-        // the insert's sweep from dropping the entry being extended.
-        const primaryPlanned = planned.filter(
-          (p) => p.name === 'visionos' || p.name === 'android_vr' || p.name === 'ios'
+        // Align before sweeping/inserting: the hit side must not
+        // lapse first into alternating lone re-fetches, steady
+        // traffic must not slide the window, and the sweep must
+        // not drop the entry being extended.
+        const adaptivePlanned = planned.filter((p) =>
+          ADAPTIVE_CLIENTS.includes(p.name)
         );
-        const primaryEntries = ['visionos', 'android_vr', 'ios']
-          .map((name) => failures.get(cacheKey(name, id)))
-          .filter(Boolean);
+        const adaptiveEntries = ADAPTIVE_CLIENTS.map((name) =>
+          failures.get(cacheKey(name, id))
+        ).filter(Boolean);
         const candidates = [
-          ...primaryPlanned.map((p) => p.until),
-          ...primaryEntries.map((e) => e.until),
+          ...adaptivePlanned.map((p) => p.untilAt),
+          ...adaptiveEntries.map((e) => e.untilAt),
         ];
         if (candidates.length) {
-          const target = Math.max(...candidates);
-          for (const p of primaryPlanned) p.until = target;
-          for (const entry of primaryEntries) entry.until = target;
-          // The hit side may already be swept (its window lapsed during
-          // the fresh fetch): re-create it at the aligned expiry.
-          for (const [name, r] of [['visionos', visionos], ['android_vr', androidVr], ['ios', ios]]) {
+          const targetAt = Math.max(...candidates);
+          for (const p of adaptivePlanned) p.untilAt = targetAt;
+          for (const entry of adaptiveEntries) entry.untilAt = targetAt;
+          // Re-create a hit side already swept during the fetch.
+          for (const [name, r] of names.filter(([n]) =>
+            ADAPTIVE_CLIENTS.includes(n)
+          )) {
             if (
               r?.status === 'rejected' &&
               r.reason.fromFailureCache &&
               !failures.has(cacheKey(name, id)) &&
-              !primaryPlanned.some((p) => p.name === name)
+              !adaptivePlanned.some((p) => p.name === name)
             ) {
               planned.push({
                 name,
                 error: r.reason,
-                until: target,
+                untilAt: targetAt,
                 failedAt: r.reason.failedAt,
               });
             }
@@ -845,43 +727,38 @@ function createStreamService({
         }
       }
       for (const p of planned) {
-        insertFailure(p.name, p.error, p.until, p.failedAt);
+        insertFailure(p.name, p.error, p.untilAt, p.failedAt);
       }
-      // Sweep expired entries even when nothing was inserted; the
-      // aligned pair carries its extended expiry by now.
       sweepExpiredFailures(Date.now());
     };
 
-    // Record completed failures on the way out too: disconnecting
-    // at the right moment must not re-spend the same fetches.
+    // The catch records completed failures on the way out too.
     try {
       let primaries = await Promise.allSettled(PRIMARY_CLIENTS.map((name) => attempt(name)));
-      // Assign before the abort check, so recordFailures sees the
-      // pair and applies the gone window on the way out.
+      // Assign before the abort check, so recordFailures sees
+      // the pair on the way out.
       [visionos, androidVr] = primaries;
       throwIfAborted(signal);
 
       const anyRestricted = () => restrictedResult(visionos) || restrictedResult(androidVr);
       if (visionos.status === 'rejected' && androidVr.status === 'fulfilled') {
-        // Layer 2: ANDROID_VR answered, so IOS replaces VISIONOS at once on
-        // the same session; no refresh retry completes the set. A
-        // restricted answer earns no fallback.
+        // ANDROID_VR answered: IOS replaces VISIONOS at once on
+        // the same session; no retry waits. Restricted: none.
         if (!anyRestricted()) {
           ios = await settled(attempt('ios'));
           throwIfAborted(signal);
         }
       } else if (visionos.status === 'rejected' && androidVr.status === 'rejected') {
         if (videoGone()) {
-          // Layer 4: both primaries 404, but IOS is tried once --
-          // some videos the primaries cannot play are playable
-          // through IOS. IOS answering 404 too confirms gone.
+          // Both 404: IOS once. A region restriction rides this
+          // attempt; age restriction (403) never reaches it.
+          // IOS 404 too confirms gone.
           ios = await settled(attempt('ios'));
           throwIfAborted(signal);
         } else {
-          // Both primaries rejected and not gone. If both freshly
-          // refused, arm the cooldown provisionally so rounds
-          // starting now do not each spend a retry loop; the window
-          // runs its course even if the final tally misses layer 5.
+          // Both freshly refused: arm provisionally so rounds
+          // starting now do not each spend a retry loop; it runs
+          // even if the final tally misses.
           const freshRefusals = primaries.filter(isFreshRefusal);
           if (
             freshRefusals.length === primaries.length &&
@@ -890,37 +767,27 @@ function createStreamService({
           ) {
             armRefusalCooldown(round);
           }
-          // Layer 3: back off, replace the session, retry only the
-          // refused primaries. A non-exempt round skips this while
-          // the cooldown runs.
+          // Back off, replace session, retry refused primaries.
           for (const delay of retryDelaysMs) {
-            // A restricted answer mixed with a refusal earns no
-            // retry either: the restriction is the video's, and
-            // replacing the session cannot lift it. Re-judged
-            // each round, since a retry can itself turn
-            // restricted while the other primary still refuses.
+            // Re-judged each iteration: a retry can itself turn
+            // restricted.
             if (anyRestricted()) break;
             if (cooldownBlocks(round)) break;
-            // Only a fresh refusal earns a retry: a failure-cache hit
-            // already had its round and brings no new upstream answer.
-            const freshRefused = primaries.filter(isFreshRefusal);
+            // A failure-cache hit brings no new answer.
+            const freshRefused = primaries.filter(isFreshRetryableRefusal);
             if (!freshRefused.length) break;
-            await sleep(delay + Math.random() * 100, signal);
-            // Re-judge the cooldown after the backoff, before replacing
-            // the session: a window armed meanwhile stops a non-exempt
-            // round here. An exempt round continues.
+            await sleep(delay + Math.random() * RETRY_JITTER_MS, signal);
+            // A window armed during backoff stops a non-exempt
+            // round before it spends a replacement.
             if (cooldownBlocks(round)) break;
-            const fresh = await raceAbort(session.refresh(sess), signal);
-            if (!fresh || sameSession(fresh, sess)) break; // nowhere better to go
+            const fresh = await raceAbort(sessionProvider.refresh(session), signal);
+            if (!fresh || sameSession(fresh, session)) break;
             adoptSession(fresh);
-            // Re-judge once more with the replacement in hand,
-            // immediately before spending the retry: a window
-            // armed while the session was being replaced stops a
-            // non-exempt round here too.
+            // And once more before spending the retry.
             if (cooldownBlocks(round)) break;
             primaries = await Promise.all(
               primaries.map((r, i) =>
-                isFreshRefusal(r)
+                isFreshRetryableRefusal(r)
                   ? settled(attempt(PRIMARY_CLIENTS[i], { bypassFailureCache: true }))
                   : r
               )
@@ -936,34 +803,66 @@ function createStreamService({
         }
       }
 
-      // IOS_PRODUCER only when no adaptive source answered, and
-      // never for a confirmed-gone or restricted video.
+      // Complement a merged adaptive set missing a whole
+      // group: IOS if it has not run, then the producer if a
+      // whole group is still missing (the producer also keeps
+      // its standing case, no adaptive source answered at
+      // all). Judged on the merged set alone, so an IOS that
+      // ran as the complement and still left a group missing
+      // reaches the producer exactly as one that ran as the
+      // replacement does. Gone confirmed or any restriction
+      // stops both; a source expiring at assembly does not
+      // retrigger either.
+      const missingGroup = () => {
+        const groups = { video: false, audio: false };
+        let answered = false;
+        const byName = resultsByName();
+        for (const name of ADAPTIVE_CLIENTS) {
+          const r = byName[name];
+          if (r?.status !== 'fulfilled') continue;
+          answered = true;
+          const own = streamGroups(r.value.data);
+          groups.video ||= own.video;
+          groups.audio ||= own.audio;
+        }
+        return answered && groups.video !== groups.audio;
+      };
+      const complementAllowed = () =>
+        !goneConfirmed() && !anyRestricted() && !restrictedResult(ios);
+      if (ios === null && complementAllowed() && missingGroup()) {
+        ios = await settled(attempt('ios'));
+        throwIfAborted(signal);
+      }
+      const noAdaptiveAnswered = () => {
+        const byName = resultsByName();
+        return ADAPTIVE_CLIENTS.every(
+          (name) => byName[name]?.status !== 'fulfilled'
+        );
+      };
       if (
-        !goneConfirmed() &&
-        !anyRestricted() &&
-        !restrictedResult(ios) &&
-        [visionos, ios, androidVr].every((r) => r?.status !== 'fulfilled')
+        complementAllowed() &&
+        (noAdaptiveAnswered() || missingGroup())
       ) {
         iosProducer = await settled(attempt('ios_producer'));
         throwIfAborted(signal);
       }
 
-      const results = namedResults().map(([, r]) => r);
+      const entries = namedResults();
+      const results = entries.map(([, r]) => r);
 
       recordFailures();
 
-      // Drop sources whose stated lifetime elapsed while the round
-      // ran, with their cache entries; no fetch replaces them in
-      // this round. A dropped source is not a failed fetch and
-      // leaves no failure entry, so it fires no fallback next round.
+      // Drop sources expiring mid-round, with their cache
+      // entries; nothing replaces them this round, and no
+      // failure entry is left.
       const payloadNow = Date.now();
-      const isExpiredSource = (r) =>
-        r.value.fetchedAt + expiresInSecondsOf(r.value.data) * 1_000 <= payloadNow;
       const droppedExpiredNames = [];
       const liveByName = new Map();
-      for (const [name, r] of namedResults()) {
+      for (const [name, r] of entries) {
         if (r?.status !== 'fulfilled') continue;
-        if (isExpiredSource(r)) {
+        const urlBoundUntilAt =
+          r.value.fetchedAt + expiresInSecondsOf(r.value.data) * 1_000;
+        if (urlBoundUntilAt <= payloadNow) {
           droppedExpiredNames.push(name);
           cache.delete(cacheKey(name, id));
         } else {
@@ -972,8 +871,12 @@ function createStreamService({
       }
       const liveResults = [...liveByName.values()];
       if (liveResults.length === 0 && droppedExpiredNames.length > 0) {
-        // Every answered source expired: an already-expired answer
-        // (502). This path itself neither arms nor clears a cooldown.
+        // Expiry neither arms nor clears cooldown, but a refusal
+        // beside it still earns background replacement/tally.
+        if (results.some(isRefusal)) {
+          refreshRefusalSessionsInBackground(id, entries);
+        }
+        maybeArmCooldown(results.filter(Boolean));
         const err = httpError(502, 'upstream returned already-expired streams');
         err.cached = allCached;
         throw err;
@@ -981,10 +884,11 @@ function createStreamService({
       if (liveResults.length === 0) {
         const attempted = results.filter(Boolean);
         maybeArmCooldown(attempted);
-        // Surface LOGIN_REQUIRED (403), then an HTTP refusal (502),
-        // then the first attempted source in priority order, so a
-        // refused egress is not masked by another client's 404.
+        // Surface a restriction first: it is a property of the
+        // video, and the other answers must not mask it. Then
+        // refusal, so it is not masked by a 404.
         const surfaced =
+          attempted.find((r) => r.reason.restricted) ??
           attempted.find((r) => r.reason.code === 403) ??
           attempted.find((r) => r.reason.upstreamStatusCode === 403 || r.reason.upstreamStatusCode === 429) ??
           attempted[0];
@@ -992,54 +896,36 @@ function createStreamService({
         throw surfaced.reason;
       }
 
-      // Layer 6: a usable payload exists and some source refused.
-      if (results.some(refused)) {
-        refreshRefusedSessionsInBackground(id, namedResults());
+      if (results.some(isRefusal)) {
+        refreshRefusalSessionsInBackground(id, entries);
       }
-      // Layer 6 has grouped the refused sessions; the recorded
-      // errors no longer need to carry them.
       stripRecordedSessions();
-      // A fresh adaptive success clears the cooldown, exempt
-      // round or not, in any finishing order: the egress answers
-      // again. A cache-only payload proves nothing, and a success
-      // fetched before the last arming is stale evidence. An
-      // IOS_PRODUCER-only success is none of that evidence -- the
-      // adaptive sources still refused -- so it clears nothing,
-      // does not count as the last success, and the round instead
-      // arms the cooldown on the same tally as a failed round.
+      // A fresh adaptive success at/after arming clears the
+      // cooldown. Cache-only and producer-only successes prove
+      // nothing; the latter instead arms on the usual tally.
       const freshResults = [...liveByName.entries()]
         .filter(([name, r]) => name !== 'ios_producer' && !r.value.cached)
         .map(([, r]) => r);
       const freshSuccess = freshResults.length > 0;
       if (freshSuccess) {
         const freshFetchedAt = Math.max(...freshResults.map((r) => r.value.fetchedAt));
-        if (freshFetchedAt >= cooldownArmedAt) cooldownUntil = 0;
-        // Only an adaptive success that reached upstream
-        // evidences recovery.
+        if (freshFetchedAt >= cooldownArmedAt) cooldownUntilAt = 0;
         lastSuccessAt = Date.now();
         lastSuccessSeq++;
       } else {
         maybeArmCooldown(results.filter(Boolean));
       }
-      // After any arming above: a window this round just started
-      // must not leave its exemption behind.
+      // After arming: leave no exemption behind.
       cooldownExempt.delete(round);
 
       try {
         const payload = buildPayload(id, liveResults.map((r) => r.value.data));
-        // Completeness is judged on the sources surviving the drop.
         const trackSource = liveByName.get('visionos') ?? liveByName.get('ios');
         const liveAndroidVr = liveByName.get('android_vr');
-        // Complete means the track source and ANDROID_VR each answered with
-        // both groups of their own; a video-only plus audio-only merge
-        // fills the payload without being the full set. The one
-        // exception is a side that stably answers 404 for this
-        // video: re-asking it cannot change the set, so the other
-        // side answering with both groups is complete on its own
-        // (for ANDROID_VR complete, both VISIONOS and IOS must
-        // answer 404).
-        // Cached sources count: the body deadline bounds the URLs'
-        // remaining life.
+        // Complete: track source and ANDROID_VR each answered
+        // with both groups, or one side did and the other stably
+        // answers 404 (for VR-complete, both VISIONOS and IOS).
+        // Cached sources count; the deadline bounds URL life.
         const trackComplete =
           trackSource !== undefined && hasVideoAndAudio(trackSource.value.data);
         const vrComplete =
@@ -1047,77 +933,64 @@ function createStreamService({
         const complete =
           (trackComplete && (vrComplete || rejected404(androidVr))) ||
           (vrComplete && rejected404(visionos) && rejected404(ios));
-        // Body deadline, fixed once per round so subscribers share it
-        // and handover/serialization time counts against it: the
-        // earliest source bound -- sooner of URL expiry (from fetch
-        // start) and the reported cache expiry -- and never past
-        // the bodyCacheTtlMs span. The cache bound stops aged
-        // sources from restarting the clock.
+        // Fixed once per round: the earliest reported cache
+        // expiry. That expiry already caps each source at its
+        // URL lifetime and the cache-wide TTL from its fetch
+        // time, so aged sources cannot restart the clock.
         const now = Date.now();
-        let sourceBoundUntil = Infinity;
-        for (const r of liveResults) {
-          const urlBoundUntil =
-            r.value.fetchedAt + expiresInSecondsOf(r.value.data) * 1_000;
-          sourceBoundUntil = Math.min(sourceBoundUntil, urlBoundUntil, r.value.cacheExpiresAt);
+        let sourceBoundUntilAt = Infinity;
+        for (const r of liveByName.values()) {
+          sourceBoundUntilAt = Math.min(sourceBoundUntilAt, r.value.cacheExpiresAt);
         }
-        // A partial set is body-cached only until its failed sources
-        // would be re-asked. A failed source with no failure entry
-        // cannot be bounded that way, so the set is not body-cached;
-        // with no failed source, the span is the partial-body window,
-        // never the sources' full remaining lifetime.
-        let partialBoundUntil = null;
-        if (!complete) {
-          // An expiry-dropped source counts as failed here and
-          // normally has no failure entry, so such a partial set is not
-          // body-cached.
-          const failedNames = [
-            ...namedResults()
-              .filter(([, r]) => r?.status === 'rejected')
-              .map(([name]) => name),
-            ...droppedExpiredNames,
-          ];
-          if (failedNames.length === 0) {
-            partialBoundUntil = partialBodyCacheMs > 0 ? now + partialBodyCacheMs : null;
-          } else if (failedNames.every((name) => failures.has(cacheKey(name, id)))) {
-            // Capped at the partial-body span.
-            partialBoundUntil = Math.min(
-              ...failedNames.map((name) => failures.get(cacheKey(name, id)).until),
-              now + partialBodyCacheMs
-            );
-          }
+        // The body is held no longer than its premises are
+        // believed: with a failed source — a partial set, or a
+        // complete set one side of which answered 404 or was
+        // refused beside a whole replacement — only until that
+        // source would be re-asked, so the failure window and
+        // the body deadline lapse together. A failed source
+        // with no failure entry cannot be bounded, so no body
+        // cache. A partial set with none failed takes the
+        // plain failure window, never full remaining lifetime;
+        // only a complete set with nothing failed is held for
+        // the sources' span.
+        // An expiry-dropped source counts as failed.
+        const failedNames = [
+          ...entries
+            .filter(([, r]) => r?.status === 'rejected')
+            .map(([name]) => name),
+          ...droppedExpiredNames,
+        ];
+        let failureBoundUntilAt = null;
+        if (failedNames.length === 0) {
+          failureBoundUntilAt = complete
+            ? Infinity
+            : now + partialBodyNoFailureMs;
+        } else if (failedNames.every((name) => failures.has(cacheKey(name, id)))) {
+          // No shorter cap: inside a gone/restricted window a
+          // re-run would only replay the failure.
+          failureBoundUntilAt = Math.min(
+            ...failedNames.map((name) => failures.get(cacheKey(name, id)).untilAt)
+          );
         }
-        const bodyDeadline =
-          bodyCacheTtlMs > 0 && (complete || partialBoundUntil !== null)
-            ? Math.min(
-                sourceBoundUntil,
-                now + bodyCacheTtlMs,
-                complete ? Infinity : partialBoundUntil
-              )
+        const bodyDeadlineAt =
+          failureBoundUntilAt !== null
+            ? Math.min(sourceBoundUntilAt, failureBoundUntilAt)
             : null;
-        // A deadline already past at build time (an aged source
-        // bound, a failure window that lapsed during the round)
-        // stores nothing: it normalizes to null, and no partial
-        // token is issued for a body that will not be stored.
-        const bodyCacheUntil =
-          bodyDeadline !== null && bodyDeadline > now ? bodyDeadline : null;
+        // A past deadline normalizes to null; no token issued.
+        const bodyCacheUntilAt =
+          bodyDeadlineAt !== null && bodyDeadlineAt > now ? bodyDeadlineAt : null;
         const result = {
           payload,
           cached: allCached,
           complete,
-          bodyCacheUntil,
+          bodyCacheUntilAt,
           roundSeq: ++nextRoundSeq,
         };
-        // The partial token is issued on first read, not at
-        // build time: app.js reads it only inside its store,
-        // after every guard has passed, so a partial body that
-        // is never stored (over budget, superseded, deadline
-        // passed) creates and touches no generation record and
-        // evicts no other video's. The record and bump
-        // sequence as of build time are captured now, so a
-        // background deletion landing between build and store
-        // still makes the token stale instead of being adopted
-        // by it (see issuePartialToken). Coalesced subscribers
-        // share this object, so the token is issued once.
+        // Token issues on first read (app.js store, after its
+        // guards), so an unstored body touches no generation
+        // record. Build-time record/sequence are captured so a
+        // deletion landing before store still stales it.
+        // Subscribers share this object: issued once.
         const generationAtBuild = failureDeletionGenerations.get(id) ?? null;
         const bumpSeqAtBuild = failureDeletionBumpSeq;
         let partialToken;
@@ -1128,7 +1001,7 @@ function createStreamService({
             if (!partialTokenIssued) {
               partialTokenIssued = true;
               partialToken =
-                !complete && bodyCacheUntil !== null
+                !complete && bodyCacheUntilAt !== null
                   ? issuePartialToken(id, generationAtBuild, bumpSeqAtBuild)
                   : null;
             }
@@ -1143,7 +1016,7 @@ function createStreamService({
     } catch (e) {
       recordFailures();
       stripRecordedSessions();
-      cooldownExempt.delete(round); // this round is done; the window itself remains
+      cooldownExempt.delete(round);
       if (e.cached === undefined && !isAbortError(e)) {
         e.cached = allCached;
       }
@@ -1153,12 +1026,11 @@ function createStreamService({
 
   return {
     getStreams,
-    // Token currency is record identity: a background-deletion
-    // bump for this video, or eviction of its record, ends it.
-    // Deletions for other videos do not invalidate it.
+    // Currency is record identity; other videos' deletions do
+    // not invalidate it.
     isPartialCacheCurrent: (token) => {
       if (failureDeletionGenerations.get(token.id) !== token.record) return false;
-      // Touch on hits too, so a served body keeps its record.
+      // Touch on hits, so a served body keeps its record.
       touchGeneration(token.id, token.record);
       return true;
     },

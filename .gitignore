@@ -1,6 +1,5 @@
 node_modules/
-*.tgz
-.env*
 *.log
 .DS_Store
 Thumbs.db
+.env*
