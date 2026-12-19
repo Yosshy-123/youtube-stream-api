@@ -103,7 +103,7 @@ The checks required for merging are the following three. These are made required
 
 Other branch protection settings (requiring branches to be up to date, the number of approvals, prohibiting force pushes and deletion, and so on) are also settings outside the repository and are not guaranteed by this document. When changing the settings, update this section as well.
 
-Dependabot monitors only GitHub Actions updates, weekly (there are no npm dependencies). `.github/dependabot.yml` is the source of truth for its configuration. It does not create a PR until 7 days after a new version is published (this delay is a Dependabot setting and is a separate concept from the cooldown on refusal; it does not apply to security updates, for which PRs are created without delay). At most 5 PRs are open at once.
+Dependabot monitors only GitHub Actions updates, weekly. `.github/dependabot.yml` is the source of truth for its configuration. It does not create a PR until 7 days after a new version is published (this delay is a Dependabot setting and is a separate concept from the cooldown on refusal; it does not apply to security updates, for which PRs are created without delay). At most 5 PRs are open at once.
 For version updates, codeql-action is grouped into one PR including majors, and other Actions have minor/patch grouped and majors as individual PRs. For security updates as well, codeql-action is grouped into one PR as an init/analyze pair, and other Actions are individual PRs.
 
 ### Automatic disabling of the weekly schedule
@@ -133,7 +133,7 @@ Merging Dependabot PRs by merge commit is recommended. With squash merge, the to
 
 ## Changing files and layout
 
-The English documentation (`README.md`, `API.md`, `CONTRIBUTING.md`, `docs/*.md`) is the authoritative version; the Japanese documentation (`README.ja.md`, `API.ja.md`, `CONTRIBUTING.ja.md`, `docs/ja/*.md`) is a translation of it. Documentation changes must update both in the same change, and if they disagree, the English text prevails.
+The English documentation (`README.md`, `CONTRIBUTING.md`, `docs/*.md`) is the authoritative version; the Japanese documentation (`README.ja.md`, `CONTRIBUTING.ja.md`, `docs/ja/*.md`) is a translation of it. Documentation changes must update both in the same change, and if they disagree, the English text prevails.
 
 - When adding, deleting, or renaming a module in `src/`, also update the module table in [Architecture](architecture.md#module-layout) (enforced by tests).
 - Put tests in `test/*.test.js` and shared helpers in `test-helpers/`. Symbolic links, `node_modules`, and `.gitmodules` are rejected by the tree check ([Scripts](#scripts)); `.mjs` and `.cjs` files are not syntax-checked, so do not add code with those extensions expecting it to be checked.

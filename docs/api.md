@@ -7,8 +7,8 @@ Given a video ID, this API returns the URLs of the adaptive streams it was able 
 | Item | Details |
 |---|---|
 | Base URL | Substitute your deployment's URL (for example, `http://localhost:8080`) |
-| Authentication | None (`Authorization` and other authentication headers are ignored. There is also no per-caller rate limiting) |
-| Protocol | HTTP/1.x (HTTP/2 and HTTP/3 are not supported) |
+| Authentication | None |
+| Protocol | HTTP/1.x |
 | Response format | JSON (`Content-Type: application/json; charset=utf-8`) |
 
 > **Warning — exposing it publicly**: there is no authentication and no per-caller rate limiting. Before exposing it publicly, read [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
@@ -91,7 +91,7 @@ The following is an excerpt. An actual response contains the formats that were f
 | Field | Type | Description |
 |---|---|---|
 | `id` | string | Video ID |
-| `title` | string \| null | Video title. Taken in route priority order (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER): among the routes still valid at assembly time, the first non-empty string is used unchanged (a missing, empty, or non-string value falls back to the next route; if all are missing, it is `null`. A whitespace-only string is also used unchanged). It is not truncated |
+| `title` | string \| null | Video title. Taken in route priority order (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER): among the routes still valid at assembly time, the first non-empty string is used unchanged (a missing, empty, or non-string value falls back to the next route; if all are missing, it is `null`. A whitespace-only string is also used unchanged) |
 | `duration` | number \| null | Length in seconds. Falls back in the same route priority order as `title`; the first value that reads as a finite number is used unchanged (negative values and fractions included. An empty or whitespace-only string, a value that does not read as a number, and a form that overflows to a non-finite value count as missing, so the next route's value is used instead. If all are missing, it is `null`) |
 | `expiresInSeconds` | number | How long the URLs remain valid, in seconds, as reported by upstream at fetch time. Always a number in a successful response. See below for details |
 | `streams` | object | Stream list (the two groups below) |
@@ -129,7 +129,7 @@ A **track-complete route** is a route that returns a set of formats including la
 | `size` | number \| null | File size (bytes) |
 | `url` | string | Stream URL (with an expiry) |
 
-There is no dedicated field indicating whether a format is HDR. If `codecs` is a 10-bit profile of vp09.02 or av01, it is likely to be HDR, but no color-space information is returned, so `codecs` alone cannot establish that it is HDR.
+A 10-bit profile in `codecs` (vp09.02 or av01) suggests the format is HDR.
 
 ### Audio fields (audio)
 
@@ -299,7 +299,7 @@ If anything could be fetched, even partially, the response is a 200 (except when
 - The upstream response cannot be read as JSON, or is JSON but not an object.
 - Upstream says the video is playable, but the response is for a different video than the one requested (if the playability status is not `OK`, the video ID is not checked and the playability outcome takes precedence. If the video ID is missing from the response or is `null`, it is not treated as a mismatch).
 - A refusal via upstream HTTP 403/429 that ultimately fails is returned as a 502 (if a `LOGIN_REQUIRED` refusal also occurred, see [Decision priority](#decision-priority) for which one wins).
-  - HTTP 403 and 429 are both refusals and are subject to cooldown counting and background session replacement. The short-interval session-replacement retry applies to new refusals (`LOGIN_REQUIRED` and upstream HTTP 403); upstream HTTP 429 is not retried. For the full retry conditions, see [Retry on refusal](architecture.md#retry-on-refusal). The `Retry-After` of an HTTP 429 is not read.
+  - HTTP 403 and 429 are both refusals and are subject to cooldown counting and background session replacement. The short-interval session-replacement retry applies to new refusals (`LOGIN_REQUIRED` and upstream HTTP 403); upstream HTTP 429 is not retried. For the full retry conditions, see [Retry on refusal](architecture.md#retry-on-refusal).
 - The following are also treated as a fetch failure for that route (equivalent to a 502).
   - Upstream said the video is playable but there is not a single usable format
   - `expiresInSeconds` is missing, has the wrong type, is less than 1 second, or uses an overflowing form
@@ -352,7 +352,7 @@ If anything could be fetched, even partially, the response is a 200 (except when
 
 - The available qualities vary by video; a quality the source does not have will not appear in `streams`.
 - Depending on the upstream response, only one of `video` / `audio` may be returned. If one group is missing, a completion fetch is attempted (see [Fetch routes](architecture.md#fetch-routes)), but if the group still cannot be completed, the result is returned as-is. That is not an error either, and the missing group is returned as an empty array (the key itself is not omitted). Callers should allow for either group being empty. A response in which both are empty is never returned; it is an error (see [Errors](#errors)).
-- Only entries from upstream's adaptive-format list are returned, grouped by MIME type; combined formats are not separately fetched or included.
+- Only entries from upstream's adaptive-format list are returned, grouped by MIME type.
 
 ## When fields are null
 
@@ -362,7 +362,7 @@ If anything could be fetched, even partially, the response is a 200 (except when
 
 ## Compatibility and retries
 
-- The only fields returned are those listed in this document. Upstream information such as subtitles, chapters, thumbnails, and color space is not returned. Request headers other than the ones the server acts on (`Accept-Encoding`, `Expect`, those concerning the presence of a body or connection reuse, etc.) are ignored. Upstream fetching uses no cookies and no PO token, only a visitor identifier (see [Fetching with a session](architecture.md#fetching-with-a-session)).
+- The fields returned are those listed in this document. Upstream fetching uses a visitor identifier (see [Fetching with a session](architecture.md#fetching-with-a-session)).
 - Unknown fields and unknown headers may be added to responses. Callers should ignore unknown fields and headers. Go by the status code for errors, not by the message wording (see [Errors](#errors)).
 - Because failures are cached for a short period (see [Caching and state](#caching-and-state)), retrying the same video immediately after a 403, 404, or 502 may return the same error while the failure cache is in effect (`X-Cache: HIT` is an indication. The failure cache is per route, and the next result changes if it has expired, been discarded or deleted, or was not recorded). Leave some time before retrying. A 404 is also returned when the video does not exist or cannot be played, so retrying does not necessarily resolve it.
 

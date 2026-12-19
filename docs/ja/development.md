@@ -105,7 +105,7 @@ Pull Requestのチェックが溜まらないようにし、リリース作成�
 
 ブランチ保護のその他の設定（最新化の必須、承認数、force push・削除の禁止など）もリポジトリ外の設定であり、この文書では保証しません。設定を変更した場合は、この節もあわせて更新してください。
 
-Dependabotは、GitHub Actionsの更新だけを週次で監視します（npmの依存パッケージはありません）。設定は `.github/dependabot.yml` にあります。新しいversionの公開から7日間はPRを作成しません（この遅延はDependabotの設定であり、拒否時のクールダウンとは別の概念です。セキュリティ更新には適用されず、遅延なくPRが作成されます）。開いているPRは最大5件までです。
+Dependabotは、GitHub Actionsの更新だけを週次で監視します。設定は `.github/dependabot.yml` にあります。新しいversionの公開から7日間はPRを作成しません（この遅延はDependabotの設定であり、拒否時のクールダウンとは別の概念です。セキュリティ更新には適用されず、遅延なくPRが作成されます）。開いているPRは最大5件までです。
 version更新では、codeql-actionはmajorを含めて1つのPRにまとめられ、その他のActionはminor/patchがまとめられて、majorは個別のPRになります。セキュリティ更新でも、codeql-actionはinit/analyzeのペアで1つのPRにまとめられ、その他のActionは個別のPRになります。
 
 ### 週次スケジュールの自動無効化
@@ -135,7 +135,7 @@ DependabotのPRは、merge commit方式でのマージを推奨します。squas
 
 ## ファイルと構成の変更手順
 
-英語ドキュメント（`README.md`、`API.md`、`CONTRIBUTING.md`、`docs/*.md`）が正本であり、日本語ドキュメント（`README.ja.md`、`API.ja.md`、`CONTRIBUTING.ja.md`、`docs/ja/*.md`）はその翻訳です。ドキュメントを変更する場合は、同じ変更で両方を更新してください。食い違う場合は英語が優先します。
+英語ドキュメント（`README.md`、`CONTRIBUTING.md`、`docs/*.md`）が正本であり、日本語ドキュメント（`README.ja.md`、`CONTRIBUTING.ja.md`、`docs/ja/*.md`）はその翻訳です。ドキュメントを変更する場合は、同じ変更で両方を更新してください。食い違う場合は英語が優先します。
 
 - `src/` にモジュールを追加・削除・改名する場合は、[アーキテクチャ](architecture.md#モジュール構成)のモジュール表も更新してください（テストで強制されます）。
 - テストは `test/*.test.js` に、共有ヘルパーは `test-helpers/` に置いてください。シンボリックリンク、`node_modules`、`.gitmodules` はツリー検査で拒否されます（[スクリプト一覧](#スクリプト一覧)）。`.mjs` と `.cjs` のファイルは構文チェックされないため、チェックされる前提で、その拡張子のコードを追加しないでください。

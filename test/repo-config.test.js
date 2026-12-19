@@ -427,8 +427,6 @@ test('documentation links and anchors resolve', () => {
   const docFiles = [
     'README.md',
     'README.ja.md',
-    'API.md',
-    'API.ja.md',
     'CONTRIBUTING.md',
     'CONTRIBUTING.ja.md',
     ...fs

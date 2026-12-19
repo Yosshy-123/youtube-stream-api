@@ -28,9 +28,9 @@ Upstream responses are not returned as-is; only formats that pass validation are
 
 ## Connecting upstream
 
-- Upstream connections use HTTP/1.1 over HTTPS (HTTP/2 is not used).
-- The Innertube API key is a key for public Innertube clients, held in the code (`src/config.js`) and sent upstream in player requests. It is not a user secret and cannot be changed through an environment variable.
-- TLS certificate verification and hostname matching for upstream connections follow the Node.js / TLS defaults and are performed both for direct connections and via a proxy (CONNECT tunnel). This API has no setting to disable them (this does not apply if verification is weakened on the runtime side, such as through Node.js's own environment variables).
+- Upstream connections use HTTP/1.1 over HTTPS.
+- The Innertube API key is a key for public Innertube clients, held in the code (`src/config.js`) and sent upstream in player requests. It is not a user secret.
+- TLS certificate verification and hostname matching for upstream connections follow the Node.js / TLS defaults and are performed both for direct connections and via a proxy (CONNECT tunnel).
 
 ## Other notes
 

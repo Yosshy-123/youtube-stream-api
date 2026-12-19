@@ -26,11 +26,11 @@ Stop it with `SIGTERM` / `SIGINT`.
 
 > **Warning**: This API has no authentication and no per-caller rate limiting. If you expose it to the internet as-is, anyone can use it, and the increased upstream requests can lead to IP refusal (bot detection). This server does not proxy stream bytes: its own bandwidth is API JSON plus upstream player/homepage fetches, while callers download stream bytes directly from the returned URLs.
 
-When exposing it publicly, add authentication, rate limiting, access restrictions (such as an IP allowlist), or a combination of these, using a reverse proxy or similar. Restrict methods and paths at the reverse proxy as well. There is also no limit on the number of inbound connections or on the wait queue for upstream fetches, so limit connections and rate at the reverse proxy or similar too. The server listens on all interfaces and does not read `X-Forwarded-For` or similar headers, so even with a restricted proxy in front, it can be bypassed if the port can be reached directly. Block direct access.
+When exposing it publicly, add authentication, rate limiting, access restrictions (such as an IP allowlist), or a combination of these, using a reverse proxy or similar. Restrict methods and paths at the reverse proxy as well. There is also no limit on the number of inbound connections or on the wait queue for upstream fetches, so limit connections and rate at the reverse proxy or similar too. The server listens on all interfaces, so even with a restricted proxy in front, it can be bypassed if the port can be reached directly. Block direct access.
 
 Also note the following.
 
-- The server listens on all interfaces over plaintext HTTP/1.x (HTTP/2 and HTTP/3 are not supported). If TLS termination is needed, do it at a reverse proxy or similar.
+- The server listens on all interfaces over plaintext HTTP/1.x. If TLS termination is needed, do it at a reverse proxy or similar.
 - Download the returned stream URLs from the same egress as at fetch time (see [URL expiry and where to use URLs](api.md#url-expiry-and-where-to-use-urls)).
 - Proxy authentication has its own caveats (see [Proxy authentication](security.md#proxy-authentication)).
 
@@ -42,7 +42,7 @@ For limits on how much is retained and the eviction mechanism, see [State and li
 
 ## Monitoring
 
-There is no health-check endpoint, no metrics, and no request logging. The normal logs cover only successful startup, listen failure, and server errors after listening has started; video IDs and sessions are not logged.
+The normal logs cover only successful startup, listen failure, and server errors after listening has started; video IDs and sessions are not logged.
 
 Monitor it with a combination of the following.
 

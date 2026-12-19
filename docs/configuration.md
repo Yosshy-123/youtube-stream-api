@@ -2,7 +2,7 @@
 
 [Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/configuration.md)
 
-This API is configured entirely through environment variables, and only the three variables in the table below are read. There is no configuration file. Node.js's own environment variables take effect as part of the runtime environment, but they are not settings of this API. Values are read at startup, so changing them requires a restart. Values are read exactly as written; leading and trailing whitespace is not stripped (for `HTTPS_PROXY`, everything after the authority is ignored, so whitespace there is not checked). An unset variable and an empty string both mean the default value (the default for `HTTPS_PROXY` is "no proxy"). There is no setting for the listen host; the server listens on all interfaces (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
+This API is configured entirely through environment variables, and only the three variables in the table below are read. Node.js's own environment variables take effect as part of the runtime environment, but they are not settings of this API. Values are read at startup, so changing them requires a restart. Values are read exactly as written; leading and trailing whitespace is not stripped (for `HTTPS_PROXY`, everything after the authority is ignored, so whitespace there is not checked). An unset variable and an empty string both mean the default value (the default for `HTTPS_PROXY` is "no proxy"). The server listens on all interfaces (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
 
 ```bash
 PORT=18080 CACHE_TTL_MS=3600000 node server.js
@@ -25,7 +25,7 @@ HTTPS_PROXY=http://user:pass@proxy.example.com:3128 node server.js
 
 ### CACHE_TTL_MS
 
-- It can be written in ordinary numeric form (including a sign, a decimal point, exponent notation, and leading zeros), but **a value below 1 (0, a negative value, `0.5`, and so on) causes an error at startup**. A form that does not read as a number (`Infinity`, hexadecimal (`0x10`), and so on), or one that overflows to a non-finite value, also causes an error at startup. A decimal value of 1 or more (`1.5`, and so on) is valid. The cache cannot be disabled.
+- It can be written in ordinary numeric form (including a sign, a decimal point, exponent notation, and leading zeros), but **a value below 1 (0, a negative value, `0.5`, and so on) causes an error at startup**. A form that does not read as a number (`Infinity`, hexadecimal (`0x10`), and so on), or one that overflows to a non-finite value, also causes an error at startup. A decimal value of 1 or more (`1.5`, and so on) is valid.
 - There is no upper bound.
 - The actual retention period is counted from the fetch time, and if the URL validity period reported by upstream (`expiresInSeconds`) is shorter than this, it is capped at that. A cache hit does not extend the expiry. The failure-cache period is not affected by this setting (see [Caching and state](api.md#caching-and-state)).
 - The body cache's expiry (for the shaped response body) is likewise capped at the fetch-result cache's remaining period (see [How cache expiries are decided](state-and-limits.md#how-cache-expiries-are-decided) for how it is worked out).

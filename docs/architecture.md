@@ -39,20 +39,20 @@ A request is processed in this order: body-cache lookup; joining any in-progress
 
 ## Upstream connections and state
 
-There are two kinds of upstream connection: player fetches and session fetches (the YouTube homepage), both HTTP/1.1 over HTTPS (HTTP/2 is not used). Redirects are not followed. A 3xx on a player fetch is a fetch failure for that route, and a 3xx on a session fetch is a session-fetch failure. A 101 response is also a failure.
+There are two kinds of upstream connection: player fetches and session fetches (the YouTube homepage), both HTTP/1.1 over HTTPS. Redirects are not followed. A 3xx on a player fetch is a fetch failure for that route, and a 3xx on a session fetch is a session-fetch failure. A 101 response is also a failure.
 When `HTTPS_PROXY` is set, connections to YouTube (player fetches and session fetches) go through a CONNECT tunnel to the proxy.
 The combined CONNECT/TLS deadline, and the shorter request-side deadline that can cut it off, are listed in [State and limits](state-and-limits.md).
 If the final response to CONNECT is non-2xx, or is 101, that socket is not reused and the connection fails (a 1xx other than 101 is an interim response and does not by itself cause failure). The CONNECT response headers have a cumulative limit including interim responses, and a response with a malformed status line also fails the connection.
 Upstream response headers (for both player fetches and session fetches) also have a limit; a response exceeding it is a fetch failure for that route in a player fetch, and a session-fetch failure in a session fetch.
 Decoding of the upstream `Content-Encoding` supports a single gzip only. No header and `identity` are read as-is; `br`, `deflate`, `x-gzip`, multi-stage encodings, unknown encodings, and an empty value (including whitespace only) are unsupported (the case of the encoding name and surrounding whitespace do not matter). An unsupported encoding makes a player fetch a fetch failure for that route, and a session fetch a session-fetch failure (because the player fetch is then attempted with a substitute session or with no session, it does not by itself become a route fetch failure). The encoding is checked only for a 200 response; for a non-200 response it is not checked, and handling by status takes priority.
 Response body limits are as follows: a player response is capped at the limit both raw and after decoding, with a further limit on the total decoded bytes during fetching (a fetch exceeding the total fails); the homepage is capped at the scan limit both raw and after decoding ([Fetching with a session](#fetching-with-a-session)). See [State and limits](state-and-limits.md) for the numbers.
-The bodies of non-200 upstream responses (excluding 101) for player fetches and session fetches are drained in the background for socket reuse. Draining has a limit; a connection exceeding it is discarded and not reused. The fetch's failure is settled without waiting for the drain. The only upstream response header read is `Content-Encoding`; the `Retry-After` of an HTTP 429 is not read either.
+The bodies of non-200 upstream responses (excluding 101) for player fetches and session fetches are drained in the background for socket reuse. Draining has a limit; a connection exceeding it is discarded and not reused. The fetch's failure is settled without waiting for the drain. The only upstream response header read is `Content-Encoding`.
 Stream URLs themselves are not fetched by the server; they are only validated and returned to the caller.
 
 Player fetches and session fetches share one keep-alive HTTPS agent. There is a limit on the number of sockets; see [State and limits](state-and-limits.md) for the idle-socket retention time and the delay before TCP keep-alive probing starts.
 
 All state is held in memory in a single process. [State and limits](state-and-limits.md) is the source of truth for the main state and its limits and eviction methods (its inventory covers the main state, not every piece of internal state).
-There is no DB, file persistence, request log, metrics, or health-check endpoint. For the operational impact, see [State and scaling](deployment.md#state-and-scaling); for logs and monitoring, see [Monitoring](deployment.md#monitoring).
+For the operational impact, see [State and scaling](deployment.md#state-and-scaling); for logs and monitoring, see [Monitoring](deployment.md#monitoring).
 
 ### Upstream requests
 
@@ -64,8 +64,7 @@ contains the client context from `src/clients.js`, the requested `videoId`,
 and the fixed fields `racyCheckOk: true` and `contentCheckOk: true`; this
 code does not evaluate the effect of those two flags. Headers carry the
 client user agent, client name and version, `Accept-Encoding: gzip`, and,
-when a session is present, `X-Goog-Visitor-Id`. No cookies and no PO token
-are sent.
+when a session is present, `X-Goog-Visitor-Id`.
 
 Session fetches are `GET /` on the same fixed hostname, with a fixed browser
 user agent, `Accept-Language: en-US,en;q=0.9`, and
@@ -129,7 +128,7 @@ A visitor session is just a visitor identifier. The identifier is attached only 
 
 ### Retry on refusal
 
-Only when no adaptive route responded is the session of a main route that newly refused replaced and the fetch retried. HTTP 429, however, is not retried (`Retry-After` is not read). Replacement sometimes restores fetching. A refusal that is only a failure-cache hit is not retried (the response comes from that record).
+Only when no adaptive route responded is the session of a main route that newly refused replaced and the fetch retried. HTTP 429, however, is not retried. Replacement sometimes restores fetching. A refusal that is only a failure-cache hit is not retried (the response comes from that record).
 
 - If another request has already replaced the session, the retry uses that replacement session, and an unrelated slot's session is not used. If the replacement destination is not in the history or has disappeared from the pool, there is no retry.
 - At most 2 retries, spaced by backoff plus jitter (for the numbers, see [State and limits](state-and-limits.md); the spacing avoids adding pressure on upstream during a refusal).
@@ -242,7 +241,7 @@ The fetch-result cache, failure cache, and body cache are all evicted by LRU, an
 #### Failure cache budget
 
 - There is a byte budget separate from the count limit, and entries are evicted oldest first so that the total counted size fits within the budget.
-- An entry's counted size is the sum of the string lengths of the key (route name and video ID), the error message (including the full reason), and the restriction kind. Length is the number of UTF-16 code units, as with the fetch-result cache, and there is no guarantee that actual retained memory matches the budget. The reason is not truncated.
+- An entry's counted size is the sum of the string lengths of the key (route name and video ID), the error message (including the full reason), and the restriction kind. Length is the number of UTF-16 code units, as with the fetch-result cache, and there is no guarantee that actual retained memory matches the budget.
 - A single entry whose counted size is larger than the entire budget is not retained, and that insertion neither evicts other entries nor deletes an existing entry with the same key.
 - The budget figure in [State and limits](state-and-limits.md), and the choice not to store a single entry larger than the entire budget, are design choices.
 

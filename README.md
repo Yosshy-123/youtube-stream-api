@@ -15,8 +15,7 @@ video-only and audio-only formats, grouped and sorted, in a single JSON
 response. Start with the [documentation index](docs/README.md)
 or jump straight to the [API reference](docs/api.md).
 
-> This project is run from source. It is not published to npm and is not an
-> importable library.
+> This project is run from source.
 
 ## Features
 
@@ -129,7 +128,7 @@ default-track audio entry, so its first audio entry is trackless audio.
 
 ## Benchmarks
 
-Measured with the v1.6.0 code against a locally running server
+Measured against a locally running server
 (`127.0.0.1`), timed on the client until the full response body had been
 received, with gzip accepted. "Cold" means the video had not been fetched
 before; it does not mean a freshly started process or a cold visitor
@@ -158,22 +157,20 @@ The full documentation index and reading order are in
 [API reference](docs/api.md), [configuration](docs/configuration.md), and
 [deployment and operations](docs/deployment.md).
 
-The English documentation (`README.md`, `API.md`, `CONTRIBUTING.md`,
+The English documentation (`README.md`, `CONTRIBUTING.md`,
 `docs/*.md`) is the authoritative version. The Japanese documentation
-([README.ja.md](README.ja.md), [API.ja.md](API.ja.md),
+([README.ja.md](README.ja.md),
 [CONTRIBUTING.ja.md](CONTRIBUTING.ja.md), [docs/ja/](docs/ja/README.md)) is
 a translation of it; if the two disagree, the English text prevails. To
 contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Limitations
 
-- Only adaptive (separate video-only and audio-only) formats are returned;
-  combined formats, subtitles, chapters, thumbnails, and color-space
-  information are not returned.
+- Only adaptive (separate video-only and audio-only) formats are returned.
 - Fetching uses a fixed locale (`hl=en` / `gl=US`), so titles and audio
   track display names come from that locale.
-- There is no authentication, per-caller rate limiting, health-check
-  endpoint, or metrics. Add those in front of it if you expose it publicly.
+- There is no authentication or per-caller rate limiting. Add those in
+  front of it if you expose it publicly.
 - Age-restricted videos cannot be fetched, and upstream changes can break
   a fetch route. Partial results and the error contract are documented in
   the [API reference](docs/api.md).
