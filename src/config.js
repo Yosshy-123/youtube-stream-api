@@ -19,7 +19,9 @@ const parsePort = (raw) => {
 
 // Validated when the agent is created at startup (agent.js): a
 // malformed value fails there, not silently into direct
-// connections. Uppercase name only; lowercase is ignored.
+// connections. Only the uppercase name is read; where the
+// environment itself folds case (Windows), a lowercase
+// spelling sets that same variable before this code runs.
 const httpsProxy = process.env.HTTPS_PROXY || null;
 
 const CACHE_TTL_DEFAULT_MS = 7_200_000;

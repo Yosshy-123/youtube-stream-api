@@ -21,7 +21,6 @@ const loadConfig = (env = {}) =>
       PORT: undefined,
       CACHE_TTL_MS: undefined,
       HTTPS_PROXY: undefined,
-      https_proxy: undefined,
       ...env,
     },
     () => {
@@ -74,13 +73,21 @@ test('valid CACHE_TTL_MS / PORT are honored, with no TTL ceiling', async () => {
 });
 
 test('HTTPS_PROXY is read from the uppercase variable only', async () => {
-  const c = await loadConfig({
-    HTTPS_PROXY: 'http://proxy.example:3128',
-    https_proxy: 'http://lower.example:3128',
-  });
+  const c = await loadConfig({ HTTPS_PROXY: 'http://proxy.example:3128' });
   assert.equal(c.httpsProxy, 'http://proxy.example:3128');
-  const lowerOnly = await loadConfig({ https_proxy: 'http://lower.example:3128' });
-  assert.equal(lowerOnly.httpsProxy, null);
+  // Windows environment names are case-insensitive, so the
+  // lowercase spelling is the same variable there and cannot
+  // be stated separately; the ignored-lowercase half of the
+  // contract only exists where the names are distinct.
+  if (process.platform !== 'win32') {
+    const both = await loadConfig({
+      HTTPS_PROXY: 'http://proxy.example:3128',
+      https_proxy: 'http://lower.example:3128',
+    });
+    assert.equal(both.httpsProxy, 'http://proxy.example:3128');
+    const lowerOnly = await loadConfig({ https_proxy: 'http://lower.example:3128' });
+    assert.equal(lowerOnly.httpsProxy, null);
+  }
   // The value is read exactly as spelled; judging it is the
   // agent's startup validation (agent tests), not config's.
   assert.equal(
