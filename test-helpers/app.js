@@ -1,16 +1,20 @@
 'use strict';
 // Shared harness for the app tests.
 
-// A minimal response double: it records the status, headers
+const { createHandler } = require('../src/app');
+
+// A minimal response stub: it records the status, headers
 // and body the handler sends. Its on() records nothing, so
 // disconnect behavior is judged with EventEmitter or real-HTTP
-// responses in their own tests, never through this mock.
-function mockRes() {
+// responses in their own tests, never through this stub.
+function stubRes() {
   return {
     code: null,
     headers: null,
     body: null,
     writableEnded: false,
+    destroyed: false,
+    shouldKeepAlive: true,
     on() {},
     writeHead(code, headers) {
       this.code = code;
@@ -18,30 +22,91 @@ function mockRes() {
     },
     end(body) {
       this.body = body;
+      this.writableEnded = true;
+    },
+    destroy() {
+      this.destroyed = true;
     },
   };
 }
 
-// Complete-payload mocks mint the service's absolute body-cache
-// deadline and round sequence; partial mocks add a partialToken
-// of their own (or a null deadline, which stores nothing).
-let nextMockRoundSeq = 0;
-const bodyCacheFields = (spanMs = 60_000) => ({
-  bodyCacheUntil: Date.now() + spanMs,
-  roundSeq: ++nextMockRoundSeq,
+// Handler with the production body-cache bounds stated, as
+// server.js states them; a test exercising a bound overrides
+// just that bound.
+const makeHandler = (service, bounds = {}) =>
+  createHandler(service, {
+    bodyCacheMaxEntries: 1_024,
+    bodyCacheMaxBytes: 64 * 1_024 * 1_024,
+    ...bounds,
+  });
+
+// One service result in the complete shape service.js
+// returns: every field present, a fresh round sequence per
+// call (as each real round carries its own), no body-cache
+// deadline and no partial token unless the test states them.
+// A stated roundSeq in fields is kept as stated.
+let nextStubRoundSeq = 0;
+const serviceResult = (fields = {}) => ({
+  payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } },
+  cached: false,
+  complete: false,
+  bodyCacheUntilAt: null,
+  roundSeq: ++nextStubRoundSeq,
+  partialToken: null,
+  ...fields,
 });
 
-const payloadService = {
-  // The body-cache fields are minted inside getStreams, per
-  // call: a deadline fixed at module load would expire under
-  // a long test run and quietly change what later calls store.
-  getStreams: async () => ({
-    payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } },
-    cached: false,
-    complete: true,
-    ...bodyCacheFields(),
-  }),
-  isPartialCacheCurrent: () => false,
+// The absolute body-cache deadline a complete (or partial)
+// result carries, minted per call: a deadline fixed at module
+// load would expire under a long test run and quietly change
+// what later calls store.
+const bodyCacheFields = (spanMs = 60_000) => ({
+  bodyCacheUntilAt: Date.now() + spanMs,
+});
+
+// A service stub in the complete shape app.js consumes. The
+// partial token is current by default, as a token the real
+// service just issued is; a test exercising invalidation
+// states its own judgment.
+const stubService = (getStreams, isPartialCacheCurrent = () => true) => ({
+  getStreams,
+  isPartialCacheCurrent,
+});
+
+const payloadService = stubService(async () =>
+  serviceResult({ complete: true, ...bodyCacheFields() })
+);
+
+// A payload large enough to gzip, and a service returning it
+// uncached and incomplete unless the test states otherwise.
+// Fields are stated once by the caller, so a deadline among
+// them is fixed at that moment; the round sequence is still
+// minted per call unless fields state one.
+const bigPayload = () => ({ id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) });
+const bigPayloadService = (fields = {}) =>
+  stubService(async () => serviceResult({ payload: bigPayload(), ...fields }));
+
+// One handler call with the ordinary request spelled once: a
+// GET of the usual video id, no headers, a fresh stubRes. The
+// request carries on(), as a real request does: the handler
+// subscribes to its error event when a body is declared. A
+// test states only what it varies, and gets the response back.
+const callHandler = async (
+  handle,
+  { method = 'GET', url = '/api/stream?id=ABCDEFGHIJK', headers = {}, res = stubRes() } = {}
+) => {
+  await handle({ method, url, headers, on() {} }, res);
+  return res;
 };
 
-module.exports = { mockRes, bodyCacheFields, payloadService };
+module.exports = {
+  stubRes,
+  serviceResult,
+  bodyCacheFields,
+  stubService,
+  payloadService,
+  bigPayload,
+  bigPayloadService,
+  makeHandler,
+  callHandler,
+};

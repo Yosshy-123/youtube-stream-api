@@ -4,7 +4,8 @@
 
 const http = require('node:http');
 const net = require('node:net');
-const { listen } = require('./common');
+const { EventEmitter } = require('node:events');
+const { listen, realSetTimeout, realClearTimeout } = require('./common');
 
 function rawProxy(t, respond) {
   const state = { connections: 0, requests: 0 };
@@ -61,24 +62,37 @@ async function refusingProxy(t, onConnect) {
 // One createConnection, bounded: a CONNECT that never settles
 // resolves with a timeout error instead of hanging the test,
 // and a socket arriving after the timeout is destroyed, not
-// leaked into the agent.
+// leaked into the agent. The harness bound (30s, on the real
+// timers, so a mocked clock cannot move it) sits well past
+// the 10s timeout stated to the agent: the agent's own
+// deadline is what a silent CONNECT is judged by, never a
+// race between two same-length timers.
 const connectOnce = (agent) =>
   new Promise((resolve) => {
     let settled = false;
-    const timer = setTimeout(() => {
+    const timer = realSetTimeout(() => {
       if (settled) return;
       settled = true;
       resolve({ e: new Error('connectOnce timed out'), s: undefined });
-    }, 10_000);
+    }, 30_000);
     agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e, s) => {
       if (settled) {
         s?.destroy();
         return;
       }
       settled = true;
-      clearTimeout(timer);
+      realClearTimeout(timer);
       resolve({ e, s });
     });
   });
 
-module.exports = { rawProxy, refusingProxy, connectOnce };
+// A TLS socket stub: an emitter whose destroy() is counted,
+// for tests that replace tls.connect and script its answer.
+const stubTlsSocket = () => {
+  const socket = new EventEmitter();
+  socket.destroyCalls = 0;
+  socket.destroy = () => socket.destroyCalls++;
+  return socket;
+};
+
+module.exports = { rawProxy, refusingProxy, connectOnce, stubTlsSocket };

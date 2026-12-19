@@ -1,88 +1,52 @@
 'use strict';
-// Minimal in-memory TTL cache, least-recently-used (a Map
-// keeps insertion order; a get re-inserts as newest).
+// In-memory TTL cache, least-recently-used (Map insertion
+// order). Bounded by entry count and an estimated-size budget;
+// the budget bounds the estimate below, not retained heap. An
+// entry estimated over the whole budget is not stored — as in
+// the failure and body caches, it evicts nothing, not even a
+// standing entry for its own key — but set() still reports
+// its would-be expiry.
 //
-// Bounded by entry count and by an estimated byte budget: the
-// count alone cannot bound memory when one entry dwarfs a
-// normal one. The budget bounds the estimate below, not
-// actual retained heap. An entry estimated over the whole
-// budget is not stored and evicts nothing; set() still reports
-// its would-be expiry. An entry estimated at Infinity (past
-// the walk's node cap) is never stored, whatever the budget:
-// charging it would poison the byte total.
+// Eviction runs only in set(), when an insert leaves the cache
+// over a bound: expired entries sweep first (gated by the
+// earliest stored expiry, so a full cache of live entries is
+// not re-scanned per insert), then coldest live entries go
+// until both bounds hold. Nothing sweeps on a timer.
 //
-// Eviction runs only inside set(), when an insert leaves the
-// cache over a bound: expired entries sweep first, then the
-// coldest live entries go until both bounds hold. The sweep is
-// gated by the earliest stored expiry (a watermark), so a full
-// cache of live entries does not re-scan every entry on every
-// insert. A get expires only its own entry; nothing sweeps on
-// a timer.
-//
-// A per-entry TTL can only shorten the cache-wide TTL. An
-// explicit store time ages the entry from that moment. Bounds
+// A per-entry TTL can only shorten the cache-wide TTL. Bounds
 // and per-entry values are the caller's validated numbers.
 
-// Retained-size estimate: strings at two bytes per code unit
-// (the UTF-16 worst case) plus fixed allowances per string,
-// array, object and field. It is an estimate, not a heap
-// guarantee: internal storage the walk cannot see (a Map's,
-// Set's or Buffer's backing store, say) is charged only as a
-// plain object. The walk is iterative and node-capped; past
-// the cap the value is charged Infinity (over-budget).
-// Shared references are charged per occurrence, and a cycle
-// walks until the cap, so both over-count toward Infinity.
-// Only a property-value read is guarded below: key, length or
-// iterator access, including Proxy traps, can throw to the caller.
-const ESTIMATE_NODE_CAP = 100_000;
+// Size estimate: total length of every string in the value,
+// keys included, in UTF-16 code units (String.length), not
+// bytes. Stored values are player responses reduced to the
+// fields shaping needs, whose bulk is URL text. Containers
+// and scalars add nothing; shared references are charged per
+// occurrence. An estimate, not a heap guarantee.
 function estimateBytes(value) {
   let total = 0;
-  let nodes = 0;
   const stack = [value];
   while (stack.length > 0) {
     const v = stack.pop();
-    if (++nodes > ESTIMATE_NODE_CAP) return Infinity;
     if (typeof v === 'string') {
-      total += 40 + v.length * 2;
+      total += v.length;
     } else if (Array.isArray(v)) {
-      // Length judged against the remaining node budget before
-      // pushing, so one huge array is over-budget by length alone
-      // instead of growing the stack to hold every element.
-      if (v.length > ESTIMATE_NODE_CAP - nodes - stack.length) return Infinity;
-      // Header plus a slot per element: many near-empty objects
-      // retain far more than their field values suggest.
-      total += 64 + v.length * 16;
       for (const item of v) stack.push(item);
     } else if (v !== null && typeof v === 'object') {
-      total += 192;
-      const keys = Object.keys(v);
-      // Key count judged the same way before any value is read.
-      // Object.keys itself is unguarded: a Proxy trap can throw.
-      if (keys.length > ESTIMATE_NODE_CAP - nodes - stack.length) return Infinity;
-      for (const key of keys) {
-        total += 32 + key.length * 2;
-        try {
-          stack.push(v[key]);
-        } catch {
-          // A throwing value accessor charges a nominal amount; this
-          // read is the one guarded step in the walk.
-          total += 40;
-        }
+      for (const key of Object.keys(v)) {
+        total += key.length;
+        stack.push(v[key]);
       }
-    } else {
-      total += 16; // number, boolean, null, undefined
     }
   }
   return total;
 }
 
-function createTtlCache({ ttlMs, maxEntries, maxBytes = Infinity }) {
-  const entries = new Map(); // key -> { at, ttlMs, value, bytes }
+function createTtlCache({ ttlMs, maxEntries, maxBytes }) {
+  const entries = new Map(); // key -> { storedAt, ttlMs, value, bytes }
   let totalBytes = 0;
-  // Earliest entry expiry, gating the expired-entry sweep.
-  // Deletions and evictions never raise it, so a sweep can run
-  // early, never late.
-  let nextExpiry = Infinity;
+  // Earliest entry expiry. Deletions/evictions never raise it,
+  // so a sweep can run early, never late.
+  let nextExpiryAt = Infinity;
   const remove = (key) => {
     const hit = entries.get(key);
     if (hit) {
@@ -93,59 +57,51 @@ function createTtlCache({ ttlMs, maxEntries, maxBytes = Infinity }) {
   const lookup = (key) => {
     const hit = entries.get(key);
     if (!hit) return undefined;
-    if (Date.now() - hit.at >= hit.ttlMs) {
+    if (Date.now() - hit.storedAt >= hit.ttlMs) {
       remove(key);
       return undefined;
     }
-    entries.delete(key); // re-insert as the newest entry
+    entries.delete(key);
     entries.set(key, hit);
     return hit;
   };
   return {
-    // Live entries only, with store time and expiry (at + ttlMs).
     getEntry(key) {
       const hit = lookup(key);
-      return hit ? { value: hit.value, at: hit.at, expiresAt: hit.at + hit.ttlMs } : undefined;
+      return hit
+        ? { value: hit.value, storedAt: hit.storedAt, expiresAt: hit.storedAt + hit.ttlMs }
+        : undefined;
     },
-    // Stores the entry and reports its expiry. The report is the
-    // would-be expiry even when the entry is not retained
-    // (over-budget, or evicted by its own insert). A per-entry TTL
-    // above the cache-wide one is capped at it.
-    set(key, value, { ttlMs: entryTtlMs, at } = {}) {
-      const storedAt = at ?? Date.now();
-      const effectiveTtlMs = Math.min(ttlMs, entryTtlMs ?? ttlMs);
+    // Reports the would-be expiry even when the entry is not
+    // retained (over the whole budget, above).
+    set(key, value, { ttlMs: entryTtlMs, storedAt }) {
+      const effectiveTtlMs = Math.min(ttlMs, entryTtlMs);
       const bytes = estimateBytes(value);
-      // Over-budget (or estimated at Infinity, which no budget
-      // admits): not stored, evicts nothing -- a live
-      // predecessor under the same key remains until its own expiry.
-      if (Number.isFinite(bytes) && bytes <= maxBytes) {
-        remove(key); // re-insert as the newest entry
-        entries.set(key, { at: storedAt, ttlMs: effectiveTtlMs, value, bytes });
-        totalBytes += bytes;
-        if (storedAt + effectiveTtlMs < nextExpiry) {
-          nextExpiry = storedAt + effectiveTtlMs;
-        }
-        // Over a bound after this insert: sweep expired entries
-        // first (only once the earliest expiry has passed, then
-        // recompute the watermark), then evict coldest live
-        // entries until both hold.
-        if (entries.size > maxEntries || totalBytes > maxBytes) {
-          const now = Date.now();
-          if (now >= nextExpiry) {
-            nextExpiry = Infinity;
-            for (const [k, entry] of entries) {
-              if (now - entry.at >= entry.ttlMs) remove(k);
-              else if (entry.at + entry.ttlMs < nextExpiry) {
-                nextExpiry = entry.at + entry.ttlMs;
-              }
+      if (bytes > maxBytes) {
+        return { storedAt, expiresAt: storedAt + effectiveTtlMs };
+      }
+      remove(key);
+      entries.set(key, { storedAt, ttlMs: effectiveTtlMs, value, bytes });
+      totalBytes += bytes;
+      if (storedAt + effectiveTtlMs < nextExpiryAt) {
+        nextExpiryAt = storedAt + effectiveTtlMs;
+      }
+      if (entries.size > maxEntries || totalBytes > maxBytes) {
+        const now = Date.now();
+        if (now >= nextExpiryAt) {
+          nextExpiryAt = Infinity;
+          for (const [k, entry] of entries) {
+            if (now - entry.storedAt >= entry.ttlMs) remove(k);
+            else if (entry.storedAt + entry.ttlMs < nextExpiryAt) {
+              nextExpiryAt = entry.storedAt + entry.ttlMs;
             }
           }
-          while (entries.size > maxEntries || totalBytes > maxBytes) {
-            remove(entries.keys().next().value); // oldest first
-          }
+        }
+        while (entries.size > maxEntries || totalBytes > maxBytes) {
+          remove(entries.keys().next().value);
         }
       }
-      return { at: storedAt, expiresAt: storedAt + effectiveTtlMs };
+      return { storedAt, expiresAt: storedAt + effectiveTtlMs };
     },
     delete(key) {
       remove(key);

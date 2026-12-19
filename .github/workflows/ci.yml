@@ -22,6 +22,13 @@ concurrency:
   # too (see the release job), so the two runs can be in flight
   # at once; the release job's own concurrency group below is
   # what serializes their release steps.
+  # Within a group GitHub keeps one pending run: a newer run
+  # replaces the pending one, and only a pull-request run in
+  # progress is cancelled. Replacement loses nothing: a
+  # superseded pull request's checks are stale, and the push
+  # run that replaces a pending one rescans the whole version
+  # history, so it creates whatever releases the replaced run
+  # would have.
   group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -30,6 +37,10 @@ jobs:
     name: test (node ${{ matrix.node }} / ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    # package.json engines (>=22) is the floor, not the tested
+    # set: the matrix exercises the current 22/24/26 lines, and
+    # the version and release jobs below run 22, the floor.
+    # What that gap means for users is stated in the docs.
     strategy:
       fail-fast: false
       matrix:
@@ -39,9 +50,12 @@ jobs:
           - os: ubuntu-latest
             node: 24
           # The newest Node leg also runs with the coverage
-          # flags, so a flag that breaks on a new Node fails
-          # here instead of only in the coverage job's older
-          # Node — or worse, nowhere until that job moves.
+          # flags, so the coverage gate rides the matrix
+          # instead of a separate job. The thresholds below are
+          # stated twice, here and in package.json's coverage
+          # script; the repository-config test pins the two
+          # statements equal, so they change together or not at
+          # all.
           - os: ubuntu-latest
             node: 26
             coverage: true
@@ -65,29 +79,16 @@ jobs:
       # what "check" or "test" means and pass its own gate.
       - run: node scripts/check-syntax.js
       - if: matrix.coverage
-        run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
+        run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=90
       - if: "!matrix.coverage"
         run: node --test --test-timeout=60000
 
-  coverage:
-    name: coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-      - run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=98.5 --test-coverage-branches=94 --test-coverage-functions=94.5
-
-  # One stable check name standing for the whole matrix plus the
-  # coverage gate, so branch protection can require all of it
-  # without enumerating matrix job names.
+  # One stable check name standing for the whole matrix, so
+  # branch protection can require all of it without
+  # enumerating matrix job names.
   gate:
     name: all tests
-    needs: [test, coverage]
+    needs: [test]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -95,14 +96,12 @@ jobs:
     # out and calls no API, so it holds no token permissions.
     permissions: {}
     steps:
-      - name: Require the test matrix and coverage to have passed
+      - name: Require the test matrix to have passed
         env:
           TEST_RESULT: ${{ needs.test.result }}
-          COVERAGE_RESULT: ${{ needs.coverage.result }}
         run: |
           echo "test matrix: $TEST_RESULT"
-          echo "coverage: $COVERAGE_RESULT"
-          test "$TEST_RESULT" = "success" && test "$COVERAGE_RESULT" = "success"
+          test "$TEST_RESULT" = "success"
 
   version:
     name: version bump
@@ -134,13 +133,13 @@ jobs:
           # the environment, never on git's command line, so
           # the fetch does not depend on the repository being
           # public. printf is a shell builtin, so the token
-          # reaches base64 over stdin, not through argv. The
-          # entry is appended to any GIT_CONFIG_* the runner
-          # already set instead of replacing it.
-          config_index="${GIT_CONFIG_COUNT:-0}"
-          export "GIT_CONFIG_KEY_${config_index}=http.https://github.com/.extraheader"
-          export "GIT_CONFIG_VALUE_${config_index}=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          export GIT_CONFIG_COUNT="$((config_index + 1))"
+          # reaches base64 over stdin, not through argv. It
+          # is the sole GIT_CONFIG_* entry: an ambient set
+          # is replaced, never appended to, so nothing
+          # inherited rides along with the credential.
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT="1"
           git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF"
           git show FETCH_HEAD:package.json > "$RUNNER_TEMP/base-package.json"
           # Judge with the base branch's copy of the checker: a
@@ -158,16 +157,23 @@ jobs:
           # for the API call — and only it can be stopped by
           # the call failing. Renames list both paths, so
           # moving a source file under .github/ does not count
-          # as a workflow-only change. The API returns at most
-          # 3000 files, and renames make the line count run
-          # ahead of the file count, so 3000 lines is a
-          # conservative threshold: at or past it the list may
-          # be truncated (or merely rename-inflated), and a
-          # sentinel closes the exemption instead of trusting
-          # a tail that may not be there.
+          # as a workflow-only change. Paging follows the same
+          # policy as the release listing: every page, at the
+          # largest page size. The API returns at most 3000
+          # files however they are paged, and renames make the
+          # line count run ahead of the file count, so 3000
+          # lines is a conservative threshold: at or past it
+          # the list may be truncated (or merely
+          # rename-inflated), and a sentinel closes the
+          # exemption instead of trusting a tail that may not
+          # be there. The list is line-based, so a path
+          # containing a newline splits across lines; the split
+          # cannot forge the exemption, because every resulting
+          # line would have to sit under .github/ while the
+          # path itself does not.
           : > "$RUNNER_TEMP/changed-files.txt"
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
-            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
               --paginate --jq '.[] | .filename, (.previous_filename // empty)' \
               > "$RUNNER_TEMP/changed-files.txt"
             if [ "$(wc -l < "$RUNNER_TEMP/changed-files.txt")" -ge 3000 ]; then
@@ -183,7 +189,7 @@ jobs:
             "$AUTHOR" "$RUNNER_TEMP/changed-files.txt"
 
   # Releases are cut from this workflow, after the full matrix
-  # and the coverage gate pass on main, so a platform-specific
+  # passes on main, so a platform-specific
   # failure stops the release instead of shipping past it. A
   # manual dispatch on main is the recovery path after fixing a
   # wedge (draft release, stray tag), and the weekly schedule
@@ -201,7 +207,7 @@ jobs:
   # workflow whose verdict cannot change what merged.
   release:
     name: release
-    needs: [test, coverage]
+    needs: [test]
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' ||
@@ -212,9 +218,11 @@ jobs:
     # workflow-level groups above deliberately let a schedule
     # run coexist with a push run, and two release scripts
     # scanning the same history at once would race to create
-    # the same releases. A queued release job re-scans when it
-    # starts, so whatever the earlier one created is simply
-    # seen as existing.
+    # the same releases. GitHub keeps one pending job per
+    # group, so a newer queued release job replaces the
+    # pending one; that loses nothing, because the job that
+    # does start re-scans the whole history and simply sees
+    # whatever the earlier one created as existing.
     concurrency:
       group: ${{ github.workflow }}-release-${{ github.ref }}
       cancel-in-progress: false

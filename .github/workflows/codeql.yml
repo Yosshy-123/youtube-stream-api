@@ -18,7 +18,10 @@ permissions:
 concurrency:
   # The weekly schedule gets its own group, as in ci.yml:
   # sharing the push group would let it replace a pending
-  # push run's analysis.
+  # push run's analysis. Within a group a newer run replaces
+  # the pending one, and only a pull-request run in progress
+  # is cancelled; the replacing push run analyzes the newer
+  # tree, so no analysis of current code is lost.
   group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 

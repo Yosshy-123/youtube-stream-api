@@ -3,13 +3,19 @@
 
 const https = require('node:https');
 const net = require('node:net');
-const { listen } = require('./common');
-const { createSessionProvider } = require('../src/session');
+const { listen, sleep } = require('./common');
+const { createSessionProvider, fetchSession } = require('../src/session');
 
 const stubFetch = () => {
   let n = 0;
   return async () => ({ visitorId: `s${++n}` });
 };
+
+// A provider with the harness defaults stated once: no agent
+// (the stub fetch needs none), a 2-slot pool, a 60s session
+// age. A test states only what it varies.
+const makeProvider = (fetchImpl, { agent = null, poolSize = 2, maxAgeMs = 60_000 } = {}) =>
+  createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl });
 
 const flush = () => new Promise((r) => setImmediate(r));
 // Fill both slots of a 2-slot pool and hand back their sessions.
@@ -23,8 +29,8 @@ const fillBothSlots = async (provider) => {
   return [first, second];
 };
 
-// The real homepage fetch against a local stub socket: no
-// fetchImpl, so the production fetchSession runs unmodified,
+// The real homepage fetch against a local stub socket: the
+// production fetchSession runs unmodified,
 // with the agent's createConnection pointed at the stub.
 // respond(socket, firstChunk) answers the homepage request
 // however the test scripts it; the session the pool mints (or
@@ -49,7 +55,7 @@ async function homepageSession(t, respond, { keepAlive = false } = {}) {
     socket.on('error', () => {});
   };
   t.after(() => agent.destroy());
-  return createSessionProvider({ agent, poolSize: 1, maxAgeMs: 60_000 }).get();
+  return createSessionProvider({ agent, poolSize: 1, maxAgeMs: 60_000, fetchImpl: fetchSession }).get();
 }
 
 // A plain 200 homepage with the given body (and extra raw
@@ -69,7 +75,7 @@ const homepageChunks = (t, parts, delayMs = 2) =>
     for (let i = 0; i < parts.length; i++) {
       socket.write(`${Buffer.byteLength(parts[i]).toString(16)}\r\n${parts[i]}\r\n`);
       if (i + 1 < parts.length) {
-        await new Promise((r) => setTimeout(r, delayMs));
+        await sleep(delayMs);
       }
     }
     socket.end('0\r\n\r\n');
@@ -77,6 +83,7 @@ const homepageChunks = (t, parts, delayMs = 2) =>
 
 module.exports = {
   stubFetch,
+  makeProvider,
   flush,
   fillBothSlots,
   homepageSession,

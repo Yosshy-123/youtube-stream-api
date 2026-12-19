@@ -1,11 +1,10 @@
 'use strict';
 // Content-Encoding decoding tests: only a lone gzip is decoded,
 // a missing header or identity passes through, and anything else
-// (another coding, several codings, parameters, an empty or
-// non-string value) is a decode failure before any byte is
-// consumed. The gunzipped output is byte-capped, including a
-// chunk straddling the cap, and a cap that is not a finite
-// positive number throws before any byte is consumed.
+// (another coding, several codings, parameters, an empty
+// value) is a decode failure before any byte is
+// consumed. The raw input and the gunzipped output are both
+// byte-capped at the caller's maxBytes.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -40,22 +39,9 @@ test('missing and identity codings pass through; unknown codings fail', async ()
   // surrounding whitespace.
   const gzipped = decodeResponse(Readable.from([zlib.gzipSync('decoded body')]), ' GZIP ', MAX_BYTES);
   assert.equal(await collect(gzipped.stream), 'decoded body');
-  // Prototype-named and other unknown codings fail like any
-  // unsupported value, alone or mixed with a real one, and so do
-  // parameters, an empty value and a non-string value.
-  for (const header of [
-    'constructor',
-    '__proto__',
-    'toString',
-    'hasOwnProperty',
-    'valueOf',
-    'constructor, gzip, __proto__',
-    'gzip;q=1',
-    '',
-    '   ',
-    ['gzip'],
-    42,
-  ]) {
+  // Another coding, several codings, parameters and an empty
+  // value all fail the same way.
+  for (const header of ['br', 'x-gzip', 'gzip, gzip', 'gzip;q=1', '']) {
     unsupported(header);
   }
 });
@@ -70,80 +56,24 @@ test('gzip expanding past the cap fails the decode', async () => {
 });
 
 test('a chunk crossing the cap delivers its in-cap prefix before the error', async () => {
-  // One chunk straddling the cap: the bytes up to the cap are
-  // inside the envelope and reach the consumer; only then does
-  // the stage fail. Read in flowing mode, as the session token
-  // scan consumes the stream.
+  // A highly compressible body: the wire stays under the cap
+  // while one decoded chunk straddles it. The bytes up to the
+  // cap are inside the envelope and reach the consumer; only
+  // then does the stage fail. Read in flowing mode, as the
+  // session token scan consumes the stream.
   const { stream } = decodeResponse(
-    Readable.from([zlib.gzipSync('0123456789abcdef')]),
+    Readable.from([zlib.gzipSync(Buffer.alloc(5_000, 0x61))]),
     'gzip',
-    10
+    1_000
   );
   const events = [];
   await new Promise((resolve) => {
-    stream.on('data', (chunk) => events.push(`data:${chunk.toString('utf8')}`));
+    stream.on('data', (chunk) => events.push(`data:${chunk.length}`));
     stream.on('error', (e) => {
       events.push(`error:${e.code}`);
       resolve();
     });
   });
-  assert.deepEqual(events, ['data:0123456789', 'error:DECODE_TOO_LARGE']);
+  assert.deepEqual(events, ['data:1000', 'error:DECODE_TOO_LARGE']);
 });
 
-test('x-gzip, deflate, brotli and stacked codings are decode failures', () => {
-  // Even a body that really is in the named coding is refused:
-  // gzip is the only coding the requests ask for and the only
-  // one accepted back.
-  for (const header of [
-    'x-gzip',
-    'deflate',
-    'Deflate',
-    'br',
-    'BR',
-    'gzip, gzip',
-    'gzip, br',
-    'identity, gzip',
-    'gzip, identity',
-  ]) {
-    unsupported(header);
-  }
-});
-
-test('a large body decodes in 64KiB chunks, byte cap unchanged', async () => {
-  const body = Buffer.alloc(300_000);
-  for (let i = 0; i < body.length; i++) body[i] = 65 + ((i * 7) % 26);
-  const { stream } = decodeResponse(Readable.from([zlib.gzipSync(body)]), 'gzip', MAX_BYTES);
-  const lengths = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    lengths.push(chunk.length);
-    total += chunk.length;
-  }
-  assert.equal(total, body.length);
-  assert.equal(Math.max(...lengths), 64 * 1024, 'chunks reach 64KiB');
-  // The byte cap still binds at the larger chunk size.
-  const capped = decodeResponse(
-    Readable.from([zlib.gzipSync(body)]),
-    'gzip',
-    100_000
-  );
-  await assert.rejects(
-    () => collect(capped.stream),
-    (e) => e.code === 'DECODE_TOO_LARGE'
-  );
-});
-
-test('a maxBytes that is not a finite positive number throws', () => {
-  // A NaN or infinite cap would silently disable the byte caps;
-  // zero, negative and non-number caps state no envelope at all.
-  // Each throws synchronously, whatever the coding.
-  for (const maxBytes of [NaN, Infinity, -Infinity, 0, -1, undefined, null, '1024', {}]) {
-    for (const header of [undefined, 'gzip']) {
-      assert.throws(
-        () => decodeResponse(Readable.from([Buffer.from('plain body')]), header, maxBytes),
-        TypeError,
-        `maxBytes ${String(maxBytes)} with Content-Encoding ${String(header)}`
-      );
-    }
-  }
-});

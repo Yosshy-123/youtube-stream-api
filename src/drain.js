@@ -1,14 +1,10 @@
 'use strict';
-// Draining a non-200 upstream response body so its keep-alive socket
-// can be reused instead of destroyed. The error is reported to the
-// caller at once; the drain runs behind it under two bounds —
-// MAX_ERROR_BODY_BYTES read, and a short grace period. A body that
-// ends inside both leaves the socket clean for the agent's pool
-// (Node returns it there itself once the response ends); past
-// either bound the request is destroyed, so a trickling or
-// unbounded error body never holds a pooled socket hostage.
-
-const MAX_ERROR_BODY_BYTES = 65_536; // 64KiB
+// Drain a non-200 upstream body in the background so its socket
+// can return to the keep-alive pool. Past either bound (bytes
+// read, grace period) the request is destroyed instead, so a
+// trickling body cannot hold a pooled socket. Both bounds are
+// design choices.
+const MAX_ERROR_BODY_BYTES = 65_536;
 const DRAIN_GRACE_MS = 100;
 
 function drainErrorBody(res, req) {
@@ -21,18 +17,11 @@ function drainErrorBody(res, req) {
     res.removeListener('data', onData);
     res.removeListener('end', onEnd);
     res.removeListener('error', onError);
-    // Nobody reads this response any more, and destroying the
-    // request (or a late socket reset after a clean drain) can
-    // surface as an error on it: swallow it rather than crash on
-    // an unlistened error event.
+    // Destroying the request, or a late reset after a clean
+    // drain, can surface here; swallow it (unlistened 'error'
+    // would crash the process).
     res.on('error', () => {});
-    if (destroy) {
-      try {
-        req.destroy(new Error('upstream error body not drained'));
-      } catch {
-        // Already gone; there is no socket left to protect.
-      }
-    }
+    if (destroy) req.destroy(new Error('upstream error body not drained'));
   };
   const onData = (chunk) => {
     total += chunk.length;
@@ -41,6 +30,7 @@ function drainErrorBody(res, req) {
   const onEnd = () => finish(false);
   const onError = () => finish(true);
   const timer = setTimeout(() => finish(true), DRAIN_GRACE_MS);
+  // Unref'd: the socket being drained holds the process.
   timer.unref();
   res.on('data', onData);
   res.on('end', onEnd);

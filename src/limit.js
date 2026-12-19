@@ -1,52 +1,37 @@
 'use strict';
-// Concurrency limiter for upstream fetches: one shared egress
-// and upstream make unbounded parallelism slower per fetch,
-// while too low a cap serializes bursts. The cap is
-// config.upstreamConcurrency.
+// Concurrency limiter for upstream fetches (cap:
+// config.upstreamConcurrency). Two lanes share it:
+// limited(args, { signal, priority }) runs fn(...args);
+// priority jobs are selected ahead of queued normal jobs.
 //
-// Two lanes share the cap. The wrapped call is explicit:
-// limited(args, { signal, priority }) runs fn(...args), with
-// priority selecting the priority lane (service.js marks
-// fallbacks and retries finishing a round); priority jobs are
-// selected ahead of queued normal jobs.
 // Starvation bound: the counter increments per priority
-// selection made while a normal job waits, and resets when a
-// normal job is selected or a selection finds the normal lane
-// empty. At MAX_CONSECUTIVE_PRIORITY with both lanes waiting,
-// the next selection takes the oldest live normal job instead.
-// Running jobs are never preempted, and selections, not
-// completions, are counted.
+// selection while a normal job waits, and resets when a normal
+// job is selected or none waits. At the bound with both lanes
+// waiting, the next selection takes the oldest live normal
+// job. Selections, not completions, are counted; running jobs
+// are never preempted.
 //
-// Arguments pass to the wrapped function as given. The signal
-// in the options object is the queue-drop signal: aborting
-// before pump() selects the job drops it unrun. Selection is
-// the boundary -- pump() removes the listener and invokes the
-// function on the next microtask, so an abort landing between
-// selection and invocation does not stop the call; the
-// function receives the signal among its arguments (the caller
-// puts it there) and owns abort from there.
+// The options signal is the queue-drop signal: aborting before
+// selection drops the job unrun. Selection is the boundary —
+// pump() removes the listener and invokes fn on the next
+// microtask, so an abort in between does not stop the call;
+// fn receives the signal among its arguments (the caller puts
+// it there) and owns abort from there.
 
 const { abortError } = require('./errors');
 
-const MAX_CONSECUTIVE_PRIORITY = 4;
-// Cancelled queued jobs leave husks pump() skips. A lane is
-// compacted at cancellation time only once husks reach
-// HUSK_COMPACT_THRESHOLD and outnumber its live jobs; below
-// that, or behind many live jobs, husks are retained until
-// pump() reaches them. The scan is amortized against the
-// cancellations that made the husks.
-const HUSK_COMPACT_THRESHOLD = 1_024;
+// Starvation bound; design choice.
+const MAX_CONSECUTIVE_PRIORITY_JOBS = 4;
+// Cancelled queued jobs leave husks pump() skips. A lane
+// compacts at cancellation only once husks reach the threshold
+// and outnumber live jobs; otherwise husks stay until pump()
+// reaches them. takeNext splices the consumed prefix only when
+// it both passes the threshold and is at least half the queue.
+// Threshold is a design choice.
+const LANE_COMPACT_THRESHOLD_JOBS = 1_024;
 
-// Live jobs beyond the cap queue without bound, oldest first per lane.
-function limitConcurrency(fn, configuredMax) {
-  // An invalid cap falls back to one job at a time rather than
-  // wedging the queue; Infinity alone is unbounded.
-  const max =
-    configuredMax === Infinity
-      ? Infinity
-      : typeof configuredMax === 'number' && Number.isFinite(configuredMax) && configuredMax >= 1
-        ? Math.floor(configuredMax)
-        : 1;
+// Live jobs beyond the cap queue without bound, oldest first.
+function limitConcurrency(fn, max) {
   let active = 0;
   let consecutivePriority = 0;
   const lanes = {
@@ -55,7 +40,7 @@ function limitConcurrency(fn, configuredMax) {
   };
 
   const compactLane = (lane) => {
-    lane.queue = lane.queue.slice(lane.head).filter((job) => job && !job.cancelled);
+    lane.queue = lane.queue.slice(lane.head).filter((job) => !job.canceled);
     lane.head = 0;
     lane.husks = 0;
   };
@@ -65,31 +50,20 @@ function limitConcurrency(fn, configuredMax) {
   const takeNext = (lane) => {
     while (lane.head < lane.queue.length) {
       const job = lane.queue[lane.head];
-      lane.queue[lane.head++] = null; // release the consumed slot at once
-      if (lane.head > 1024 && lane.head * 2 >= lane.queue.length) {
+      lane.queue[lane.head++] = null;
+      if (lane.head >= LANE_COMPACT_THRESHOLD_JOBS && lane.head * 2 >= lane.queue.length) {
         lane.queue.splice(0, lane.head);
         lane.head = 0;
       }
-      if (job.cancelled || job.signal?.aborted) {
-        if (job.cancelled) {
-          if (lane.husks > 0) lane.husks--;
-        } else {
-          // Aborted without the queue-drop listener ever firing
-          // (the signal was already aborted when it was added):
-          // the job still counts as live, so settle it here or
-          // pump() would spin on a lane that looks non-empty.
-          lane.live--;
-          if (job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
-          job.reject(abortError());
-        }
+      if (job.canceled) {
+        lane.husks--;
         continue;
       }
       lane.live--;
       return job;
     }
-    // Fully drained: drop the consumed prefix instead of
-    // retaining completed jobs and their arguments.
-    if (lane.head === lane.queue.length && lane.head > 0) {
+    // Fully drained: do not retain completed jobs/arguments.
+    if (lane.head === lane.queue.length) {
       lane.queue.length = 0;
       lane.head = 0;
     }
@@ -100,24 +74,20 @@ function limitConcurrency(fn, configuredMax) {
     while (active < max) {
       const priorityWaiting = laneHasLive(lanes.priority);
       const normalWaiting = laneHasLive(lanes.normal);
-      // No normal job waiting: nobody is being jumped, so the
-      // starvation counter resets before this selection.
       if (!normalWaiting) consecutivePriority = 0;
       if (!priorityWaiting && !normalWaiting) {
-        // Both lanes empty of live jobs: drain their husks now.
         takeNext(lanes.priority);
         takeNext(lanes.normal);
         return;
       }
       const usePriority =
         priorityWaiting &&
-        (!normalWaiting || consecutivePriority < MAX_CONSECUTIVE_PRIORITY);
+        (!normalWaiting || consecutivePriority < MAX_CONSECUTIVE_PRIORITY_JOBS);
       const job = takeNext(usePriority ? lanes.priority : lanes.normal);
       if (!job) continue;
       consecutivePriority = usePriority && normalWaiting ? consecutivePriority + 1 : 0;
-      // Selected: queue-drop ends here; fn runs next microtask even
-      // if the signal aborts meanwhile, and owns abort from there.
-      if (job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
+      // Queue-drop ends at selection (see header).
+      job.signal.removeEventListener('abort', job.onAbort);
       active++;
       Promise.resolve()
         .then(() => fn(...job.args))
@@ -129,44 +99,36 @@ function limitConcurrency(fn, configuredMax) {
     }
   };
 
-  return (args, { signal = null, priority = false } = {}) =>
+  return (args, { signal, priority }) =>
     new Promise((resolve, reject) => {
-      // Destructuring the options is unguarded, so a getter can
-      // abort the signal while it is read; the check below is
-      // after that read, so the job never enters a lane already
-      // aborted with a listener that never fires.
-      if (signal?.aborted) {
+      if (signal.aborted) {
         reject(abortError());
         return;
       }
       const lane = priority ? lanes.priority : lanes.normal;
-      const job = { args, resolve, reject, signal, onAbort: null, cancelled: false, lane };
-      if (signal) {
-        job.onAbort = () => {
-          if (job.cancelled) return;
-          job.cancelled = true;
-          job.lane.live--;
-          // The husk remains in its lane until pump() reaches it or the
-          // lane compacts (removing it here would be a linear scan), but
-          // retains only the job shell and its lane: arguments, signal
-          // and callbacks are dropped now.
-          job.args = null;
-          job.signal = null;
-          job.onAbort = null;
-          const rejectJob = job.reject;
-          job.resolve = null;
-          job.reject = null;
-          job.lane.husks++;
-          if (
-            job.lane.husks >= HUSK_COMPACT_THRESHOLD &&
-            job.lane.husks > job.lane.live
-          ) {
-            compactLane(job.lane);
-          }
-          rejectJob(abortError());
-        };
-        signal.addEventListener('abort', job.onAbort, { once: true });
-      }
+      const job = { args, resolve, reject, signal, onAbort: null, canceled: false, lane };
+      job.onAbort = () => {
+        job.canceled = true;
+        job.lane.live--;
+        // The husk stays until pump() reaches it or the lane
+        // compacts (removing it here would be a linear scan), but
+        // retains only the shell and lane.
+        job.args = null;
+        job.signal = null;
+        job.onAbort = null;
+        const rejectJob = job.reject;
+        job.resolve = null;
+        job.reject = null;
+        job.lane.husks++;
+        if (
+          job.lane.husks >= LANE_COMPACT_THRESHOLD_JOBS &&
+          job.lane.husks > job.lane.live
+        ) {
+          compactLane(job.lane);
+        }
+        rejectJob(abortError());
+      };
+      signal.addEventListener('abort', job.onAbort, { once: true });
       lane.live++;
       lane.queue.push(job);
       pump();

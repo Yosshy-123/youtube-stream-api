@@ -1,97 +1,41 @@
 'use strict';
-// The Innertube player request itself.
+// The Innertube player request.
+// fetchPlayer(videoId, client, resolveSession, { signal })
+// returns the parsed response — the same call shape service.js
+// uses, so the limiter in server.js passes it through.
+// resolveSession is called when this fetch
+// actually starts (inside the limiter), not when it queued;
+// service.js owns what it resolves to, including swapping in a
+// replacement session for a round's later fetches
+// (adoptSession there) — this client neither memoizes nor
+// replaces sessions. A resolver failure propagates untouched.
 //
-// fetchPlayer(videoId, client, resolveSession, signal?) -> parsed
-// player response. resolveSession returns the session (or a
-// promise of it). service.js memoizes one resolution per
-// round, taken when the round's first fetch job actually starts
-// inside the concurrency limiter — not when the round queued — so
-// a queued round does not run on a session replaced or flagged
-// while it waited; later fetches in the round share that same
-// resolution. A resolver failure propagates untouched: it is a
-// session failure, not an upstream answer.
-//
-// The session (see session.js) may be absent entirely; when it
-// is present it carries a visitorId (X-Goog-Visitor-Id;
-// datacenter IPs get LOGIN_REQUIRED for many videos without one).
-// The signal is the client-disconnect signal from the HTTP layer:
-// when it fires, the upstream request is destroyed instead of
-// finishing a fetch nobody is waiting for.
-//
-// One fetch gets a total deadline (timeoutMs, headers and body
-// together; session resolution before it is bounded separately)
-// and the decoded body is capped, so a misbehaving upstream cannot
-// grow memory without bound.
+// The session may be absent; when present its visitorId goes
+// in X-Goog-Visitor-Id. The signal is client disconnect: firing
+// destroys the upstream request. One fetch gets a total
+// deadline (headers and body; session resolution is outside
+// it) and a decoded-body cap. Exactly one attempt is made;
+// retry and session replacement are service.js/session.js
+// decisions.
 
-const https = require('node:https');
 const { httpError, abortError, isAbortError } = require('./errors');
 const { decodeResponse } = require('./decode');
 const { drainErrorBody } = require('./drain');
+const { maxHeaderSizeBytes: MAX_HEADER_SIZE_BYTES } = require('./config');
 
-const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
-// Decoded bytes held by all fetches in flight together. The
-// per-fetch cap does not bound the total across concurrent
-// fetches; a normal response is a few hundred KB, so this budget
-// is reached only by a run of abnormally large bodies, and the
-// fetch that crosses it fails instead of growing the total.
-const MAX_IN_FLIGHT_DECODED_BYTES = 32 * 1024 * 1024;
+// Per-fetch cap on raw and decoded bytes alike (decode.js
+// enforces both); design choice.
+const MAX_RESPONSE_BYTES = 8 * 1_024 * 1_024;
+// Budget for the decoded chunks all in-flight fetches retain
+// together: the per-fetch cap does not bound that total, and
+// the fetch whose next chunk would cross this budget fails
+// instead of growing it. Only retained chunks are charged —
+// the concatenated body, its string form, the parsed object
+// and decoder-internal buffers are not — so this bounds one
+// named retention, not total heap. Design choice.
+const MAX_IN_FLIGHT_DECODED_BYTES = 32 * 1_024 * 1_024;
 
-// Structural caps checked before JSON.parse. The byte cap alone
-// does not bound what parse builds: a body of nothing but nesting
-// brackets or tiny tokens expands into far more heap and parse
-// time than its size suggests, inside one concurrency slot. A real
-// player response nests a few levels and carries thousands of
-// structural tokens, a handful of escaped quotes inside strings
-// (the scan's slow path: one native search per escape), and a few
-// KB of non-structural bytes outside strings (whitespace, digits,
-// literal letters) — so every cap sits far above a real response
-// while rejecting junk structure before it is built, and the scan
-// itself cannot become the CPU amplification it exists to
-// prevent. The scan is a single pass that skips string contents
-// with a native search (URLs are most of the bytes).
-const MAX_JSON_DEPTH = 64;
-const MAX_JSON_TOKENS = 250_000;
-const MAX_JSON_ESCAPED_QUOTES = 20_000;
-const MAX_JSON_PLAIN_BYTES = 262_144;
-function jsonStructureOk(buf) {
-  let depth = 0;
-  let tokens = 0;
-  let escapedQuotes = 0;
-  let plainBytes = 0;
-  let i = 0;
-  const n = buf.length;
-  while (i < n) {
-    const c = buf[i++];
-    if (c === 0x22) {
-      // String: skip to its closing quote. A quote preceded by an
-      // odd run of backslashes is escaped and does not close it.
-      if (++tokens > MAX_JSON_TOKENS) return false;
-      for (;;) {
-        const q = buf.indexOf(0x22, i);
-        if (q === -1) return true; // unterminated: parse judges it
-        let backslashes = 0;
-        for (let j = q - 1; j >= 0 && buf[j] === 0x5c; j--) backslashes++;
-        i = q + 1;
-        if (backslashes % 2 === 0) break;
-        if (++escapedQuotes > MAX_JSON_ESCAPED_QUOTES) return false;
-      }
-    } else if (c === 0x7b || c === 0x5b) {
-      if (++depth > MAX_JSON_DEPTH) return false;
-      if (++tokens > MAX_JSON_TOKENS) return false;
-    } else if (c === 0x7d || c === 0x5d) {
-      depth--;
-      if (++tokens > MAX_JSON_TOKENS) return false;
-    } else if (c === 0x2c || c === 0x3a) {
-      if (++tokens > MAX_JSON_TOKENS) return false;
-    } else if (++plainBytes > MAX_JSON_PLAIN_BYTES) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// The request body is static per client except for the video id;
-// the static prefix is built once per client.
+// Body prefix is static per client; built once.
 const bodyPrefixes = new WeakMap();
 function bodyPrefix(client) {
   let prefix = bodyPrefixes.get(client);
@@ -104,21 +48,20 @@ function bodyPrefix(client) {
   return prefix;
 }
 
-// requestImpl is injectable for tests; production uses https.request.
-// maxInFlightDecodedBytes likewise, so the budget above can be
-// exercised without staging tens of megabytes.
 function createPlayerClient({
   agent,
   apiKey,
   timeoutMs,
-  requestImpl = https.request,
-  maxInFlightDecodedBytes = MAX_IN_FLIGHT_DECODED_BYTES,
+  requestImpl,
+  maxInFlightDecodedBytes,
 }) {
   let inFlightDecodedBytes = 0;
-  return async function fetchPlayer(id, client, resolveSession, signal) {
-    if (signal?.aborted) throw abortError();
+  return async function fetchPlayer(id, client, resolveSession, { signal }) {
+    if (signal.aborted) throw abortError();
     const session = await resolveSession();
-    if (signal?.aborted) throw abortError();
+    if (signal.aborted) throw abortError();
+    // racyCheckOk/contentCheckOk are fixed values sent upstream
+    // as-is; this code does not judge their effect.
     const body =
       bodyPrefix(client) +
       JSON.stringify(id) +
@@ -128,11 +71,10 @@ function createPlayerClient({
     let resRef = null;
     let decodedStages = null;
     let timedOut = false;
-    // This fetch's share of the in-flight decoded-byte budget
-    // (see MAX_IN_FLIGHT_DECODED_BYTES). Charged per chunk as it
-    // is retained, released when the fetch itself settles — not
-    // when the deadline/abort race below settles the caller,
-    // because the chunks are held until the fetch unwinds.
+    // Charged per retained chunk only (see the budget above),
+    // released when the fetch itself settles — not when the
+    // race below settles the caller, because chunks are held
+    // until the fetch unwinds.
     let reservedDecodedBytes = 0;
     const reserveDecodedBytes = (n) => {
       if (inFlightDecodedBytes + n > maxInFlightDecodedBytes) return false;
@@ -144,45 +86,36 @@ function createPlayerClient({
       inFlightDecodedBytes -= reservedDecodedBytes;
       reservedDecodedBytes = 0;
     };
-    // Destroying something already gone is not a failure: the
-    // error that matters is the one being raised.
-    const tryDestroy = (target, err) => {
-      try {
-        target?.destroy(err);
-      } catch {
-        // Already gone.
-      }
-    };
     const destroyUpstream = (err) => {
-      // Every decode stage, not just the ends: a middle decoder
-      // left undestroyed would linger on a body nobody reads.
-      for (const stage of decodedStages ?? []) tryDestroy(stage, err);
-      if (!decodedStages) tryDestroy(resRef, err);
-      tryDestroy(req, err);
+      // Every stage: a middle decoder left undestroyed would
+      // linger on a body nobody reads.
+      for (const stage of decodedStages ?? []) stage.destroy(err);
+      if (!decodedStages) resRef?.destroy(err);
+      req?.destroy(err);
     };
-    // Destroying the request does not settle it while the agent is
-    // still establishing the connection (a stalled proxy CONNECT
-    // delivers neither response nor error until it completes), so
-    // the deadline and the disconnect signal also race the fetch
-    // itself: the caller settles on time and frees its concurrency
-    // slot, and whatever arrives late is destroyed unread.
+    // Destroying the request does not settle it while the agent
+    // is still connecting (a stalled CONNECT delivers neither
+    // response nor error), so deadline and disconnect also race
+    // the fetch: the caller settles on time, freeing its slot,
+    // and whatever arrives late is destroyed unread.
     let abandon;
     const abandoned = new Promise((_, reject) => {
       abandon = reject;
     });
-    abandoned.catch(() => {}); // the race below is the real consumer
+    abandoned.catch(() => {});
     const onAbort = () => {
       destroyUpstream(abortError());
       abandon(abortError());
     };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    const deadline = setTimeout(() => {
+    signal.addEventListener('abort', onAbort, { once: true });
+    const deadlineTimer = setTimeout(() => {
       timedOut = true;
       destroyUpstream(new Error('upstream timeout'));
       abandon(httpError(502, 'upstream timeout'));
     }, timeoutMs);
-    // The deadline timer stays ref'd: it is the guarantee that this
-    // fetch settles, so it must outlive a stalled socket.
+    // Ref'd, unlike the background timers elsewhere: it
+    // guarantees this awaited fetch settles even if nothing
+    // else holds the process.
 
     const run = async () => {
       const res = await new Promise((resolve, reject) => {
@@ -206,23 +139,20 @@ function createPlayerClient({
             method: 'POST',
             agent,
             timeout: timeoutMs,
-            // Pinned to Node's documented default so NODE_OPTIONS
-            // cannot move the header-size bound (see session.js).
-            maxHeaderSize: 16_384,
+            maxHeaderSize: MAX_HEADER_SIZE_BYTES,
             // Node's agent does not forward `signal` to
-            // createConnection, but it does forward other request
-            // options, so the disconnect signal also rides as
-            // proxyConnectSignal, which the proxy agent reads: a
-            // disconnect then tears a still-pending CONNECT down
-            // instead of leaving it outside the agent's socket
-            // limit. The deadline is
-            // separate — it bounds a pending CONNECT through the
-            // request timeout above, not through this signal.
-            ...(signal ? { signal, proxyConnectSignal: signal } : {}),
+            // createConnection but forwards other options, so it
+            // also rides as proxyConnectSignal for the proxy
+            // agent: disconnect tears a pending CONNECT down
+            // instead of leaving it outside the socket limit.
+            // The deadline bounds CONNECT via request timeout,
+            // not this signal.
+            signal,
+            proxyConnectSignal: signal,
             headers: {
               'Content-Type': 'application/json',
               'Content-Length': Buffer.byteLength(body),
-              'Accept-Encoding': 'gzip', // the player JSON compresses to a fraction of its raw size
+              'Accept-Encoding': 'gzip',
               'User-Agent': client.context.userAgent,
               'X-Youtube-Client-Name': client.clientIdHeader,
               'X-Youtube-Client-Version': client.context.clientVersion,
@@ -231,34 +161,30 @@ function createPlayerClient({
           },
           resolveResponse
         );
-        req.on('timeout', () => {
-          timedOut = true;
-          destroyUpstream(new Error('upstream timeout'));
-        });
+        // No 'timeout' handler: the deadline timer above is
+        // armed first with the same timeoutMs, so socket
+        // inactivity cannot fire before it. The timeout option
+        // itself stays — the proxy agent reads it as its
+        // CONNECT cap.
         req.on('error', rejectResponse);
-        // A 101 answer arrives as 'upgrade', not the response
-        // callback; unlistened, neither response nor error
-        // follows and the fetch would sit out its deadline. An
-        // upgrade is not a player answer: fail now (session.js
-        // does the same for the homepage fetch).
+        // A 101 arrives as 'upgrade'; unlistened, the fetch
+        // would sit out its deadline. Fail now.
         req.on('upgrade', (upgradeRes, socket) => {
           socket.destroy();
           rejectResponse(new Error('upstream switching protocols'));
         });
-        // The signal may have fired while the request was being
-        // created, before destroyUpstream had anything to destroy.
-        // An aborted request is not ended: nothing is sent for a
-        // fetch nobody is waiting for.
-        if (signal?.aborted) onAbort();
+        // Abort may have fired during creation. An aborted
+        // request is not ended: nothing is sent.
+        if (signal.aborted) onAbort();
         else req.end(body);
       }).catch((e) => {
-        if (signal?.aborted || isAbortError(e)) throw abortError();
+        if (signal.aborted || isAbortError(e)) throw abortError();
         if (timedOut) throw httpError(502, 'upstream timeout');
         throw httpError(502, 'upstream request failed');
       });
       resRef = res;
 
-      if (signal?.aborted) {
+      if (signal.aborted) {
         destroyUpstream(abortError());
         throw abortError();
       }
@@ -267,29 +193,23 @@ function createPlayerClient({
         throw httpError(502, 'upstream timeout');
       }
       if (res.statusCode !== 200) {
-        // Bounded background drain for socket reuse (drain.js);
-        // the caller never waits for it.
         drainErrorBody(res, req);
-        // The upstream status rides along on the error: an HTTP-level 403
-        // or 429 is a refusal just like LOGIN_REQUIRED, and service.js treats it
-        // as one (session replacement, retry or background replacement,
-        // as the round allows). The outward answer stays
-        // 502 either way — only the retry behaviour changes.
+        // An HTTP-level 403/429 is a refusal like
+        // LOGIN_REQUIRED; service.js treats it as one (a 429
+        // is not retried, and Retry-After is not read). The
+        // outward answer stays 502.
         const err = httpError(502, `upstream HTTP ${res.statusCode}`);
         if (res.statusCode === 403 || res.statusCode === 429) err.upstreamStatusCode = res.statusCode;
         throw err;
       }
-      // Decoding and stage-error forwarding: decode.js.
       let decoded;
       try {
-        const decodedResponse = decodeResponse(res, res.headers?.['content-encoding'], MAX_RESPONSE_BYTES);
+        const decodedResponse = decodeResponse(res, res.headers['content-encoding'], MAX_RESPONSE_BYTES);
         decoded = decodedResponse.stream;
         decodedStages = decodedResponse.stages;
       } catch {
-        // An unsupported Content-Encoding (decode.js accepts gzip
-        // only): a decode failure like any other, and the socket
-        // is destroyed rather than left streaming a body nobody
-        // will read.
+        // Destroy the socket rather than leave it streaming a
+        // body nobody will read.
         res.on('error', () => {});
         destroyUpstream(new Error('upstream response could not be decoded'));
         throw httpError(502, 'upstream response could not be decoded');
@@ -299,7 +219,7 @@ function createPlayerClient({
       try {
         for await (const chunk of decoded) {
           total += chunk.length;
-          if (total > MAX_RESPONSE_BYTES || !reserveDecodedBytes(chunk.length)) {
+          if (!reserveDecodedBytes(chunk.length)) {
             destroyUpstream(new Error('upstream response too large'));
             throw httpError(502, 'upstream response too large');
           }
@@ -311,33 +231,13 @@ function createPlayerClient({
           destroyUpstream(e);
           throw httpError(502, 'upstream response too large');
         }
-        if (signal?.aborted || isAbortError(e)) throw abortError();
+        if (signal.aborted || isAbortError(e)) throw abortError();
         if (timedOut) throw httpError(502, 'upstream timeout');
-        // A decode failure leaves the upstream body unread and the
-        // socket mid-stream: destroy it instead of returning a
-        // poisoned socket to the keep-alive pool.
+        // Do not return a mid-stream socket to the pool.
         destroyUpstream(e);
         throw httpError(502, 'upstream response could not be decoded');
       }
-      // A single chunk needs no concat copy. The body stays bytes
-      // until parse: the structural scan works on bytes, so also
-      // holding a decoded string form would retain more, not less.
-      let rawBody = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
-      // A UTF-8 BOM is an encoding artifact, not JSON content:
-      // JSON.parse would refuse the whole body over it, so the one
-      // leading BOM is dropped before the structure scan, and the
-      // scan's caps judge the same bytes parse will see.
-      if (
-        rawBody.length >= 3 &&
-        rawBody[0] === 0xef &&
-        rawBody[1] === 0xbb &&
-        rawBody[2] === 0xbf
-      ) {
-        rawBody = rawBody.subarray(3);
-      }
-      if (!jsonStructureOk(rawBody)) {
-        throw httpError(502, 'upstream returned invalid JSON');
-      }
+      const rawBody = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
       let parsed;
       try {
         parsed = JSON.parse(rawBody.toString('utf8'));
@@ -350,16 +250,16 @@ function createPlayerClient({
       return parsed;
     };
     const running = run();
-    // Released on the fetch's own settle, whichever way the race
-    // below went (see reservedDecodedBytes above).
+    // Released on the fetch's own settle, whichever way the
+    // race went.
     running.then(releaseDecodedBytes, releaseDecodedBytes);
     try {
       return await Promise.race([running, abandoned]);
     } finally {
-      clearTimeout(deadline);
-      if (signal) signal.removeEventListener('abort', onAbort);
+      clearTimeout(deadlineTimer);
+      signal.removeEventListener('abort', onAbort);
     }
   };
 }
 
-module.exports = { createPlayerClient };
+module.exports = { createPlayerClient, MAX_IN_FLIGHT_DECODED_BYTES };

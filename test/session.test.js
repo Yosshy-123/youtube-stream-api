@@ -4,16 +4,16 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { listen, waitFor, waitForImmediate } = require('../test-helpers/common');
-const { createSessionProvider } = require('../src/session');
 const https = require('node:https');
 const net = require('node:net');
 const zlib = require('node:zlib');
+const { fetchSession } = require('../src/session');
+const { listen, waitFor, withDateOffset } = require('../test-helpers/common');
 const { mock } = test;
-const { stubFetch, flush, fillBothSlots, homepageSession } = require('../test-helpers/session');
+const { stubFetch, makeProvider, flush, fillBothSlots, homepageSession } = require('../test-helpers/session');
 
 test('pool rotates sessions round-robin and caches them', async () => {
-  const provider = createSessionProvider({ agent: null, poolSize: 2, maxAgeMs: 60_000, fetchImpl: stubFetch() });
+  const provider = makeProvider(stubFetch());
   // The pool starts empty, so both slots fill in parallel and
   // the first session to land answers; the other installs into
   // its slot behind it.
@@ -25,7 +25,7 @@ test('pool rotates sessions round-robin and caches them', async () => {
 });
 
 test('refresh replaces only the refused session', async () => {
-  const provider = createSessionProvider({ agent: null, poolSize: 2, maxAgeMs: 60_000, fetchImpl: stubFetch() });
+  const provider = makeProvider(stubFetch());
   const s1 = await provider.get();
   const s2 = await provider.get();
   const fresh = await provider.refresh(s1);
@@ -35,7 +35,7 @@ test('refresh replaces only the refused session', async () => {
 });
 
 test('a stale session is served while its replacement is fetched in the background', async () => {
-  const provider = createSessionProvider({ agent: null, poolSize: 1, maxAgeMs: 5, fetchImpl: stubFetch() });
+  const provider = makeProvider(stubFetch(), { poolSize: 1, maxAgeMs: 5 });
   assert.equal((await provider.get()).visitorId, 's1');
   // Poll: once the slot is stale, get() serves the stale
   // value while its replacement is fetched in the background,
@@ -49,20 +49,15 @@ test('a stale session is served while its replacement is fetched in the backgrou
 });
 
 test('a failed fetch yields null, not a throw', async () => {
-  const provider = createSessionProvider({ agent: null, poolSize: 1, maxAgeMs: 60_000, fetchImpl: async () => null });
+  const provider = makeProvider(async () => null, { poolSize: 1 });
   assert.equal(await provider.get(), null);
   // A fetchImpl that throws is likewise a failed slot (null +
   // cooldown), never an exception on the request path.
   let throws = 0;
-  const throwing = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => {
-      throws++;
-      throw new Error('homepage unreachable');
-    },
-  });
+  const throwing = makeProvider(async () => {
+    throws++;
+    throw new Error('homepage unreachable');
+  }, { poolSize: 1 });
   assert.equal(await throwing.get(), null);
   assert.equal(await throwing.get(), null);
   assert.equal(throws, 1, 'the throwing slot is in its failure cooldown');
@@ -83,56 +78,26 @@ test('a synchronous throw from https.request yields a null session, not a throw'
   t.after(() => {
     https.request = originalRequest;
   });
-  const provider = createSessionProvider({ agent: null, poolSize: 1, maxAgeMs: 60_000 });
+  const provider = makeProvider(fetchSession, { poolSize: 1 });
   assert.equal(await provider.get(), null);
   assert.equal(calls, 1);
   assert.equal(await provider.get(), null);
   assert.equal(calls, 1, 'the failed slot is in its failure cooldown, not retried at once');
 });
 
-test('refresh of an already-replaced session returns a current one without churn', async () => {
-  let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 2,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({ visitorId: `s${++fetches}` }),
-  });
-  const s1 = await provider.get();
-  await provider.get();
-  await provider.refresh(s1); // slot 0 replaced
-  const before = fetches;
-  const current = await provider.refresh(s1); // s1 no longer in the pool
-  assert.notEqual(current.visitorId, 's1');
-  assert.equal(fetches, before); // no healthy slot was churned
-  // Refreshing "no session" replaces nothing and hands back
-  // null: callers with no refused session go through get().
-  assert.equal(await provider.refresh(null), null);
-  assert.equal(fetches, before);
-});
-
 test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total cap', async () => {
   // Failure cooldown: one homepage fetch per slot per 30s window,
   // however many requests arrive; recovery is picked up afterwards.
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => (++fetches === 1 ? null : { visitorId: 's2' }),
-  });
+  const provider = makeProvider(async () => (++fetches === 1 ? null : { visitorId: 's2' }), { poolSize: 1 });
   assert.equal(await provider.get(), null);
   assert.equal(await provider.get(), null);
   assert.equal(await provider.get(), null);
   assert.equal(fetches, 1, 'no refetch inside the 30s failure cooldown');
-  const realNow = Date.now;
-  Date.now = () => realNow() + 31_000;
-  try {
+  await withDateOffset(31_000, async () => {
     assert.equal((await provider.get()).visitorId, 's2');
     assert.equal(fetches, 2, 'retried once the cooldown lapsed');
-  } finally {
-    Date.now = realNow;
-  }
+  });
 
   // Total cap: the real homepage fetch (no fetchImpl) against a
   // local stub socket that answers headers and a first chunk, then
@@ -158,14 +123,14 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       const socket = net.connect(server.address().port, '127.0.0.1', () => cb(null, socket));
       socket.on('error', () => {});
     };
-    const capped = createSessionProvider({ agent, poolSize: 1, maxAgeMs: 60_000 });
+    const capped = makeProvider(fetchSession, { agent, poolSize: 1 });
     mock.timers.enable({ apis: ['setTimeout'] });
     try {
       let outcome = 'still-pending';
       capped.get().then((v) => {
         outcome = v;
       });
-      await waitForImmediate(() => sawRequest, 'the homepage fetch to reach the stub');
+      await waitFor(() => sawRequest, 'the homepage fetch to reach the stub');
       assert.equal(sawRequest, true, 'homepage fetch reached the stub');
       // Let the response headers land before ticking.
       for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
@@ -173,7 +138,7 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
       for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
       assert.equal(outcome, 'still-pending', 'no failure before the 15s total cap');
       mock.timers.tick(1);
-      await waitForImmediate(() => outcome !== 'still-pending', 'the capped fetch to settle');
+      await waitFor(() => outcome !== 'still-pending', 'the capped fetch to settle');
       assert.equal(outcome, null, 'stalled homepage fetch yields null at the 15s cap');
     } finally {
       mock.timers.reset();
@@ -331,12 +296,7 @@ test('the real homepage fetch: visitor token, gzip, and failure shapes', async (
 
 test('background refresh is throttled per slot for 60s, even across the id change', async () => {
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({ visitorId: `s${++fetches}` }),
-  });
+  const provider = makeProvider(async () => ({ visitorId: `s${++fetches}` }), { poolSize: 1 });
   const s1 = await provider.get();
   const s2 = await provider.refresh(s1, { background: true });
   assert.equal(s2.visitorId, 's2');
@@ -352,12 +312,8 @@ test('background refresh is throttled per slot for 60s, even across the id chang
 
 test('a failed empty slot hands back the other slot instead of alternating null', async () => {
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 2,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => (++fetches === 1 ? { visitorId: 's1' } : null),
-  });
+  const provider = makeProvider(async () => (++fetches === 1 ? { visitorId: 's1' } : null)
+  );
   assert.equal((await provider.get()).visitorId, 's1'); // slot 0 fills
   // Slot 1 is empty and its fetch fails: the working session is
   // handed back, not null.
@@ -372,12 +328,8 @@ test('a failed empty slot hands back the other slot instead of alternating null'
 
 test('refresh of an already-replaced session returns its replacement, never another slot', async () => {
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 2,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({ visitorId: `s${++fetches}` }),
-  });
+  const provider = makeProvider(async () => ({ visitorId: `s${++fetches}` })
+  );
   const [s1, s2] = await fillBothSlots(provider);
   const s3 = await provider.refresh(s1);
   assert.equal(s3.visitorId, 's3'); // slot 0 replaced
@@ -402,94 +354,9 @@ test('refresh of an already-replaced session returns its replacement, never anot
   assert.equal((await provider.refresh(s2, { background: true })).visitorId, 's5');
 });
 
-test('both slots holding the same session are both replaced', async () => {
-  let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 2,
-    maxAgeMs: 60_000,
-    // The homepage mints the same id for both slots, then fresh ids.
-    fetchImpl: async () => ({ visitorId: ++fetches <= 2 ? 'same' : `s${fetches}` }),
-  });
-  const [sameFirst, sameSecond] = await fillBothSlots(provider);
-  assert.equal(sameFirst.visitorId, 'same');
-  assert.equal(sameSecond.visitorId, 'same');
-  assert.notEqual(sameFirst.generation, sameSecond.generation);
-  const fresh = await provider.refresh(sameFirst);
-  assert.notEqual(fresh.visitorId, 'same');
-  assert.equal(fetches, 3, 'one homepage fetch replaced both copies');
-  const ids = [(await provider.get()).visitorId, (await provider.get()).visitorId];
-  assert.ok(!ids.includes('same'), `refused session no longer in the pool: ${ids}`);
-});
-
-test('a throttled background refresh joins an in-flight replacement', async () => {
-  let fetches = 0;
-  let release;
-  const gate = new Promise((r) => (release = r));
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => {
-      const n = ++fetches;
-      if (n === 2) await gate; // the replacement hangs until released
-      return { visitorId: `s${n}` };
-    },
-  });
-  const s1 = await provider.get();
-  const first = provider.refresh(s1, { background: true }); // starts, consumes the throttle
-  const joined = provider.refresh(s1, { background: true }); // throttled, but joins in-flight
-  release();
-  assert.equal((await first).visitorId, 's2');
-  assert.equal((await joined).visitorId, 's2', 'joined caller sees the landing, not the old session');
-  assert.equal(fetches, 2, 'no second homepage fetch for the joined refresh');
-
-  // Joining a replacement started by the non-background path also
-  // counts as the slot's background replacement for the minute.
-  let fetches2 = 0;
-  let release2;
-  const gate2 = new Promise((r) => (release2 = r));
-  const provider2 = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => {
-      const n = ++fetches2;
-      if (n === 2) await gate2;
-      return { visitorId: `t${n}` };
-    },
-  });
-  const t1 = await provider2.get();
-  const forced = provider2.refresh(t1); // non-background replacement in flight
-  const backgroundJoined = provider2.refresh(t1, { background: true });
-  release2();
-  const t2 = await forced;
-  assert.equal(t2.visitorId, 't2');
-  assert.equal((await backgroundJoined).visitorId, 't2');
-  const throttled = await provider2.refresh(t2, { background: true });
-  assert.equal(throttled.visitorId, 't2');
-  assert.equal(fetches2, 2, 'the join consumed the background throttle');
-});
-
-test('an over-long visitor id is a failed fetch; a token split across chunks is found', async (t) => {
-  const tooLong = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({ visitorId: 'x'.repeat(513) }),
-  });
-  assert.equal(await tooLong.get(), null);
-  const atCap = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({ visitorId: 'x'.repeat(512) }),
-  });
-  assert.equal((await atCap.get()).visitorId.length, 512);
-
+test('a token split across chunks is found whole', async (t) => {
   // The real homepage fetch: a long token split across chunk
-  // boundaries after several KB of page, and codings other than
-  // a lone gzip (the only one requested) failing the fetch.
+  // boundaries after several KB of page.
   const chunk = (socket, text) => socket.write(`${Buffer.byteLength(text).toString(16)}\r\n${text}\r\n`);
 
   const token = `${'a'.repeat(200)}${'b'.repeat(200)}`;
@@ -505,34 +372,11 @@ test('an over-long visitor id is a failed fetch; a token split across chunks is 
     }, 20);
   });
   assert.equal(split.visitorId, token, 'token spanning chunk boundaries is scanned whole');
-
-  const html = '<html><script>ytcfg.set({"VISITOR_DATA":"visitor-multi"});</script></html>';
-  for (const [header, body] of [
-    ['x-gzip', zlib.gzipSync(html)],
-    ['deflate', zlib.deflateSync(html)],
-    ['gzip, deflate', zlib.deflateSync(zlib.gzipSync(html))],
-    ['gzip, gzip', zlib.gzipSync(zlib.gzipSync(html))],
-  ]) {
-    const session = await homepageSession(t, (socket) => {
-      socket.end(
-        Buffer.concat([
-          Buffer.from(`HTTP/1.1 200 OK\r\nContent-Encoding: ${header}\r\nContent-Length: ${body.length}\r\n\r\n`),
-          body,
-        ])
-      );
-    });
-    assert.equal(session, null, `Content-Encoding: ${header} is a failed fetch`);
-  }
 });
 
 test('same visitor id is a successful replacement (generation identity)', async () => {
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => { fetches++; return { visitorId: 'same-id' }; },
-  });
+  const provider = makeProvider(async () => { fetches++; return { visitorId: 'same-id' }; }, { poolSize: 1 });
   const first = await provider.get();
   const fresh = await provider.refresh(first);
   assert.equal(fresh.visitorId, 'same-id');
@@ -550,43 +394,19 @@ test('same visitor id is a successful replacement (generation identity)', async 
   assert.notEqual(background.generation, fresh.generation);
 });
 
-test('both slots holding the same visitor id: one homepage fetch for a background replacement', async () => {
-  let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 2,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({
-      visitorId: ++fetches <= 2 ? 'same' : `s${fetches}`,
-    }),
-  });
-  const [first] = await fillBothSlots(provider); // second slot also mints 'same'
-  assert.equal(fetches, 2);
-  const fresh = await provider.refresh(first, { background: true });
-  assert.equal(fetches, 3, 'one homepage fetch replaced both slots');
-  assert.notEqual(fresh.visitorId, 'same');
-  const ids = [(await provider.get()).visitorId, (await provider.get()).visitorId];
-  assert.ok(!ids.includes('same'), `both slots hold the replacement: ${ids}`);
-});
-
 test('joining an in-flight expiry fill that fails refunds the background throttle', async () => {
   let fetches = 0;
   let release;
   const gate = new Promise((r) => (release = r));
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 5,
-    fetchImpl: async () => {
-      const n = ++fetches;
-      if (n === 1) return { visitorId: 's1' };
-      if (n === 2) {
-        await gate;
-        return null; // the expiry fill fails
-      }
-      return { visitorId: 's3' };
-    },
-  });
+  const provider = makeProvider(async () => {
+    const n = ++fetches;
+    if (n === 1) return { visitorId: 's1' };
+    if (n === 2) {
+      await gate;
+      return null; // the expiry fill fails
+    }
+    return { visitorId: 's3' };
+  }, { poolSize: 1, maxAgeMs: 5 });
   const s1 = await provider.get();
   await new Promise((r) => setTimeout(r, 15)); // slot goes stale
   assert.equal((await provider.get()).visitorId, 's1', 'stale session served, fill in flight');
@@ -597,13 +417,27 @@ test('joining an in-flight expiry fill that fails refunds the background throttl
   // cooldown (30s) lapses — still inside the 60s throttle window
   // had it been consumed — a background replacement actually
   // fetches instead of being locked out.
-  const realNow = Date.now;
-  Date.now = () => realNow() + 31_000;
-  try {
+  await withDateOffset(31_000, async () => {
     const retry = await provider.refresh(s1, { background: true });
     assert.equal(retry.visitorId, 's3');
-  } finally {
-    Date.now = realNow;
-  }
+  });
   assert.equal(fetches, 3);
+});
+
+test('refresh of no session resolves null and spends no fetch', async () => {
+  let fetches = 0;
+  const provider = makeProvider(
+    async () => ({ visitorId: `s${++fetches}` }),
+    { poolSize: 1 }
+  );
+  const first = await provider.get();
+  assert.equal(fetches, 1);
+  assert.equal(await provider.refresh(null), null);
+  assert.equal(await provider.refresh(null, { background: true }), null);
+  assert.equal(fetches, 1, 'no homepage fetch was spent');
+  assert.equal((await provider.get()).generation, first.generation, 'the slot stands');
+  // A real session still refreshes as before.
+  const fresh = await provider.refresh(first);
+  assert.notEqual(fresh.generation, first.generation);
+  assert.equal(fetches, 2);
 });

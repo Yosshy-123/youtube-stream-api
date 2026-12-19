@@ -4,19 +4,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createSessionProvider } = require('../src/session');
-
-const { waitFor } = require('../test-helpers/common');
-const { fillBothSlots, homepageSession, homepageBody, homepageChunks } = require('../test-helpers/session');
+const { waitFor, withDateOffset } = require('../test-helpers/common');
+const { makeProvider, flush, fillBothSlots, homepageSession, homepageBody, homepageChunks } = require('../test-helpers/session');
 
 test('an expired session whose re-fetch fails stays in use', async () => {
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 5,
-    fetchImpl: async () => (++fetches === 1 ? { visitorId: 's1' } : null),
-  });
+  const provider = makeProvider(async () => (++fetches === 1 ? { visitorId: 's1' } : null), { poolSize: 1, maxAgeMs: 5 });
   const s1 = await provider.get();
   assert.equal(s1.visitorId, 's1');
   await new Promise((r) => setTimeout(r, 15)); // the slot goes stale
@@ -29,16 +22,30 @@ test('an expired session whose re-fetch fails stays in use', async () => {
 });
 
 test('VISITOR_DATA scan reads the first plain pair only', async (t) => {
-  // An unusable first token is a failed fetch: later pairs are
+  // A long first token is usable as stated; later pairs are
   // not read.
-  const overLongFirst = await homepageBody(t,
+  const longFirst = await homepageBody(t,
     `<script>{"VISITOR_DATA":"${'x'.repeat(600)}"}</script><script>{"VISITOR_DATA":"visitor-second"}</script>`
   );
-  assert.equal(overLongFirst, null);
-  const badCharsFirst = await homepageBody(t,
-    '<script>{"VISITOR_DATA":"has space"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
+  assert.equal(longFirst.visitorId.length, 600);
+  // A control character makes the first token unusable: a
+  // failed fetch, and later pairs are still not read.
+  const controlFirst = await homepageBody(t,
+    '<script>{"VISITOR_DATA":"bad\u0001token"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
   );
-  assert.equal(badCharsFirst, null);
+  assert.equal(controlFirst, null);
+  // A token Node cannot send in a header (past latin1) is
+  // likewise dropped before sending: a failed fetch, so the
+  // player fetch proceeds session-less instead of erroring.
+  const unsendable = await homepageBody(t,
+    '<script>{"VISITOR_DATA":"visitor-\u3042"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
+  );
+  assert.equal(unsendable, null);
+  // A latin1 token is header-sendable and kept as stated.
+  const latin1 = await homepageBody(t,
+    '<script>{"VISITOR_DATA":"visitor-\u00e9"}</script>'
+  );
+  assert.equal(latin1.visitorId, 'visitor-\u00e9');
   // The first pair wins over later ones.
   const firstUsable = await homepageBody(t,
     '<script>{"VISITOR_DATA":"visitor-first"}</script><script>{"VISITOR_DATA":"visitor-later"}</script>'
@@ -55,12 +62,7 @@ test('VISITOR_DATA scan reads the first plain pair only', async (t) => {
 
 test('replacement history is capped: old replacements are forgotten, recent ones answer', async () => {
   let fetches = 0;
-  const provider = createSessionProvider({
-    agent: null,
-    poolSize: 1,
-    maxAgeMs: 60_000,
-    fetchImpl: async () => ({ visitorId: `s${++fetches}` }),
-  });
+  const provider = makeProvider(async () => ({ visitorId: `s${++fetches}` }), { poolSize: 1 });
   const sessions = [await provider.get()];
   for (let i = 0; i < 20; i++) sessions.push(await provider.refresh(sessions[i]));
   const current = sessions[sessions.length - 1];
@@ -74,7 +76,7 @@ test('replacement history is capped: old replacements are forgotten, recent ones
   assert.equal(fetches, before);
 });
 
-test('token scan: plain pair split across chunks, unusable first pair fails', async (t) => {
+test('token scan: plain pair split across chunks, empty first pair fails', async (t) => {
   // The pair itself arrives split, key and token alike.
   const splitPair = await homepageChunks(t, [
     'x'.repeat(2_000),
@@ -84,31 +86,22 @@ test('token scan: plain pair split across chunks, unusable first pair fails', as
   ]);
   assert.equal(splitPair.visitorId, 'visitor-split');
 
-  // An over-long first token, unterminated for several chunks,
-  // fails the fetch once it ends; later pairs are not read.
-  const overLong = await homepageChunks(t, [
-    '<script>{"VISITOR_DATA":"',
-    'x'.repeat(300),
-    'x'.repeat(300),
-    '"}</script><script>{"VISITOR_DATA":"visitor-after-long"}</script>',
-  ]);
-  assert.equal(overLong, null);
-
-  // An empty first token fails the fetch the same way.
+  // An empty first token fails the fetch; later pairs are
+  // not read.
   const emptyFirst = await homepageChunks(t, [
     '<script>{"VISITOR_DATA":""}</script><script>{"VISITOR_DATA":"visitor-after"}</script>',
   ]);
   assert.equal(emptyFirst, null);
 
-  // A token at the length cap, split across chunks, is usable.
-  const atCap = 'y'.repeat(512);
+  // A long token split across chunks is usable as stated.
+  const long = 'y'.repeat(600);
   const capped = await homepageChunks(t, [
     '<script>{"VISITOR_DATA":"',
-    atCap.slice(0, 200),
-    atCap.slice(200),
+    long.slice(0, 200),
+    long.slice(200),
     '"}</script>',
   ]);
-  assert.equal(capped.visitorId, atCap);
+  assert.equal(capped.visitorId, long);
 });
 
 test('a small non-200 homepage body is drained, not destroyed; a large one destroys', async (t) => {
@@ -147,26 +140,15 @@ test('a small non-200 homepage body is drained, not destroyed; a large one destr
 });
 
 test('an escaped VISITOR_DATA inside a token is never picked up', async (t) => {
-  // The first plain pair's token carries spaces and backslashes,
-  // so it is unusable and the fetch fails; the escaped nested
-  // spelling and the later pair are not read, however the body
-  // is fragmented.
+  // The scan reads the first plain pair's token up to the next
+  // quote, escapes undecoded; the escaped nested spelling and
+  // the later pair are not the answer.
   const nested = '\\"VISITOR_DATA\\":\\"visitor-inside\\"';
   const body =
     `<script>{"VISITOR_DATA":"bad token ${nested} tail"}</script>` +
     '<script>{"VISITOR_DATA":"visitor-after"}</script>';
-  const nestedAt = body.indexOf(nested);
-  assert.notEqual(nestedAt, -1);
-  for (const split of [null, nestedAt, nestedAt + 1, nestedAt + nested.length]) {
-    const parts = split === null ? [body] : [body.slice(0, split), body.slice(split)];
-    const session = await homepageChunks(t, parts);
-    assert.equal(
-      session,
-      null,
-      `split ${split === null ? 'none (whole body)' : `at ${split}`}: ` +
-        'the escaped nested token is not the answer'
-    );
-  }
+  const session = await homepageBody(t, body);
+  assert.equal(session.visitorId, 'bad token \\');
 });
 
 test('background refresh returns the refused session itself when throttled or the landing fails', async () => {
@@ -176,9 +158,7 @@ test('background refresh returns the refused session itself when throttled or th
   // generation: the caller reads a different generation as a
   // landed replacement and deletes failure-cache entries on it.
   let offset = 0;
-  const realNow = Date.now;
-  Date.now = () => realNow() + offset;
-  try {
+  await withDateOffset(() => offset, async () => {
     const queue = [
       { visitorId: 's1' },
       { visitorId: 's2' },
@@ -187,12 +167,7 @@ test('background refresh returns the refused session itself when throttled or th
       null, // the landing fill fails
     ];
     let fetches = 0;
-    const provider = createSessionProvider({
-      agent: null,
-      poolSize: 2,
-      maxAgeMs: 3_600_000,
-      fetchImpl: async () => queue[fetches++],
-    });
+    const provider = makeProvider(async () => queue[fetches++], { maxAgeMs: 3_600_000 });
     const [s1, s2] = await fillBothSlots(provider);
     const sameA = await provider.refresh(s1, { background: true }); // slot 0 -> same (gen A)
     offset = 50_000;
@@ -214,110 +189,65 @@ test('background refresh returns the refused session itself when throttled or th
     const failed = await provider.refresh(sameB, { background: true });
     assert.equal(failed.generation, sameB.generation, 'landing failed: old session itself');
     assert.equal(fetches, 5, 'the shared fill ran once');
-  } finally {
-    Date.now = realNow;
-  }
+  });
 });
 
-test('a shared background replacement stamps every matching slot throttle', async () => {
+test('a fill landing after its slot was swapped does not overwrite the newer session', async () => {
+  // Both slots carry the same visitor id. Slot 0's expiry fill
+  // fails (arming its cooldown), so a refresh of the shared id
+  // starts its fill on slot 1. While that fill is in flight,
+  // slot 0's cooldown lapses and its own expiry fill starts.
+  // The refresh then lands and installs its session into both
+  // slots; slot 0's older fill landing afterwards must not
+  // overwrite the session the refresh just installed there.
   let offset = 0;
-  const realNow = Date.now;
-  Date.now = () => realNow() + offset;
-  try {
-    const queue = [
-      { visitorId: 's1' },
-      { visitorId: 's2' },
-      { visitorId: 'same' },
-      { visitorId: 'same' },
-      { visitorId: 'fresh' },
-      { visitorId: 'extra' },
-    ];
-    let fetches = 0;
-    const provider = createSessionProvider({
-      agent: null,
-      poolSize: 2,
-      maxAgeMs: 3_600_000,
-      fetchImpl: async () => queue[fetches++],
-    });
-    const [s1, s2] = await fillBothSlots(provider);
-    const sameA = await provider.refresh(s1, { background: true }); // slot 0 stamped at 0
-    offset = 50_000;
-    await provider.refresh(s2, { background: true }); // slot 1 stamped at 50s
-    // At 61s slot 0 is outside its window and slot 1 is inside:
-    // one shared replacement for both, stamped on both at 61s.
-    offset = 61_000;
-    const fresh = await provider.refresh(sameA, { background: true });
+  const deferreds = [];
+  const provider = makeProvider(() => new Promise((resolve) => deferreds.push(resolve)), { maxAgeMs: 10_000 });
+  await withDateOffset(() => offset, async () => {
+    const first = provider.get(); // fills both slots in parallel
+    await flush();
+    deferreds[0]({ visitorId: 'same' });
+    deferreds[1]({ visitorId: 'same' });
+    const gen1 = await first;
+    await flush();
+    const gen2 = await provider.get();
+    assert.notEqual(gen1.generation, gen2.generation);
+
+    offset = 11_000; // both slots expired
+    assert.equal((await provider.get()).generation, gen1.generation, 'stale slot 0 served');
+    await flush();
+    deferreds[2](null); // slot 0's expiry fill fails: cooldown armed
+    await flush();
+
+    const refresh = provider.refresh(gen1); // starter is slot 1
+    await flush();
+    offset = 42_000; // slot 0's cooldown has lapsed
+    assert.equal((await provider.get()).generation, gen2.generation, 'slot 1 joins the refresh fill');
+    assert.equal((await provider.get()).generation, gen1.generation, 'slot 0 starts its own fill');
+    await flush();
+
+    deferreds[3]({ visitorId: 'fresh' }); // the refresh lands in both slots
+    const fresh = await refresh;
     assert.equal(fresh.visitorId, 'fresh');
-    assert.equal(fetches, 5, 'one homepage fetch for both slots');
-    // At 111s the shared stamp is 50s old on both slots, so the
-    // next background replacement is throttled. Had slot 1 kept
-    // its 50s stamp, it would be outside its window here and a
-    // second replacement would run inside the shared minute.
-    offset = 111_000;
-    const throttled = await provider.refresh(fresh, { background: true });
-    assert.equal(throttled.generation, fresh.generation);
-    assert.equal(fetches, 5, 'both slots throttled from the shared stamp');
-  } finally {
-    Date.now = realNow;
-  }
+    deferreds[4]({ visitorId: 'stale-fill' }); // slot 0's older fill lands after
+    await flush();
+    await flush();
+
+    assert.equal((await provider.get()).visitorId, 'fresh', 'slot 1 holds the refresh session');
+    const slot0 = await provider.get();
+    assert.equal(slot0.visitorId, 'fresh', 'slot 0 was not overwritten by the older fill');
+    assert.equal(slot0.generation, fresh.generation);
+  });
 });
 
-test('a joined background replacement that fails refunds every matching slot throttle', async () => {
-  let offset = 0;
-  const realNow = Date.now;
-  Date.now = () => realNow() + offset;
-  try {
-    let release;
-    const gate = new Promise((r) => (release = r));
-    const queue = [
-      { visitorId: 's1' },
-      { visitorId: 's2' },
-      { visitorId: 'same' },
-      { visitorId: 'same' },
-      'gated-null',
-      { visitorId: 'other' },
-      { visitorId: 'probe-fresh' },
-    ];
-    let fetches = 0;
-    const provider = createSessionProvider({
-      agent: null,
-      poolSize: 2,
-      maxAgeMs: 100_000, // slot 0 stale at 100s, slot 1 at 75s of its own age
-      fetchImpl: async () => {
-        const next = queue[fetches++];
-        if (next === 'gated-null') {
-          await gate;
-          return null;
-        }
-        return next;
-      },
-    });
-    const [s1, s2] = await fillBothSlots(provider);
-    const sameA = await provider.refresh(s1, { background: true }); // slot 0 stamped at 0
-    offset = 50_000;
-    const sameB = await provider.refresh(s2, { background: true }); // slot 1 stamped at 50s
-    // At 61s a forced replacement of both matching slots (one
-    // homepage fetch) is in flight and failing; the background
-    // refresh joins it and stamps both slots at 61s.
-    offset = 61_000;
-    const forced = provider.refresh(sameA);
-    const joined = provider.refresh(sameA, { background: true });
-    release();
-    await forced;
-    assert.equal((await joined).generation, sameA.generation, 'the joined fill failed');
-    // Slot 0 goes stale and is refilled with a different id, so
-    // slot 1 can be probed on its own stamp. At 115s slot 1's
-    // refunded stamp (50s) is outside its window, while the
-    // joined stamp (61s) would still be inside it: the probe
-    // fetches only if the refund restored slot 1 too.
-    offset = 115_000;
-    assert.equal((await provider.get()).visitorId, 'same', 'stale slot 0 served');
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-    const probe = await provider.refresh(sameB, { background: true });
-    assert.equal(probe.visitorId, 'probe-fresh', 'slot 1 throttle was refunded');
-    assert.equal(fetches, 7);
-  } finally {
-    Date.now = realNow;
-  }
+test('a small homepage flush carrying the token is scanned as it lands', async (t) => {
+  // The body never ends after the flush: the token is found
+  // from that chunk alone, with no batching wait.
+  const session = await homepageSession(t, (socket) => {
+    const body = '<script>{"VISITOR_DATA":"visitor-flush"}</script>';
+    socket.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n');
+    socket.write(`${Buffer.byteLength(body).toString(16)}\r\n${body}\r\n`);
+    // No terminating chunk: the page stalls after the flush.
+  });
+  assert.equal(session.visitorId, 'visitor-flush');
 });

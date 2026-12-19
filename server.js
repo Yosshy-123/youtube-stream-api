@@ -1,29 +1,21 @@
 'use strict';
 // YouTube Stream API — speed-first, zero dependencies.
+// GET /api/stream?id=VIDEO_ID returns the fetched adaptive
+// streams as one JSON document, grouped by kind (streams.js
+// owns ordering; for audio, pick by track, not position alone).
 //
-//   GET /api/stream?id=VIDEO_ID -> one JSON document with the
-//   adaptive streams that could be fetched, grouped by kind:
-//     streams.video - video-only tracks, best first
-//     streams.audio - audio-only tracks. The leading group mixes
-//                     the default track with track: null entries
-//                     (surround, or a single track / no track info
-//                     from the source) by bitrate, best first;
-//                     other tracks follow, grouped by track with
-//                     groups ordered by their best bitrate.
-//                     Pick by track, not by position alone.
-//   Fetch routes: VISIONOS and ANDROID_VR are co-primaries whose
-//   formats are merged; IOS takes over only when VISIONOS fails,
-//   and IOS_PRODUCER runs only when every adaptive route fails.
+// Route roles are in clients.js; when each route runs is
+// service.js's rules, stated there only.
 //
-// This file wires the src/ modules together and owns the HTTP
-// server lifecycle (listen, timeouts, warmup, shutdown); the
-// module map is in docs/architecture.md.
+// This file wires src/ together and owns the HTTP lifecycle
+// (listen, timeouts, warmup, shutdown).
 
 const http = require('node:http');
+const https = require('node:https');
 const config = require('./src/config');
 const { createAgent } = require('./src/agent');
-const { createPlayerClient } = require('./src/player');
-const { createSessionProvider } = require('./src/session');
+const { createPlayerClient, MAX_IN_FLIGHT_DECODED_BYTES } = require('./src/player');
+const { createSessionProvider, fetchSession } = require('./src/session');
 const { limitConcurrency } = require('./src/limit');
 const { createTtlCache } = require('./src/cache');
 const { createStreamService } = require('./src/service');
@@ -35,16 +27,27 @@ const limitedPlayer = limitConcurrency(
     agent,
     apiKey: config.apiKey,
     timeoutMs: config.upstreamTimeoutMs,
+    requestImpl: https.request,
+    maxInFlightDecodedBytes: MAX_IN_FLIGHT_DECODED_BYTES,
   }),
   config.upstreamConcurrency
 );
-// service.js hands the limiter its queue-drop signal and lane
-// explicitly, in one options object; the player client itself
-// takes the signal as a plain argument.
-const fetchPlayer = (id, client, resolveSession, { signal, priority }) =>
-  limitedPlayer([id, client, resolveSession, signal], { signal, priority });
-const cache = createTtlCache({ ttlMs: config.cacheTtlMs, maxEntries: config.cacheMaxEntries, maxBytes: config.cacheMaxBytes });
-const session = createSessionProvider({ agent, poolSize: config.sessionPoolSize, maxAgeMs: config.sessionMaxAgeMs });
+// One call shape across service.js, the limiter and the
+// player client: the options object carries the queue-drop
+// signal and the lane; the player reads the signal from it.
+const fetchPlayer = (id, client, resolveSession, options) =>
+  limitedPlayer([id, client, resolveSession, options], options);
+const cache = createTtlCache({
+  ttlMs: config.cacheTtlMs,
+  maxEntries: config.cacheMaxEntries,
+  maxBytes: config.cacheMaxBytes,
+});
+const session = createSessionProvider({
+  agent,
+  poolSize: config.sessionPoolSize,
+  maxAgeMs: config.sessionMaxAgeMs,
+  fetchImpl: fetchSession,
+});
 const service = createStreamService({
   fetchPlayer,
   cache,
@@ -53,7 +56,6 @@ const service = createStreamService({
   refusalCooldownMs: config.refusalCooldownMs,
   failureCacheMs: config.failureCacheMs,
   goneCacheMs: config.goneCacheMs,
-  bodyCacheTtlMs: config.cacheTtlMs,
 });
 
 const handler = createHandler(service, {
@@ -61,21 +63,17 @@ const handler = createHandler(service, {
   bodyCacheMaxBytes: config.bodyCacheMaxBytes,
 });
 
-// In-flight requests per socket, for shutdown: pipelined
-// requests are counted individually, and a socket is idle only
-// when its count reaches zero.
+// In-flight count per socket, for shutdown. Pipelined requests
+// count individually; a socket is idle only at zero.
 const sockets = new Set();
-const inFlight = new Map(); // socket -> in-flight request count
+const inFlight = new Map();
 let shuttingDown = false;
 const destroyIfIdle = (socket) => {
   if ((inFlight.get(socket) ?? 0) === 0) socket.destroy();
 };
-// Count one in-flight response on a socket until its emitter
-// settles ('close' for a normal response; 'finish' or 'close',
-// whichever first, for a CONNECT answer written to the socket
-// itself). Shutdown destroys only sockets whose count is zero.
+// Count one response until its emitter settles ('close', or
+// 'finish'/'close' first for the raw CONNECT answer).
 function trackInFlight(socket, emitter, event = 'close') {
-  if (!socket) return;
   inFlight.set(socket, (inFlight.get(socket) ?? 0) + 1);
   let released = false;
   const release = () => {
@@ -85,8 +83,8 @@ function trackInFlight(socket, emitter, event = 'close') {
     if (remaining > 0) inFlight.set(socket, remaining);
     else inFlight.delete(socket);
     if (shuttingDown && remaining === 0) {
-      // Recheck next tick, after any pipelined request already
-      // received has registered its own count.
+      // Next tick, after an already-received pipelined request
+      // has registered its own count.
       setImmediate(() => destroyIfIdle(socket));
     }
   };
@@ -95,28 +93,17 @@ function trackInFlight(socket, emitter, event = 'close') {
 }
 function handleRequest(req, res) {
   trackInFlight(req.socket, res);
-  // The handler answers its own failures; this is only the
-  // last resort for a rejection escaping it, so one such
-  // request destroys its connection instead of surfacing as
-  // an unhandled rejection that can take the process down.
+  // Last resort for a rejection escaping the handler: destroy
+  // this connection rather than risk an unhandled rejection.
   const destroyConnection = () => {
-    try {
-      res.destroy();
-    } catch {
-      // Destroying a dead response is best-effort only.
-    }
-    req.socket?.destroy();
+    res.destroy();
+    req.socket.destroy();
   };
-  try {
-    handler(req, res).catch(destroyConnection);
-  } catch {
-    destroyConnection();
-  }
+  handler(req, res).catch(destroyConnection);
 }
-// maxHeaderSize is pinned to the documented 16KiB: left to the
-// runtime default, an operator's NODE_OPTIONS could silently
-// move the 431 boundary the API document states.
-const server = http.createServer({ maxHeaderSize: 16_384 }, handleRequest);
+// Pinned (config.js) so NODE_OPTIONS cannot move the 431
+// boundary.
+const server = http.createServer({ maxHeaderSize: config.maxHeaderSizeBytes }, handleRequest);
 server.on('connection', (socket) => {
   sockets.add(socket);
   socket.once('close', () => {
@@ -125,27 +112,21 @@ server.on('connection', (socket) => {
   });
   if (shuttingDown) socket.destroy();
 });
-// This API never reads a request body, so Expect: 100-continue
-// gets the final response directly, not a 100 inviting a body.
-// The handler judges as usual, in order: unknown path 404, then
-// non-GET 405, then a bad id 400. A declared body closes the
-// connection after the response.
+// No request body is ever read, so Expect: 100-continue gets
+// the final response directly. Judgment order is the
+// handler's (path, method, id); a declared body closes the
+// connection after the response (app.js).
 server.on('checkContinue', handleRequest);
-// CONNECT is the exception to that order: always 405 with
-// Allow: GET, whatever path it names, and the connection closes
-// — there is no tunnel to hand the socket to.
+// CONNECT is the exception: always 405 with Allow: GET, and
+// the connection closes — there is no tunnel to hand over.
 server.on('connect', (req, socket) => {
-  // Counted like any other response: a shutdown starting while
-  // this answer is still flushing must not destroy the socket
-  // under it as idle.
+  // Counted, so shutdown does not destroy the socket mid-flush.
   trackInFlight(socket, socket, 'finish');
   const startedAt = process.hrtime.bigint();
   const body = JSON.stringify({ error: 'method not allowed' });
   socket.on('error', () => {});
-  // The same headers the handler's JSON responses carry
-  // (app.js), spelled onto the raw socket: there is no
-  // ServerResponse here to writeHead on, and no Date header
-  // is added for us.
+  // Same JSON headers as the handler's (app.js), spelled onto
+  // the raw socket; no Date is added for us here.
   const headers = jsonResponseHeaders(startedAt, Buffer.byteLength(body), {
     closeConnection: true,
     extraHeaders: { Allow: 'GET' },
@@ -160,22 +141,19 @@ server.on('connect', (req, socket) => {
     ].join('\r\n')
   );
 });
-// Ordered keepAlive (75s idle reuse) < headers (80s) < request
-// (90s, headers plus body), so no bound silently caps an earlier
-// phase. They cover receiving only: a fully received request
-// waiting in the uncapped upstream queue is never reaped by them.
+// Ordered keepAlive < headers < request, so no bound caps an
+// earlier phase. Receiving only: a fully received request
+// waiting in the upstream queue is never reaped by them.
+// Values are design choices.
 server.keepAliveTimeout = 75_000;
 server.headersTimeout = 80_000;
 server.requestTimeout = 90_000;
-// Reap stalled connections near their deadline, not up to the
-// 30s default checking interval past it.
+// Reap stalled connections near their deadline (design choice).
 server.connectionsCheckingInterval = 5_000;
-// A listen failure (port already in use, permission denied) is a
-// startup error: log it and exit non-zero instead of crashing on
-// an unhandled 'error' event or, worse, running without a socket.
-// Once listening, that handler is replaced: a later server error
-// is not a listen failure and must neither be reported as one nor
-// take a serving process down.
+// A listen failure is a startup error: log and exit non-zero.
+// Once listening, the handler is replaced — a later server
+// error is not a listen failure and must not take a serving
+// process down.
 const onListenError = (err) => {
   console.error(`youtube-stream-api failed to listen on :${config.port}: ${err.message}`);
   process.exit(1);
@@ -186,27 +164,31 @@ server.listen(config.port, () => {
   server.on('error', (err) => console.error(`youtube-stream-api server error: ${err.message}`));
   console.log(`youtube-stream-api listening on :${config.port}`);
   // Warm the session pool only after listening succeeds, so a
-  // process that fails to bind spends no upstream session
-  // fetches (the scarce resource) on its way out. Fire-and-
-  // forget, and no player fetch is spent on warmup.
-  for (let i = 0; i < config.sessionPoolSize; i++) session.get().catch(() => {});
+  // failed bind spends no session fetches. No player fetch is
+  // spent on warmup.
+  for (let i = 0; i < config.sessionPoolSize; i++) session.get();
 });
 
-// Graceful shutdown: stop accepting, let in-flight responses
-// finish, and destroy every idle socket — including ones that
-// sent nothing or never completed headers, which
-// closeIdleConnections alone leaves. Finished responses close
-// their socket via handleRequest; the sweep backstops any socket
-// that goes idle without that transition. After 10s, or on a
-// second signal of either kind, exit immediately (code 0).
+// Shutdown: stop accepting, let in-flight responses finish,
+// and destroy idle sockets — including ones that sent nothing
+// or never completed headers, which closeIdleConnections alone
+// leaves. A response finishing during shutdown destroys its
+// socket once its count reaches zero (trackInFlight, rechecked
+// next tick); the sweep backstops sockets that go idle without
+// that transition. After the grace period, or on a second
+// signal, exit immediately (code 0). Intervals are design
+// choices.
 function shutdown() {
   if (shuttingDown) process.exit(0);
   shuttingDown = true;
   server.close(() => process.exit(0));
-  server.closeIdleConnections?.();
+  server.closeIdleConnections();
   for (const socket of sockets) destroyIfIdle(socket);
+  // Unref'd, like the force-exit timer: the listening server
+  // and any live sockets hold the process; these only bound
+  // the shutdown wait.
   const sweep = setInterval(() => {
-    server.closeIdleConnections?.();
+    server.closeIdleConnections();
     for (const socket of sockets) destroyIfIdle(socket);
   }, 100);
   sweep.unref();
