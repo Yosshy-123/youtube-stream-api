@@ -15,10 +15,13 @@
 //   classification.
 // - sessionUsed: service.js, for background replacement;
 //   stripped before the error is retained or surfaced.
-// - failedAt / fromFailureCache: service.js failure-cache
-//   bookkeeping. A failure-cache hit is a fresh error
-//   carrying code/message/upstreamStatusCode/restricted
-//   copied from the stored one, never the stored object.
+// - failedAt / fromFailureCache / failureCacheEntry:
+//   service.js failure-cache bookkeeping. A failure-cache
+//   hit is a fresh error carrying
+//   code/message/upstreamStatusCode/restricted copied from
+//   the stored one, never the stored object;
+//   failureCacheEntry is the stored entry it was copied
+//   from, carried for gone alignment at round end.
 // - cached: service.js, whether every answer came from
 //   cache; read by app.js for X-Cache.
 // Only isHttpError failures enter the failure cache: an
@@ -33,6 +36,6 @@ const isHttpError = (e) =>
 // code, so no layer mistakes one for an upstream answer worth
 // caching. Any error bearing the name counts, ours or foreign.
 const abortError = () => new DOMException('client disconnected', 'AbortError');
-const isAbortError = (e) => e.name === 'AbortError';
+const isAbortError = (e) => e?.name === 'AbortError';
 
 module.exports = { httpError, isHttpError, abortError, isAbortError };

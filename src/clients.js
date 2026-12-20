@@ -5,9 +5,9 @@
 // appear in:
 //
 //   key           clientName    role
-//   visionos      VISIONOS      adaptive co-primary; the track
+//   visionos      VISIONOS      adaptive main route; the track
 //                               source.
-//   android_vr    ANDROID_VR    adaptive co-primary, merged with
+//   android_vr    ANDROID_VR    adaptive main route, merged with
 //                               VISIONOS; the surround-audio
 //                               source. No other client replaces
 //                               this role, so its failure alone

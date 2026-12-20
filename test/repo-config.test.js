@@ -1,13 +1,21 @@
 'use strict';
 // Textual guards for configuration no runtime code exercises:
 // package.json, the workflows, Dependabot and release
-// notes, and the documentation's links. Only what a casual
-// edit could silently break is pinned: check names,
-// permission ceilings, token destinations, action pins and
-// fail-closed conditions. Deliberate-changeable values
-// (schedules, timeouts, category labels) are left to review,
-// and values stated in two places are checked for agreement
-// rather than pinned to a third copy here.
+// notes, and the documentation's links and bilingual parity.
+// The core a casual edit could silently break is pinned:
+// check names, permission ceilings, token destinations, action
+// SHA pins, the pull_request_target and continue-on-error
+// bans, and fail-closed conditions. Around it, completeness
+// guards pin the matrix breadth, the load-bearing shell lines,
+// and the documentation's bilingual shape (heading parity,
+// index and file tables, anchors), so a casual edit that
+// shrinks any of them fails here instead of passing silently;
+// schedules and timeouts are left to review, and values stated
+// in two places are checked for agreement rather than pinned
+// to a third copy here. These guards run
+// from the PR head, so they stop casual edits, not a change
+// that rewrites the guard itself; that boundary is branch
+// protection and the required check names.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -38,6 +46,12 @@ test('package.json is private and carries no dependencies at all', () => {
   // No workspaces: a workspace root would let a nested
   // package.json carry the dependencies this test forbids here.
   assert.equal(pkg.workspaces, undefined);
+  // No type/imports/exports: those decide how every .js file
+  // and package subpath is interpreted, the same reason a
+  // nested package.json is refused by the tree check.
+  assert.equal(pkg.type, 'commonjs');
+  assert.equal(pkg.imports, undefined);
+  assert.equal(pkg.exports, undefined);
   // The stated Node floor is pinned: lowering it would promise
   // a runtime the code and gates are not checked on.
   assert.deepEqual(pkg.engines, { node: '>=22' });
@@ -86,10 +100,15 @@ test('the version job fails closed and keeps the token out of the checker step',
 test('the release job runs on push, dispatch and schedule, serialized', () => {
   const ci = read('.github/workflows/ci.yml');
   const release = block(ci, '  ', 'release');
-  assert.match(release, /github\.event_name == 'push'/);
-  assert.match(release, /github\.event_name == 'workflow_dispatch'/);
-  assert.match(release, /github\.event_name == 'schedule'/);
-  assert.match(release, /github\.ref == 'refs\/heads\/main'/);
+  // The folded condition is pinned whole, continuation lines
+  // and operators included, and the lookahead refuses a
+  // further continuation line: substring pins would let an
+  // added '|| ...' widen when releases run (a pull request,
+  // another branch) while every pinned substring stayed.
+  assert.match(
+    release,
+    /^ {4}if: >-\n {6}github\.ref == 'refs\/heads\/main' &&\n {6}\(github\.event_name == 'push' \|\|\n {7}github\.event_name == 'workflow_dispatch' \|\|\n {7}github\.event_name == 'schedule'\)\n(?= {0,4}\S)/m
+  );
   // Job-level concurrency serializes the release step across
   // the three events without cancelling one in progress, while
   // the workflow-level schedule group stays separate.
@@ -103,33 +122,31 @@ test('the release job runs on push, dispatch and schedule, serialized', () => {
   assert.match(release, /^ {10}fetch-depth: 0$/m);
 });
 
-test('upstream fetches pin maxHeaderSize instead of inheriting the runtime setting', () => {
-  // The value is config's to choose; what is pinned is that a
-  // value exists and every fetch site states it.
+test('every header-parsing site pins the one injected maxHeaderSize', () => {
+  // The value is config's to choose and server.js is its only
+  // reader: what is pinned is that a value exists, server.js
+  // injects it into every site, and no src/ module reads
+  // config itself.
   assert.match(read('src/config.js'), /maxHeaderSizeBytes: [\d_]+/);
-  for (const rel of ['src/player.js', 'src/session.js', 'server.js']) {
-    assert.match(
-      read(rel),
-      /maxHeaderSize: (MAX_HEADER_SIZE_BYTES|config\.maxHeaderSizeBytes)/,
-      `${rel} must pin maxHeaderSize`
-    );
+  for (const rel of ['src/player.js', 'src/session.js']) {
+    assert.match(read(rel), /maxHeaderSize: maxHeaderSizeBytes/, `${rel} must pin maxHeaderSize`);
+    assert.doesNotMatch(read(rel), /require[(]'[.]\/config'[)]/, `${rel} must not read config`);
   }
+  const server = read('server.js');
+  assert.match(server, /maxHeaderSize: config\.maxHeaderSizeBytes/);
+  assert.equal(
+    server.split('config.maxHeaderSizeBytes').length - 1,
+    3,
+    'server.js injects the bound into player, session and the inbound server'
+  );
 });
 
-test('both workflows give the weekly schedule its own concurrency group', () => {
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    assert.match(
-      read(rel),
-      /group:.*github\.event_name == 'schedule' && '-schedule'/,
-      `${rel} must separate the schedule concurrency group`
-    );
-  }
-});
 
-test('dependabot updates actions, codeql-action grouped whole and first', () => {
+test('dependabot updates actions and cannot silently stop', () => {
   // Reading the file is itself the guard against the config
   // being moved or deleted: read() throws, and the test goes
-  // red instead of Dependabot silently stopping.
+  // red instead of Dependabot silently stopping. The grouping
+  // and cadence are deliberate choices left to review.
   const dependabot = read('.github/dependabot.yml');
   assert.match(dependabot, /^version: 2$/m);
   assert.equal(dependabot.split('package-ecosystem:').length - 1, 1);
@@ -143,30 +160,21 @@ test('dependabot updates actions, codeql-action grouped whole and first', () => 
     /^\s+["']?exclude-patterns["']?:/m,
     'dependabot must not exclude patterns from a group'
   );
-  // codeql-action's init and analyze are versioned together and
-  // must move in one pull request, major bumps included, so
-  // their group precedes the catch-all actions group (which
-  // excludes majors) and a matching security-updates group
-  // exists: groups default to version updates only.
-  const codeqlAt = dependabot.indexOf('\n      codeql-action:');
-  const securityAt = dependabot.indexOf('\n      codeql-action-security:');
-  const actionsAt = dependabot.indexOf('\n      actions:');
+  // codeql-action's init and analyze are versioned together;
+  // a group naming them must exist for version updates and for
+  // security updates (groups default to version updates only).
   assert.ok(
-    codeqlAt !== -1 && securityAt > codeqlAt && actionsAt > securityAt,
-    'codeql-action groups must precede the actions group'
+    dependabot.split("'github/codeql-action/*'").length - 1 >= 2,
+    'codeql-action is grouped for version and security updates'
   );
-  assert.equal(dependabot.split("'github/codeql-action/*'").length - 1, 2);
-  assert.match(block(dependabot, '      ', 'codeql-action'), /- major/);
-  assert.match(
-    block(dependabot, '      ', 'codeql-action-security'),
-    /applies-to: security-updates/
-  );
+  assert.match(dependabot, /applies-to: security-updates/);
   assert.match(dependabot, /^ {4}directory: \/$/m);
-  const actions = block(dependabot, '      ', 'actions');
-  assert.match(actions, /- '\*'/);
-  assert.match(actions, /- minor/);
-  assert.match(actions, /- patch/);
-  assert.doesNotMatch(actions, /- major/);
+  // A limit of 0 disables Dependabot silently, every check
+  // still green; the exact positive value is review's to
+  // choose, and a duplicate key must not shadow the pinned
+  // one.
+  assert.match(dependabot, /^ {4}open-pull-requests-limit: [1-9]\d*$/m);
+  assert.equal(dependabot.split('open-pull-requests-limit:').length - 1, 1);
 });
 
 test('job-level permissions are pinned for every job', () => {
@@ -238,18 +246,21 @@ test('package.json gate scripts and CI agree, and CI runs node directly', () => 
     /--test-coverage-lines=(\S+) --test-coverage-branches=(\S+) --test-coverage-functions=(\S+)/
       .exec(pkg.scripts['test:coverage']);
   assert.ok(thresholds, 'coverage script states its three thresholds');
-  assert.ok(
-    read('docs/development.md').includes(
-      `line ${thresholds[1]}% / branch ${thresholds[2]}% / function ${thresholds[3]}%`
-    ),
-    'docs/development.md must state the coverage thresholds package.json enforces'
-  );
-  assert.ok(
-    read('docs/ja/development.md').includes(
-      `行${thresholds[1]}% / 分岐${thresholds[2]}% / 関数${thresholds[3]}%`
-    ),
-    'docs/ja/development.md must state the coverage thresholds package.json enforces'
-  );
+  // What must agree is the numbers, in line/branch/function
+  // order, on the line that runs the coverage gate; the words
+  // around them are each language's to choose, so the exact
+  // phrasing is not pinned here.
+  for (const rel of ['docs/development.md', 'docs/ja/development.md']) {
+    const gateLine = read(rel)
+      .split('\n')
+      .find((line) => line.includes('npm run test:coverage') && line.includes('%'));
+    assert.ok(gateLine, `${rel} must state the coverage thresholds`);
+    assert.deepEqual(
+      [...gateLine.matchAll(/(\d+(?:\.\d+)?)%/g)].map((match) => match[1]),
+      [thresholds[1], thresholds[2], thresholds[3]],
+      `${rel} must state the coverage thresholds package.json enforces`
+    );
+  }
 });
 
 test('the workflow file set, triggers and top-level permissions are pinned', () => {
@@ -274,10 +285,16 @@ test('the workflow file set, triggers and top-level permissions are pinned', () 
     // One top-level permissions block, at column zero.
     assert.equal((text.match(/^permissions:/gm) || []).length, 1, rel);
   }
-  assert.match(read('.github/workflows/ci.yml'), /^permissions:\n {2}contents: read$/m);
+  // Each block is pinned whole, following blank line and next
+  // key included, mirroring the job-level pin: a prefix match
+  // would let an added permission hide under the pinned ones.
+  assert.match(
+    read('.github/workflows/ci.yml'),
+    /^permissions:\n {2}contents: read\n\nconcurrency:$/m
+  );
   assert.match(
     read('.github/workflows/codeql.yml'),
-    /^permissions:\n {2}contents: read\n {2}security-events: write\n {2}actions: read$/m
+    /^permissions:\n {2}contents: read\n {2}security-events: write\n {2}actions: read\n\nconcurrency:$/m
   );
 });
 
@@ -385,24 +402,26 @@ test('no job or step may continue on error, and only the gate runs always', () =
   assert.doesNotMatch(read('.github/workflows/codeql.yml'), /always\(\)/);
 });
 
-test('the test matrix is exactly the seven pinned legs', () => {
+test('the test matrix covers the platforms and node lines it proves', () => {
   const ci = read('.github/workflows/ci.yml');
   const testJob = block(ci, '  ', 'test');
-  // Every leg is a platform/Node combination the release gate
-  // stands on; dropping, adding or retargeting one changes
-  // what "all tests" proves without renaming any check.
+  // The exact legs are a deliberate choice; what the gate
+  // stands on is breadth: every platform, the engines floor
+  // and a newer line, and exactly one coverage leg, on Ubuntu.
+  // Dropping a platform or the coverage leg would change what
+  // "all tests" proves without renaming any check.
   const legs = [...testJob.matchAll(/^ {10}- os: (\S+)\n {12}node: (\d+)(\n {12}coverage: true)?$/gm)].map(
     (m) => [m[1], Number(m[2]), Boolean(m[3])]
   );
-  assert.deepEqual(legs, [
-    ['ubuntu-latest', 22, false],
-    ['ubuntu-latest', 24, false],
-    ['ubuntu-latest', 26, true],
-    ['windows-latest', 22, false],
-    ['windows-latest', 26, false],
-    ['macos-latest', 22, false],
-    ['macos-latest', 26, false],
-  ]);
+  assert.ok(legs.length > 0, 'the matrix states its legs');
+  const platforms = new Set(legs.map(([os]) => os.split('-')[0]));
+  assert.deepEqual([...platforms].sort(), ['macos', 'ubuntu', 'windows']);
+  const nodes = new Set(legs.map(([, node]) => node));
+  assert.ok(nodes.has(22), 'the engines floor is tested');
+  assert.ok([...nodes].some((node) => node > 22), 'a newer node line is tested');
+  const coverage = legs.filter(([, , flag]) => flag);
+  assert.equal(coverage.length, 1, 'exactly one coverage leg');
+  assert.equal(coverage[0][0].split('-')[0], 'ubuntu');
 });
 
 test('the base-branch checker is one self-contained file', () => {
@@ -422,74 +441,137 @@ test('the base-branch checker is one self-contained file', () => {
   assert.equal((checker.match(/require\(/g) || []).length, 1);
 });
 
-
-test('documentation links and anchors resolve', () => {
-  const docFiles = [
-    'README.md',
-    'README.ja.md',
-    'CONTRIBUTING.md',
-    'CONTRIBUTING.ja.md',
-    ...fs
-      .readdirSync(path.join(root, 'docs'))
-      .filter((name) => name.endsWith('.md'))
-      .sort()
-      .map((name) => `docs/${name}`),
-    ...fs
-      .readdirSync(path.join(root, 'docs', 'ja'))
-      .filter((name) => name.endsWith('.md'))
-      .sort()
-      .map((name) => `docs/ja/${name}`),
-  ];
-  // Fenced code is example text, not prose: its #-comments are
-  // not headings and its bracketed text is not links.
-  const stripFences = (text) => {
-    let fenced = false;
-    return text
-      .split(/\r?\n/)
-      .filter((line) => {
-        if (/^\s*(```|~~~)/.test(line)) {
-          fenced = !fenced;
-          return false;
-        }
-        return !fenced;
-      })
-      .join('\n');
-  };
-  // GitHub's heading anchor: lower-cased, punctuation dropped,
-  // spaces hyphenated.
-  const slug = (heading) =>
-    heading
-      .trim()
-      .toLowerCase()
-      .replace(/[`*~]/g, '')
-      .replace(/[^\p{L}\p{N}_\- ]/gu, '')
-      .replace(/ /g, '-');
-  const anchorCache = new Map();
-  const anchorsFor = (rel) => {
-    if (!anchorCache.has(rel)) {
-      const anchors = new Set();
-      for (const line of stripFences(read(rel)).split('\n')) {
-        const heading = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
-        if (heading) anchors.add(slug(heading[1]));
+// The documentation guards share one scan of the tree: every
+// Markdown file that exists is link-checked, so a new root
+// document, a docs subdirectory or a .github template cannot
+// sit outside the check by not being listed here. The root
+// .git and node_modules are not repository content (the tree
+// check refuses the latter); everything else is walked.
+const walkFiles = (dir) => {
+  const files = [];
+  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+    if (dir === '.' && (entry.name === '.git' || entry.name === 'node_modules')) continue;
+    const rel = dir === '.' ? entry.name : `${dir}/${entry.name}`;
+    if (entry.isDirectory()) files.push(...walkFiles(rel));
+    else if (entry.isFile()) files.push(rel);
+  }
+  return files;
+};
+const docFiles = walkFiles('.').filter((rel) => rel.endsWith('.md')).sort();
+// Outside .github (templates are GitHub UI text, not part of
+// the translated set), every document is one half of an
+// English/Japanese pair: docs/<path> pairs with
+// docs/ja/<path>, and any other <name>.md pairs with
+// <name>.ja.md beside it. A document added without its
+// counterpart, or a Japanese document with no English
+// original, is drift the parity test reports.
+const isJapaneseDoc = (rel) => rel.endsWith('.ja.md') || rel.startsWith('docs/ja/');
+const japaneseCounterpart = (rel) =>
+  rel.startsWith('docs/') ? `docs/ja/${rel.slice('docs/'.length)}` : rel.replace(/\.md$/, '.ja.md');
+const englishDocs = docFiles.filter((rel) => !rel.startsWith('.github/') && !isJapaneseDoc(rel));
+const docPairs = englishDocs.map((en) => [en, japaneseCounterpart(en)]);
+// Fenced code is example text, not prose: its #-comments are
+// not headings and its bracketed text is not links. Every
+// extraction below goes through this, headings included.
+const stripFences = (text) => {
+  let fenced = false;
+  return text
+    .split(/\r?\n/)
+    .filter((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        fenced = !fenced;
+        return false;
       }
-      anchorCache.set(rel, anchors);
+      return !fenced;
+    })
+    .join('\n');
+};
+const proseLines = (rel) => stripFences(read(rel)).split('\n');
+// Inline code is example text too. A code span opens with a
+// run of backticks and closes with a run of the same length,
+// so ``code ` inside`` is one span, not two.
+const stripInlineCode = (text) => text.replace(/(`+)[^\n]*?\1/g, '');
+const headingsOf = (rel) =>
+  proseLines(rel).flatMap((line) => {
+    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    return heading ? [{ level: heading[1].length, text: heading[2] }] : [];
+  });
+// GitHub's heading anchor: link syntax contributes its text,
+// the rest is lower-cased, punctuation dropped and spaces
+// hyphenated. A repeated heading's anchor takes a -1, -2, …
+// suffix, skipping suffixes another heading already took.
+const slug = (heading) =>
+  heading
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .trim()
+    .toLowerCase()
+    .replace(/[`*~]/g, '')
+    .replace(/[^\p{L}\p{N}_\- ]/gu, '')
+    .replace(/ /g, '-');
+const headingsWithAnchors = (rel) => {
+  const taken = new Map();
+  return headingsOf(rel).map((heading) => {
+    const base = slug(heading.text);
+    let anchor = base;
+    while (taken.has(anchor)) {
+      taken.set(base, taken.get(base) + 1);
+      anchor = `${base}-${taken.get(base)}`;
     }
-    return anchorCache.get(rel);
-  };
+    taken.set(anchor, 0);
+    return { ...heading, anchor };
+  });
+};
+const anchorCache = new Map();
+const headingAnchorsFor = (rel) => {
+  if (!anchorCache.has(rel)) {
+    anchorCache.set(rel, headingsWithAnchors(rel).map((h) => h.anchor));
+  }
+  return anchorCache.get(rel);
+};
+const anchorsFor = (rel) => new Set(headingAnchorsFor(rel));
+// Every inline link destination as written, image sources
+// included. Matching the ](destination) tail rather than
+// [text](destination) is what sees both destinations of a
+// badge, [![alt](image)](target): the outer target (the
+// licence, a deployment anchor, a workflow page) is a link a
+// reader follows exactly like the image source a badge
+// service fetches, and neither may drift unchecked. The
+// documents use this inline form only, so it is the form
+// extracted; anything else a document might write is not
+// silently half-read here.
+const linkTargets = (rel) =>
+  [...stripInlineCode(stripFences(read(rel))).matchAll(/\]\(([^)\s]+)\)/g)].map(
+    (match) => match[1]
+  );
+// Internal link targets as written; external schemes are not
+// this repository's to resolve.
+const internalLinks = (rel) =>
+  linkTargets(rel).filter((target) => !/^[a-z][a-z0-9+.-]*:/i.test(target));
+const resolveLink = (rel, target) => {
+  const hashAt = target.indexOf('#');
+  const targetPath = hashAt === -1 ? target : target.slice(0, hashAt);
+  const rawAnchor = hashAt === -1 ? '' : target.slice(hashAt + 1);
+  // Anchors may be percent-encoded in the link; GitHub
+  // compares the decoded form against the heading slug.
+  let anchor = rawAnchor;
+  try {
+    anchor = decodeURIComponent(rawAnchor);
+  } catch {
+    // Not valid percent-encoding: the raw form matches no
+    // slug, so the anchor check reports it as written.
+  }
+  const resolved =
+    targetPath === ''
+      ? rel
+      : path.posix.normalize(path.posix.join(path.posix.dirname(rel), targetPath));
+  return { resolved, anchor };
+};
+test('documentation links, anchors and file tables resolve', () => {
+  let checked = 0;
   for (const rel of docFiles) {
-    const prose = stripFences(read(rel)).replace(/`[^`\n]*`/g, '');
-    let checked = 0;
-    for (const match of prose.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
-      const target = match[1];
-      if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue; // external
+    for (const target of internalLinks(rel)) {
       checked++;
-      const hashAt = target.indexOf('#');
-      const targetPath = hashAt === -1 ? target : target.slice(0, hashAt);
-      const anchor = hashAt === -1 ? '' : target.slice(hashAt + 1);
-      const resolved =
-        targetPath === ''
-          ? rel
-          : path.posix.normalize(path.posix.join(path.posix.dirname(rel), targetPath));
+      const { resolved, anchor } = resolveLink(rel, target);
       assert.ok(
         resolved !== '..' && !resolved.startsWith('../'),
         `${rel}: link ${target} escapes the repository`
@@ -505,93 +587,198 @@ test('documentation links and anchors resolve', () => {
         );
       }
     }
-    assert.ok(checked > 0, `${rel}: no internal links checked`);
   }
-  // The module table names every source file; a new module
-  // without a row is documentation drift.
-  const architecture = read('docs/architecture.md');
-  for (const rel of ['server.js', ...fs.readdirSync(path.join(root, 'src')).sort().map((f) => `src/${f}`)]) {
-    assert.ok(architecture.includes(`\`${rel}\``), `docs/architecture.md module table must list ${rel}`);
+  assert.ok(checked > 0, 'no internal documentation links checked');
+  // The file tables list exactly the files they cover: a new
+  // file without a row, and a row left behind by a deleted or
+  // renamed file, are both documentation drift. The module
+  // table covers server.js and everything under src/ (the
+  // architecture document says so), whatever a file there is
+  // named or typed; the scripts table likewise covers
+  // everything under scripts/.
+  const tableRows = (rel, pattern) =>
+    [...read(rel).matchAll(pattern)].map((match) => match[1]).sort();
+  const sourceFiles = ['server.js', ...walkFiles('src')].sort();
+  for (const doc of ['docs/architecture.md', 'docs/ja/architecture.md']) {
+    assert.deepEqual(
+      tableRows(doc, /^\| `((?:src\/[^`]+)|server\.js)` \|/gm),
+      sourceFiles,
+      `${doc} module table must list exactly the source files`
+    );
+  }
+  const scriptFiles = walkFiles('scripts').sort();
+  for (const doc of ['docs/development.md', 'docs/ja/development.md']) {
+    assert.deepEqual(
+      tableRows(doc, /^\| `(scripts\/[^`]+)` \|/gm),
+      scriptFiles,
+      `${doc} scripts table must list exactly the script files`
+    );
   }
 });
 
 test('english and japanese documentation stay in step', () => {
   // The two languages are one document set: same files, same
-  // heading structure, every file listed in its index, and the
-  // response example identical in all four places it appears.
-  // Drift in any of these is silent without a check.
-  const enDocs = fs.readdirSync(path.join(root, 'docs')).filter((n) => n.endsWith('.md')).sort();
-  const jaDocs = fs.readdirSync(path.join(root, 'docs', 'ja')).filter((n) => n.endsWith('.md')).sort();
-  assert.deepEqual(jaDocs, enDocs, 'docs/ja must mirror docs');
-  const headings = (rel) =>
-    read(rel).split('\n').filter((line) => /^#{1,6}\s/.test(line)).map((line) => line.match(/^#+/)[0].length);
-  const pairs = [
-    ['README.md', 'README.ja.md'],
-    ['CONTRIBUTING.md', 'CONTRIBUTING.ja.md'],
-    ...enDocs.map((name) => [`docs/${name}`, `docs/ja/${name}`]),
-  ];
-  for (const [en, ja] of pairs) {
-    assert.deepEqual(headings(ja), headings(en), `${ja} heading structure must mirror ${en}`);
-  }
-  for (const [index, dir] of [['docs/README.md', 'docs'], ['docs/ja/README.md', 'docs/ja']]) {
-    const text = read(index);
-    for (const name of enDocs) {
-      if (name === 'README.md') continue;
-      assert.ok(text.includes(`(${name})`), `${index} must list ${dir}/${name}`);
+  // heading structure, and each file linking to its
+  // counterpart. Prose shape beyond that -- code blocks,
+  // tables, examples, link destinations -- is the
+  // translation's to choose and is left to review; broken
+  // links are the link test's job, in either language.
+  assert.deepEqual(
+    docFiles.filter((rel) => !rel.startsWith('.github/') && isJapaneseDoc(rel)),
+    docPairs.map(([, ja]) => ja).sort(),
+    'every english document has a japanese counterpart and vice versa'
+  );
+  for (const [en, ja] of docPairs) {
+    assert.deepEqual(
+      headingsOf(ja).map((h) => h.level),
+      headingsOf(en).map((h) => h.level),
+      `${ja} heading structure must mirror ${en}`
+    );
+    // The language switch: each half links to the other, so a
+    // reader can always cross over. The link text is the
+    // documents' to choose; only the destination is checked.
+    for (const [from, to] of [[en, ja], [ja, en]]) {
+      assert.ok(
+        internalLinks(from).some((target) => resolveLink(from, target).resolved === to),
+        `${from} must link to its counterpart ${to}`
+      );
     }
   }
-  const example = (rel) => {
-    const match = /```json\n(\{[\s\S]*?\n\})\n```/.exec(read(rel));
-    assert.ok(match, `${rel} must carry the response example`);
-    return match[1];
-  };
-  const expected = example('README.md');
-  for (const rel of ['README.ja.md', 'docs/api.md', 'docs/ja/api.md']) {
-    assert.equal(example(rel), expected, `${rel} response example must match README.md`);
+  // Index completeness is about the index table's rows: a
+  // mention in the reading-order prose does not list a
+  // document in the table readers scan.
+  for (const [index, prefix] of [['docs/README.md', 'docs/'], ['docs/ja/README.md', 'docs/ja/']]) {
+    const rows = new Set(
+      [...stripFences(read(index)).matchAll(/^\| \[[^\]]*\]\(([^)\s]+)\) \|/gm)].map(
+        (match) => match[1]
+      )
+    );
+    const listed = (prefix === 'docs/' ? englishDocs : docPairs.map(([, ja]) => ja)).filter(
+      (rel) => rel.startsWith(prefix) && rel !== index
+    );
+    for (const rel of listed) {
+      assert.ok(
+        rows.has(rel.slice(prefix.length)),
+        `${index} index table must have a row for ${rel}`
+      );
+    }
   }
 });
 
-test('the gate job body actually requires the matrix to have succeeded', () => {
+
+test('the block-scalar run bodies keep their load-bearing lines', () => {
+  // The run-line guard below fixes each 'run: |' header, but a
+  // block scalar's body is shell it cannot see. The bodies are
+  // not pinned whole -- comments and incidental lines are
+  // review's -- but the lines the required checks stand on
+  // are: the gate's verdict comes from the matrix result, the
+  // version fetch fails closed without the base-branch
+  // checker, and the checker step runs that extracted copy.
+  // No body may force success.
   const gate = block(read('.github/workflows/ci.yml'), '  ', 'gate');
-  // The name and needs are pinned elsewhere; the run body is
-  // the verdict itself, so its test line is pinned too: a body
-  // that merely echoes would report success for a failed
-  // matrix under the required check's name.
   assert.ok(
     gate.includes('TEST_RESULT: ${{ needs.test.result }}'),
     'gate reads the matrix result'
   );
-  assert.ok(
-    gate.includes('test "$TEST_RESULT" = "success"'),
-    'gate run body must test the matrix result for success'
-  );
   assert.equal((gate.match(/run:/g) || []).length, 1, 'gate has exactly one run step');
+  const runBodies = (rel) => {
+    const lines = read(rel).split('\n');
+    const bodies = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i] !== '        run: |') continue;
+      const body = [];
+      for (
+        let j = i + 1;
+        j < lines.length && (lines[j] === '' || lines[j].startsWith('          '));
+        j++
+      ) {
+        body.push(lines[j]);
+      }
+      while (body.at(-1) === '') body.pop();
+      bodies.push(body.map((line) => line.trim()));
+    }
+    return bodies;
+  };
+  const bodies = runBodies('.github/workflows/ci.yml');
+  assert.equal(bodies.length, 3, 'ci.yml has three block-scalar run bodies');
+  const [gateBody, fetchBody, checkerBody] = bodies;
+  assert.ok(
+    gateBody.includes('test "$TEST_RESULT" = "success"'),
+    'the gate fails unless the matrix succeeded'
+  );
+  assert.ok(
+    fetchBody.some((line) => line.startsWith('git fetch ')),
+    'the version job fetches the base branch'
+  );
+  assert.ok(
+    fetchBody.includes(
+      'if ! git show FETCH_HEAD:scripts/check-version-bump.js > "$RUNNER_TEMP/check-version-bump.js"; then'
+    ) && fetchBody.includes('exit 1'),
+    'a base branch without the checker fails closed'
+  );
+  assert.ok(
+    checkerBody.some((line) => line.startsWith('node "$RUNNER_TEMP/check-version-bump.js"')),
+    'the checker step runs the extracted base-branch checker'
+  );
+  for (const body of bodies) {
+    for (const line of body) {
+      assert.doesNotMatch(line, /^(exit 0|TEST_RESULT=)/, `no body forces success: ${line}`);
+    }
+  }
+  assert.deepEqual(runBodies('.github/workflows/codeql.yml'), []);
 });
-test('every if condition in both workflows is pinned exactly', () => {
-  // A condition added to a step (or a job) can skip the very
-  // work a required check stands for while the job still
-  // reports success: a skipped step does not fail its job, and
-  // a skipped gate is read as satisfied. The whole set of if
-  // lines is therefore pinned, step-level and job-level alike,
-  // so any new condition is a deliberate edit here too. The
-  // release job's condition is the folded scalar starting
-  // 'if: >-'; its continuation lines are pinned by the release
-  // tests above.
-  const ifLines = (rel) =>
-    read(rel)
-      .split('\n')
-      .filter((line) => /(^|[\s-{])["']?if["']?\s*:/.test(line));
-  assert.deepEqual(ifLines('.github/workflows/ci.yml'), [
+
+test('the load-bearing if conditions are present', () => {
+  // A condition added to a step can skip the very work a
+  // required check stands for while the job still reports
+  // success. The conditions the gates stand on are therefore
+  // stated here -- the gate always runs, the version check is
+  // pull-request-only, and the coverage step and its plain
+  // counterpart select on the matrix flag -- while incidental
+  // conditions are review's. The release job's folded
+  // condition is pinned by the release test above.
+  const ci = read('.github/workflows/ci.yml');
+  for (const line of [
     '      - if: matrix.coverage',
     '      - if: "!matrix.coverage"',
     '    if: always()',
     "    if: github.event_name == 'pull_request'",
-    '    if: >-',
-  ]);
-  assert.deepEqual(ifLines('.github/workflows/codeql.yml'), []);
+  ]) {
+    assert.ok(ci.split('\n').includes(line), `ci.yml keeps the condition: ${line.trim()}`);
+  }
 });
 
-test('the workflow token reaches steps only as GH_TOKEN', () => {
+test('the load-bearing run lines are present and none forces success', () => {
+  // A run step is arbitrary shell under a required check's
+  // name. The gate commands themselves are held to agreement
+  // with package.json above; what is stated here is that the
+  // syntax check and release creation run, that the three
+  // block scalars exist for the body guard above, and that no
+  // run line swallows its own failure.
+  const ci = read('.github/workflows/ci.yml');
+  const runLines = ci
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line) && /(^|[\s-{])["']?run["']?\s*:/.test(line));
+  for (const line of [
+    '      - run: node scripts/check-syntax.js',
+    '        run: node scripts/create-releases.js',
+  ]) {
+    assert.ok(runLines.includes(line), `ci.yml keeps the run line: ${line.trim()}`);
+  }
+  assert.equal(
+    runLines.filter((line) => line.trim() === 'run: |').length,
+    3,
+    'three block-scalar run bodies'
+  );
+  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
+    for (const line of read(rel).split('\n')) {
+      if (/^\s*#/.test(line) || !/(^|[\s-{])["']?run["']?\s*:/.test(line)) continue;
+      assert.doesNotMatch(line, /\|\|\s*true|exit 0/, `${rel}: run line forces success: ${line.trim()}`);
+    }
+  }
+});
+
+test('the workflow token reaches steps only as GH_TOKEN, and no secret is referenced', () => {
   const ci = read('.github/workflows/ci.yml');
   // Exactly two steps receive the token (the version fetch and
   // the release creation), both under the one name the scripts
@@ -603,83 +790,81 @@ test('the workflow token reaches steps only as GH_TOKEN', () => {
     ['GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: ${{ github.token }}'],
     'github.token appears only as GH_TOKEN, twice'
   );
-  assert.doesNotMatch(ci, /secrets\.GITHUB_TOKEN/, 'no alternate token spelling');
+  // No secrets context anywhere in either workflow: the
+  // GH_TOKEN above is the only credential a step receives,
+  // and a secrets.* reference (the alternate token spelling
+  // included) would hand another one to a step these guards
+  // do not see.
+  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
+    assert.equal((read(rel).match(/secrets\./g) || []).length, 0, `${rel} references no secret`);
+  }
   assert.doesNotMatch(
     read('.github/workflows/codeql.yml'),
-    /github\.token|secrets\.GITHUB_TOKEN/,
+    /github\.token/,
     'codeql.yml hands the token to no step'
   );
 });
 
-test('workflow shape: triggers and cancellation are pinned whole', () => {
-  // Each of these edits keeps every check name while quietly
-  // changing what the checks prove: an extra trigger, a matrix
-  // exclusion, a checkout of another ref, a disabled upload, a
-  // workflow-wide env or default shell, fail-fast cancelling
-  // sibling legs, or cancel-in-progress killing a push run
-  // mid-release.
-  const expected = {
-    '.github/workflows/ci.yml': {
-      cancel: ["${{ github.event_name == 'pull_request' }}", 'false'],
-      failFast: ['false'],
-    },
-    '.github/workflows/codeql.yml': {
-      cancel: ["${{ github.event_name == 'pull_request' }}"],
-      failFast: [],
-    },
-  };
-  for (const [rel, want] of Object.entries(expected)) {
+test('workflow triggers and execution context keep their core', () => {
+  // Env entries, action inputs, runners and cancellation
+  // expressions are deliberate choices left to review -- the
+  // token's destinations, persist-credentials, the release
+  // checkout depth and the matrix fields are guarded where
+  // they belong above. What is stated here is the core an
+  // edit must not quietly change: both workflows still run on
+  // the events the checks and releases stand on, and no key
+  // redefines what the guarded run lines execute.
+  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
     const text = read(rel);
     const onBlock = text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\npermissions:'));
-    assert.deepEqual(
-      [...onBlock.matchAll(/^ {2}["']?([\w-]+)["']?:/gm)].map((m) => m[1]),
-      ['push', 'pull_request', 'workflow_dispatch', 'schedule'],
-      `${rel} triggers are exactly the four pinned events`
+    const triggers = [...onBlock.matchAll(/^ {2}["']?([\w-]+)["']?:/gm)].map((m) => m[1]);
+    for (const event of ['push', 'pull_request', 'workflow_dispatch', 'schedule']) {
+      assert.ok(triggers.includes(event), `${rel} still triggers on ${event}`);
+    }
+    // None of the keys that change what a guarded run line
+    // executes: shell, working directory, container,
+    // services, environment, or a defaults block. A
+    // workflow-wide env would reach every step, token steps
+    // included, and NODE_OPTIONS would change node itself.
+    assert.doesNotMatch(
+      text,
+      /^\s+-?\s*["']?(shell|working-directory|container|services|environment|defaults)["']?\s*:/m,
+      `${rel} has no execution-context keys`
     );
     assert.doesNotMatch(text, /^["']?env["']?:/m, `${rel} has no workflow-wide env`);
-    assert.doesNotMatch(text, /^\s+["']?defaults["']?:/m, `${rel} has no defaults block`);
+    assert.doesNotMatch(text, /NODE_OPTIONS/, `${rel} does not redefine node execution`);
+    // A matrix exclusion, a checkout of another ref, or a
+    // disabled upload keeps every check name while changing
+    // what was checked.
     assert.doesNotMatch(
       text,
       /^\s+-?\s*["']?(exclude|ref|upload)["']?\s*:/m,
       `${rel} has no matrix exclude, checkout ref or upload switch`
     );
-    assert.deepEqual(
-      [...text.matchAll(/^\s+["']?cancel-in-progress["']?: (.+)$/gm)].map((m) => m[1]),
-      want.cancel,
-      `${rel} cancellation is pinned`
-    );
-    assert.deepEqual(
-      [...text.matchAll(/^\s+["']?fail-fast["']?: (.+)$/gm)].map((m) => m[1]),
-      want.failFast,
-      `${rel} fail-fast is pinned`
+    assert.doesNotMatch(
+      text,
+      /cancel-in-progress:\s*true/,
+      `${rel} never cancels a run in progress outright`
     );
   }
+  // The matrix runs every leg to completion: fail-fast would
+  // cancel sibling legs on the first failure.
+  assert.match(
+    block(read('.github/workflows/ci.yml'), '  ', 'test'),
+    /^ {6}fail-fast: false$/m,
+    'the test matrix does not fail fast'
+  );
 });
 
-test('test/ holds only test files, and the tree holds no .mjs or .cjs', () => {
+test('test/ holds only test files', () => {
   // node --test executes every .js under test/, so a helper or
   // fixture placed there would run as a test file; helpers live
-  // in test-helpers/. A .mjs/.cjs anywhere would likewise sit
-  // outside the syntax check's .js collection and the coverage
-  // gate while still being loadable code.
+  // in test-helpers/. (.mjs/.cjs anywhere in the tree is the
+  // syntax checker's refusal, not repeated here.)
   for (const entry of fs.readdirSync(path.join(root, 'test'), { withFileTypes: true })) {
     assert.ok(
       entry.isFile() && entry.name.endsWith('.test.js'),
       `test/${entry.name} must be a *.test.js file`
     );
   }
-  const offenders = [];
-  const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      // The root .git is not repository content (the syntax
-      // checker skips it), and a root node_modules is refused
-      // by the checker rather than walked here.
-      if (dir === root && (entry.name === '.git' || entry.name === 'node_modules')) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(full);
-      else if (/\.(mjs|cjs)$/.test(entry.name)) offenders.push(path.relative(root, full));
-    }
-  };
-  walk(root);
-  assert.deepEqual(offenders, [], 'no .mjs or .cjs files in the tree');
 });

@@ -202,7 +202,7 @@ test('client disconnect aborts the signal handed to the service', async () => {
   assert.equal(settled, 'settled');
 });
 
-test('Accept-Encoding: explicit beats star, last duplicate wins; a malformed q weighs 1', async () => {
+test('Accept-Encoding: explicit beats star, last duplicate wins; a q with no numeric reading does not accept', async () => {
   const handle = makeHandler(bigPayloadService());
   const cases = [
     ['gzip;q=0, gzip', true], // last duplicate wins
@@ -211,20 +211,23 @@ test('Accept-Encoding: explicit beats star, last duplicate wins; a malformed q w
     ['gzip; q = 0', false], // spaces around the parameter are read
     ['*;q=0, gzip;q=0.5', true], // explicit gzip beats the star refusal
     ['gzip;q=0, *', false], // ... and an explicit refusal beats the star
-    // A malformed q is not read at all: the entry weighs 1,
-    // and a later malformed q does not replace an earlier one.
-    ['gzip;q=abc', true],
-    ['gzip;q=0, gzip;q=abc', true],
-    ['gzip, gzip;q=abc', true],
-    ['gzip;q', true],
-    ['gzip;q=', true],
-    ['gzip;q=2', true], // any positive weight accepts
+    // A q that is not a number in 0..1 states no weight:
+    // that entry does not accept.
+    ['gzip;q=abc', false],
+    ['gzip;q=0, gzip;q=abc', false],
+    ['gzip, gzip;q=abc', false],
+    ['gzip;q', false],
+    ['gzip;q=', false],
+    ['gzip;q=2', true], // a positive weight as stated, spelling aside
     ['gzip;q=1.001', true],
     ['gzip;q=0.0001', true],
     ['gzip;q=.5', true],
+    ['gzip;q=-1', false],
     ['gzip;q=1.000', true],
-    ['gzip;q=0.5;q=0', false], // repeated q: the last one read decides
+    ['gzip;q=0.5;q=0', false], // repeated q: the last one decides
     ['gzip;q=0;q=abc', false],
+    ['gzip;q=1.2.3', false],
+    ['gzip;q=0;q=.', false],
     ['gzip;foo=bar', true], // non-q parameters are ignored
     ['br, *;q=0', false],
   ];

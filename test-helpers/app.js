@@ -2,6 +2,7 @@
 // Shared harness for the app tests.
 
 const { createHandler } = require('../src/app');
+const config = require('../src/config');
 
 // A minimal response stub: it records the status, headers
 // and body the handler sends. Its on() records nothing, so
@@ -30,20 +31,20 @@ function stubRes() {
   };
 }
 
-// Handler with the production body-cache bounds stated, as
-// server.js states them; a test exercising a bound overrides
-// just that bound.
+// Handler with the production body-cache bounds from config,
+// as server.js passes them; a test exercising a bound
+// overrides just that bound.
 const makeHandler = (service, bounds = {}) =>
   createHandler(service, {
-    bodyCacheMaxEntries: 1_024,
-    bodyCacheMaxBytes: 64 * 1_024 * 1_024,
+    bodyCacheMaxEntries: config.bodyCacheMaxEntries,
+    bodyCacheMaxCharge: config.bodyCacheMaxCharge,
     ...bounds,
   });
 
 // One service result in the complete shape service.js
 // returns: every field present, a fresh round sequence per
 // call (as each real round carries its own), no body-cache
-// deadline and no partial token unless the test states them.
+// deadline and no body token unless the test states them.
 // A stated roundSeq in fields is kept as stated.
 let nextStubRoundSeq = 0;
 const serviceResult = (fields = {}) => ({
@@ -52,7 +53,7 @@ const serviceResult = (fields = {}) => ({
   complete: false,
   bodyCacheUntilAt: null,
   roundSeq: ++nextStubRoundSeq,
-  partialToken: null,
+  bodyToken: null,
   ...fields,
 });
 
@@ -65,12 +66,12 @@ const bodyCacheFields = (spanMs = 60_000) => ({
 });
 
 // A service stub in the complete shape app.js consumes. The
-// partial token is current by default, as a token the real
+// body token is current by default, as a token the real
 // service just issued is; a test exercising invalidation
 // states its own judgment.
-const stubService = (getStreams, isPartialCacheCurrent = () => true) => ({
+const stubService = (getStreams, isBodyCacheCurrent = () => true) => ({
   getStreams,
-  isPartialCacheCurrent,
+  isBodyCacheCurrent,
 });
 
 const payloadService = stubService(async () =>

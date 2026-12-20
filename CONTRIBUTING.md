@@ -11,7 +11,11 @@ for making a change.
 - For a bug, include the version (the `version` field in `package.json`),
   the Node.js version, the operating system, and the status code returned
   to the caller; if known, also say whether `X-Cache` was `HIT` or `MISS`
-  and whether a proxy was used.
+  and whether a proxy was used. Give the steps that reproduce it — the
+  request you made (with the video ID, when the video is public and the ID
+  is needed to reproduce the problem; if you would rather not share the ID,
+  say so and describe the video only as far as the bug requires), what you
+  expected, and what happened instead.
 - Never paste stream URLs, proxy credentials, visitor identifiers, or other
   secrets into an issue or pull request.
 - For a security-sensitive report, do not include exploit details or secrets
@@ -37,10 +41,14 @@ for making a change.
 
    Run `npm run test:coverage` as well when the change can affect coverage.
 6. Apply a label such as `feature` or `fix`, based on what the change
-   does; see [Release notes](docs/development.md#release-notes).
+   does; see [Release notes](docs/development.md#release-notes). If you
+   cannot apply labels yourself, name the label you think fits in the pull
+   request description, and a maintainer will apply it.
 
-When a number in the documentation changes, update the source-of-truth
-document named in the [documentation index](docs/README.md) and have other
-documents link to it rather than repeating the number. The response
-example appears in both the README and the API reference, in both
-languages, so update all four copies together when its shape changes.
+When a documented number or rule changes, update the source-of-truth
+document for its topic in the [documentation index](docs/README.md) and
+have other documents link to it rather than repeating it, apart from the
+narrow exceptions the index lists. The response example appears in both
+the README and the API reference, in both languages, so update all four
+copies together when its shape changes; benchmark numbers live only in
+the two READMEs and change together.

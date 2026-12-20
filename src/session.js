@@ -27,11 +27,12 @@
 const https = require('node:https');
 const { decodeResponse } = require('./decode');
 const { drainErrorBody } = require('./drain');
-const { maxHeaderSizeBytes: MAX_HEADER_SIZE_BYTES } = require('./config');
 
 // Only the plain spelling is read, no whitespace around the
-// colon and no escapes. The first pair decides; an unusable
-// token is a failed fetch, not a reason to scan further.
+// colon and no escapes: a token containing a backslash is
+// unusable rather than decoded. The first pair decides; an
+// unusable token is a failed fetch, not a reason to scan
+// further.
 const VISITOR_PAIR = '"VISITOR_DATA":"';
 // Fixed user agent sent upstream as-is; changing it requires
 // verifying the homepage still yields a usable token.
@@ -53,25 +54,28 @@ const MAX_REMEMBERED_REPLACEMENT_ENTRIES = 16;
 // Design choice.
 const BACKGROUND_REFRESH_THROTTLE_MS = 60_000;
 // Socket inactivity bound, inside the total cap. Design choice.
-const SESSION_SOCKET_TIMEOUT_MS = 10_000;
+const SESSION_SOCKET_INACTIVITY_TIMEOUT_MS = 10_000;
 
-// The token goes into a header, so only a header-sendable
-// value is usable: printable ASCII plus the latin1 range
-// Node accepts in a header value. Empty, control characters
-// (injection), DEL and anything past latin1 would fail at
-// send time, so such a token is dropped here and the fetch
-// proceeds session-less (or on the standing session). There
-// is no length cap of its own: a fetched token already lies
-// inside the capped homepage scan above, so a separate limit
-// would be an invented restriction that could only reject a
-// token upstream actually issued.
+// The token goes into a header. Empty tokens and tokens
+// containing a character Node cannot send in a header value
+// (a C0 control other than tab, DEL, or a character above
+// U+00FF) are dropped here; tab, spaces including leading
+// and trailing spaces, printable ASCII, and U+0080-U+00FF
+// are used as read. A backslash is dropped for the separate
+// reason above: escapes are not decoded, so the literal text
+// is not the stated token. The fetch then proceeds
+// session-less (or on the standing session). There is no
+// length cap of its own: a fetched token already lies inside
+// the capped homepage scan above, so a separate limit would
+// be an invented restriction that could only reject a token
+// upstream actually issued.
 const isUsableVisitorId = (v) =>
   typeof v === 'string' &&
-  v === v.trim() &&
   v !== '' &&
-  /^[ -~\x80-\xff]+$/.test(v);
+  !v.includes('\\') &&
+  /^[\t -~\u0080-\u00ff]+$/.test(v);
 
-function fetchSession(agent) {
+function fetchSession(agent, maxHeaderSizeBytes) {
   return new Promise((resolve) => {
     let settled = false;
     // Held here so every exit path can clean up: an
@@ -94,7 +98,11 @@ function fetchSession(agent) {
     // Declared first: the timer must not reference a binding a
     // synchronous https.request throw left uninitialized.
     let req = null;
+    // Aborted at the cap so a fetch abandoned while queued in
+    // the agent starts no CONNECT when the queue reaches it.
+    const connectController = new AbortController();
     const timer = setTimeout(() => {
+      connectController.abort();
       req?.destroy();
       done(null, { destroyDecoded: true });
     }, SESSION_FETCH_TIMEOUT_MS);
@@ -109,8 +117,9 @@ function fetchSession(agent) {
           path: '/',
           method: 'GET',
           agent,
-          timeout: SESSION_SOCKET_TIMEOUT_MS,
-          maxHeaderSize: MAX_HEADER_SIZE_BYTES,
+          timeout: SESSION_SOCKET_INACTIVITY_TIMEOUT_MS,
+          maxHeaderSize: maxHeaderSizeBytes,
+          proxyConnectSignal: connectController.signal,
           headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip' },
         },
         (res) => {
@@ -227,10 +236,12 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl }) {
   }));
   let cursor = 0;
   let nextGeneration = 0;
-  // Replaced generation -> replacement. A late refresh hands
-  // back that replacement, never another slot's session (it may
-  // itself be refused). Entries are repointed at the fresh
-  // session, so one lookup answers across replacements.
+  // Replaced generation -> replacement, least-recently-used
+  // (Map insertion order; a lookup touches its entry). A late
+  // refresh hands back that replacement, never another slot's
+  // session (it may itself be refused). Entries are repointed
+  // at the fresh session, so one lookup answers across
+  // replacements.
   const replacements = new Map();
 
   const rememberReplacement = (previous, fresh) => {
@@ -276,7 +287,10 @@ function createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl }) {
   // a successor: safer than guessing another slot.
   const replacementFor = (old) => {
     const fresh = replacements.get(old.generation);
-    return fresh && slots.some((s) => sameSession(s.value, fresh)) ? fresh : null;
+    if (!fresh) return null;
+    replacements.delete(old.generation);
+    replacements.set(old.generation, fresh);
+    return slots.some((s) => sameSession(s.value, fresh)) ? fresh : null;
   };
 
   const isFresh = (slot) => slot.value && Date.now() - slot.bornAt < slot.maxAgeMs;

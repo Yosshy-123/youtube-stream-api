@@ -10,9 +10,9 @@ English | [日本語](README.ja.md)
 
 **Speed-first API: video ID in, adaptive stream URLs out (JSON).**
 
-Pass a YouTube video ID and get back its adaptive stream URLs —
-video-only and audio-only formats, grouped and sorted, in a single JSON
-response. Start with the [documentation index](docs/README.md)
+Pass a YouTube video ID and get back its adaptive stream URLs, grouped
+into `video` and `audio` and sorted, in a single JSON response. Start
+with the [documentation index](docs/README.md)
 or jump straight to the [API reference](docs/api.md).
 
 ## Contents
@@ -29,21 +29,21 @@ or jump straight to the [API reference](docs/api.md).
 ## Features
 
 - **One endpoint**: `GET /api/stream?id=` is the entire API surface.
-- **Every adaptive format fetched**: the video-only and audio-only formats
-  that were fetched and passed validation, including language tracks and
+- **Adaptive formats, grouped by MIME type**: the `video/*` and `audio/*`
+  formats that were fetched and passed validation, including language tracks and
   surround audio when available. Formats upstream does not return,
   formats dropped by deduplication, DRC exclusion, or the format-URL /
   MIME-type rules, and formats present only on a route that could not be
   fetched are not included
   ([format selection rules](docs/format-selection.md)).
-- **Fast by construction**: fetch routes run in parallel and results are
-  cached, so a repeat request can be answered without an upstream fetch
+- **Fast by construction**: the main routes run in parallel and results
+  are cached, so a repeat request can be answered without an upstream fetch
   while the relevant cache entries are retained. See
   [Benchmarks](#benchmarks).
 - **Partial results instead of failing outright**: if some fetch routes fail but the
   rest can answer, you still get a response, unless every responding route
-  has expired by assembly time. Formats and audio tracks that only exist
-  on failed or expired routes are then missing.
+  has expired by assembly time or an internal error prevents assembling a response. Formats and
+  audio tracks that only exist on failed or expired routes are then missing.
 - **Range GET is the contract**: returned URLs are meant to be fetched
   with Range requests; a plain GET is not guaranteed to work
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).
@@ -51,7 +51,8 @@ or jump straight to the [API reference](docs/api.md).
 
 ## Quick start
 
-Prerequisite: Node.js 22 or later (`node --version`). There are no
+Prerequisites: Node.js 22 or later (`node --version`), plus `git` to clone
+the repository and `curl` for the request example below. There are no
 dependencies, so there is no install step. Cloning as below gets the
 default branch and is fine for trying it out; for a deployment, pin a
 release tag as described in [Upgrading](docs/deployment.md#upgrading).
@@ -68,7 +69,14 @@ It prints `youtube-stream-api listening on :8080`. Leave it running, and in
 another terminal request a video:
 
 ```bash
-curl "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+curl --max-time 120 "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+```
+
+The response is a single JSON object (shown here abbreviated; see
+[Response example](#response-example) for the full shape):
+
+```json
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"streams":{"video":[...],"audio":[...]}}
 ```
 
 Stop the server with Ctrl+C. If startup fails because the port is in use or
@@ -76,10 +84,13 @@ an environment variable is invalid, see
 [I get an error at startup](docs/faq.md#i-get-an-error-at-startup) and
 [Configuration](docs/configuration.md).
 
-From server-side JavaScript (Node.js):
+From server-side JavaScript (Node.js; the example uses top-level `await`,
+so run it in an ES module or wrap it in an `async` function):
 
 ```js
-const res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ');
+const res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ', {
+  signal: AbortSignal.timeout(120_000),
+});
 if (!res.ok) throw new Error(`stream API failed: ${res.status}`);
 const data = await res.json();
 const bestVideo = data.streams.video[0] ?? null; // best by height, then fps, then bitrate
@@ -92,18 +103,22 @@ From Python (standard library only):
 import json, urllib.request
 
 with urllib.request.urlopen(
-    "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+    "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=120
 ) as res:
     data = json.load(res)
 best_video = data["streams"]["video"][0] if data["streams"]["video"] else None
 best_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
 ```
 
+The timeouts above are generous on purpose: a queued request, or one
+that goes through retries and fallback routes, legitimately takes far
+longer than a single upstream fetch
+([Concurrency and wait time](docs/api.md#concurrency-and-wait-time)).
 Either group can be empty, so handle a missing first entry as above. The
-response has two groups: `streams.video` (video only, sorted by height,
-then fps, then bitrate) and `streams.audio` (audio only; default-track audio first in
+response has two groups: `streams.video` (the `video/*` entries, sorted by height,
+then fps, then bitrate) and `streams.audio` (the `audio/*` entries; entries marked `isDefault: true` first in
 descending bitrate order, then audio with no track information, then the
-non-default tracks). Video and audio are returned separately, so combine them for
+remaining tracks). Video and audio are returned separately, so combine them for
 playback or saving. Sorting details, field definitions, errors, and usage
 examples are in the [API reference](docs/api.md).
 
@@ -118,7 +133,7 @@ Excerpt only. A real response contains all the formats that were fetched
 and passed validation, and values may change between fetches. URLs are
 truncated here and expire; call the API again when they do. This example
 has no
-default-track audio entry, so its first audio entry is trackless audio.
+default-track audio entry, so its first audio entry is audio with no track information.
 
 ```json
 {
@@ -167,9 +182,9 @@ limit.
 
 | Scenario | Result |
 |---|---|
-| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **195.1 ms** (range 169.0–380.6 ms) |
-| Cached: the same video requested 10 times | median **0.8 ms** |
-| Burst: 10 previously unfetched videos requested simultaneously | all complete in **1,202.5 ms** |
+| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **200.1 ms** (range 181.3–233.2 ms) |
+| Cached: the same video requested 10 times | median **0.5 ms** |
+| Burst: 10 previously unfetched videos requested simultaneously | all complete in **892.4 ms** |
 
 These are measurements from one environment, not a guarantee and not a
 reproducible benchmark suite: the hardware, Node.js patch version, network
@@ -185,7 +200,10 @@ time is reported in the `X-Response-Time` header, and cache hits in
 The full documentation index and reading order are in
 [docs/README.md](docs/README.md). Start with the
 [API reference](docs/api.md), [configuration](docs/configuration.md), and
-[deployment and operations](docs/deployment.md).
+[deployment and operations](docs/deployment.md). Before exposing a
+deployment publicly, also read [security](docs/security.md); for common
+problems, see the [FAQ](docs/faq.md). Bugs and feature requests go to
+[GitHub Issues](https://github.com/Yosshy-123/youtube-stream-api/issues).
 
 The English documentation (`README.md`, `CONTRIBUTING.md`,
 `docs/*.md`) is the authoritative version. The Japanese documentation
@@ -196,18 +214,25 @@ contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Limitations
 
-- Only adaptive (separate video-only and audio-only) formats are returned.
 - Fetching uses a fixed locale (`hl=en` / `gl=US`), so titles and audio
   track display names come from that locale.
-- There is no authentication or per-caller rate limiting. Add those in
-  front of it if you expose it publicly.
-- A video classified as age-restricted on every route returns 403, and
-  upstream changes can break a fetch route. Partial results and the error contract are documented in
-  the [API reference](docs/api.md).
+- A restriction answer (age: 403, region: 404) takes top priority when
+  no route that was tried produced a usable response — unless every
+  route that responded had expired by assembly time, which is a 502
+  instead. If another route responds and is still valid at assembly
+  time, the result is a 200 partial result. Fallback routes are not
+  tried for a restriction, except the one IOS attempt when both main
+  routes return 404. A mix of failures with no usable response is a
+  502; apart from a region restriction, a 404 for the video itself means it is confirmed gone. Upstream
+  changes can break a fetch route. Partial results and the error
+  contract are documented in the [API reference](docs/api.md).
 
 ## Notes
 
-- Returned URLs expire. When they do, call the API again
+- Returned URLs expire. `expiresInSeconds` is the validity period upstream
+  reported at fetch time, so a cached response does not tell you how much
+  of it remains; fetch again shortly before you use the URLs, and call the
+  API again when they have expired
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).
 - This is not an official YouTube API. Use it in accordance with
   YouTube's terms of service and any terms set by the relevant rights

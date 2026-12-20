@@ -2,11 +2,21 @@
 
 [Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/deployment.md)
 
+## Contents
+
+- [Runtime environment](#runtime-environment)
+- [Starting and stopping](#starting-and-stopping)
+- [Before exposing it publicly](#before-exposing-it-publicly)
+- [State and scaling](#state-and-scaling)
+- [Monitoring](#monitoring)
+- [Upgrading](#upgrading)
+- [Performance](#performance)
+
 ## Runtime environment
 
 - Node.js 22 or later (the `engines` floor in `package.json`)
 - No dependencies (no installation step is needed)
-- [Development](development.md#ci) is the source of truth for the combinations tested in CI. CI tests the Node.js 22, 24, and 26 major lines; the minor/patch release within a line and the runner image float, so the exact versions tested are not fixed. Running on Node.js below 22.8 (where the coverage-gate flags are unavailable), odd-numbered releases, future major lines not yet in CI, and other operating systems has not been verified, even though `engines` does not block them. On Windows, `SIGTERM` is not delivered, so graceful shutdown does not work (see below)
+- [Development](development.md#ci) is the source of truth for the combinations tested in CI. The minor/patch release within a tested major line and the runner image float, so the exact versions tested are not fixed. Running on Node.js below 22.8 (where the coverage-gate flags are unavailable), odd-numbered releases, future major lines not yet in CI, and other operating systems has not been verified, even though `engines` does not block them. On Windows, `SIGTERM` is not delivered, so graceful shutdown does not work (see below)
 
 ## Starting and stopping
 
@@ -33,16 +43,17 @@ Also note the following.
 - The server listens on all interfaces over plaintext HTTP/1.x. If TLS termination is needed, do it at a reverse proxy or similar.
 - Download the returned stream URLs from the same egress as at fetch time (see [URL expiry and where to use URLs](api.md#url-expiry-and-where-to-use-urls)).
 - Proxy authentication has its own caveats (see [Proxy authentication](security.md#proxy-authentication)).
+- The license is AGPL-3.0-only: if you modify this program and let users interact with the modified version over a network, section 13 of AGPL-3.0 requires you to offer those users an opportunity to receive its corresponding source code at no charge through some standard or customary means (see [License](../README.md#license)).
 
 ## State and scaling
 
-All state is kept in process memory, is lost on restart, and is not shared across multiple processes or instances (for a list of the main state kept, see [State and limits](state-and-limits.md)). Adding instances makes the state independent per instance, and upstream fetches increase accordingly. Right after a restart the cache is empty, so the first request starts with an upstream fetch.
+All state is kept in process memory, is lost on restart, and is not shared across multiple processes or instances (for a list of the main state kept, see [State and limits](state-and-limits.md)). Adding instances makes the state independent per instance, and upstream fetches increase accordingly. Right after a restart the cache is empty, so the first valid request for a video starts with an upstream fetch.
 
 For limits on how much is retained and the eviction mechanism, see [State and limits](state-and-limits.md).
 
 ## Monitoring
 
-The normal logs cover only successful startup, listen failure, and server errors after listening has started; video IDs and sessions are not logged.
+The normal logs cover only successful startup, listen failure, server errors after listening has started, and the stack trace printed when the process exits at startup because of an exception such as invalid configuration; video IDs and sessions are not logged.
 
 Monitor it with a combination of the following.
 
@@ -50,7 +61,7 @@ Monitor it with a combination of the following.
 - Access logs of the front reverse proxy or similar (status code distribution and response times)
 - The response headers `X-Cache` (whether it was a cache hit) and `X-Response-Time` (server-side processing time). They are not present on responses produced by the HTTP parser (see [Response headers](api.md#response-headers))
 
-Listening having started does not mean session warm-up has completed. Tune the reverse proxy timeout together with the receiving-side time limit (see [Concurrency and wait time](api.md#concurrency-and-wait-time)).
+A server that has started listening has not necessarily completed session warm-up. Tune the reverse proxy timeout together with the receiving-side time limit, and allow for the unbounded queue wait and serial retry/fallback time after receipt (see [Concurrency and wait time](api.md#concurrency-and-wait-time)).
 
 ## Upgrading
 
@@ -70,7 +81,7 @@ The measures in place, and where each is documented, are as follows.
 | Limiting concurrency and queueing | [Concurrency limit](architecture.md#concurrency-limit); the caller-facing contract is [Concurrency and wait time](api.md#concurrency-and-wait-time) |
 | Warm-up at startup | [Fetching with a session](architecture.md#fetching-with-a-session) |
 | gzip compression of responses | [Content-Encoding (gzip)](api.md#content-encoding-gzip) |
-| Fetch-result cache and body cache | [Caching and state](api.md#caching-and-state); entry counts and byte budgets are in [State and limits](state-and-limits.md) |
+| Fetch-result cache and body cache | [Caching and state](api.md#caching-and-state); entry counts and counted-size budgets are in [State and limits](state-and-limits.md) |
 | Retry on refusal and fallback routes | [Bot-detection countermeasures](architecture.md#bot-detection-countermeasures) |
 
-When a retry, a fallback route, or queueing runs, that time is added serially. Upstream fetches, session fetching, and connections each have their own deadline, but there is no overall deadline for processing after receipt completes, and queue waiting is unlimited (a job whose client has disconnected is discarded). There is no upper bound on wait time under congestion.
+When a retry, a fallback route, or queueing runs, that time is added serially. Upstream fetches, session fetching, and connections each have their own deadline, but there is no overall deadline for processing after receipt completes, and queue waiting is unlimited (a queued or in-progress job is discarded only when every request joined to it has disconnected). There is no upper bound on wait time under congestion.

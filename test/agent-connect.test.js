@@ -8,9 +8,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const tls = require('node:tls');
-const { createAgent } = require('../src/agent');
 const { listen } = require('../test-helpers/common');
-const { rawProxy, connectOnce, stubTlsSocket } = require('../test-helpers/agent');
+const { makeAgent, rawProxy, connectOnce, stubTlsSocket } = require('../test-helpers/agent');
 
 test('a non-2xx CONNECT fails at the head and its socket is discarded, whatever its headers claim', async (t) => {
   // Only the status decides: keep-alive spellings, a stated or
@@ -29,7 +28,7 @@ test('a non-2xx CONNECT fails at the head and its socket is discarded, whatever 
     ['HTTP/1.1 502 Bad Gateway\r\nContent-Length\r\n\r\nhello', 502],
   ]) {
     const { state, url } = await rawProxy(t, (socket) => socket.write(response));
-    const agent = createAgent(url);
+    const agent = makeAgent(url);
     t.after(() => agent.destroy());
     const first = await connectOnce(agent);
     assert.ok(first.e.message.includes(`proxy CONNECT failed: ${code}`), response.split('\r\n')[0]);
@@ -45,7 +44,7 @@ test('a non-2xx CONNECT fails at the head and its socket is discarded, whatever 
   const { state, url } = await rawProxy(t, (socket) => {
     socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nhello');
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   assert.ok((await connectOnce(agent)).e.message.includes('proxy CONNECT failed: 502'));
   assert.ok((await connectOnce(agent)).e.message.includes('proxy CONNECT failed: 502'));
@@ -67,7 +66,7 @@ test('fragmented CONNECT heads parse incrementally', async (t) => {
       await new Promise((r) => setImmediate(r));
     }
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   const first = await connectOnce(agent);
   assert.ok(first.e.message.includes('proxy CONNECT failed: 502'));
@@ -85,7 +84,7 @@ test('interim 1xx CONNECT answers are skipped before the final answer', async (t
         'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\n\r\nhello'
     );
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   const first = await connectOnce(agent);
   assert.ok(first.e.message.includes('proxy CONNECT failed: 502'));
@@ -100,7 +99,7 @@ test('a proxy socket that dies before any response byte fails that CONNECT; the 
     if (n === 1) socket.destroy();
     else socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\n\r\nhello');
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   const first = await connectOnce(agent);
   assert.ok(first.e, 'the dead socket fails its CONNECT');
@@ -126,7 +125,7 @@ test('CONNECT answer heads are capped cumulatively at 128KiB, interim heads incl
     const { state, url } = await rawProxy(t, (socket, n) => {
       socket.write(n === 1 ? firstResponse : small);
     });
-    const agent = createAgent(url);
+    const agent = makeAgent(url);
     t.after(() => agent.destroy());
     const first = await connectOnce(agent);
     const second = await connectOnce(agent);
@@ -167,7 +166,7 @@ test('a malformed CONNECT status line fails the connection and its socket is dis
         socket.write(n === 1 ? firstResponse : small);
       }
     });
-    const agent = createAgent(url);
+    const agent = makeAgent(url);
     t.after(() => agent.destroy());
     const first = await connectOnce(agent);
     const second = await connectOnce(agent);
@@ -210,7 +209,7 @@ test('the tunneled handshake is spelled with socket and servername only', async 
     for (const sock of proxySockets) sock.destroy();
     proxy.close();
   });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
   let tlsOptions = null;
   const tlsStub = stubTlsSocket();

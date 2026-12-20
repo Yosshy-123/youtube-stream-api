@@ -173,7 +173,7 @@ test('a queue past the compaction threshold keeps order and keeps working', asyn
   assert.equal(await limited([2_000]), 2_000);
 });
 
-test('canceled husks past the threshold compact the lane without losing live jobs', async () => {
+test('draining canceled husks past the threshold compacts the lane without losing live jobs', async () => {
   const calls = [];
   let release;
   const gate = new Promise((r) => (release = r));
@@ -186,7 +186,8 @@ test('canceled husks past the threshold compact the lane without losing live job
   const controllers = [];
   const canceled = [];
   // Past the 1,024 husk threshold, with husks outnumbering the
-  // live jobs behind them: cancellation compacts the lane.
+  // live jobs behind them: draining the husks in takeNext
+  // compacts the consumed prefix away.
   for (let i = 0; i < 1_100; i++) {
     const controller = new AbortController();
     controllers.push(controller);

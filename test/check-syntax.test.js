@@ -57,6 +57,9 @@ test('one scan collects JavaScript everywhere and nothing else', (t) => {
   const dir = tempDir(t, 'check-syntax-scan-');
   write(dir, 'top.js', '');
   write(dir, 'sub/keep.js', '');
+  // Node's require loads a .JS spelling as JavaScript, so it is
+  // collected and checked like any .js file.
+  write(dir, 'upper.JS', '');
   // Only the root .git is skipped; the same name deeper in the
   // tree is ordinary content.
   write(dir, '.git/hook.js', '');
@@ -68,10 +71,11 @@ test('one scan collects JavaScript everywhere and nothing else', (t) => {
     'sub/.git/nested.js',
     'sub/keep.js',
     'top.js',
+    'upper.JS',
   ]);
 });
 
-test('a tree carrying node_modules, .gitmodules or a symlink is refused', (t) => {
+test('a tree carrying node_modules, .gitmodules, a symlink, .mjs/.cjs/.node or another package.json is refused', (t) => {
   const packageTree = (prefix) => {
     const dir = tempDir(t, prefix);
     write(dir, 'package.json', '{"version":"1.0.0"}');
@@ -94,6 +98,31 @@ test('a tree carrying node_modules, .gitmodules or a symlink is refused', (t) =>
       'check-syntax-guard-gitmodules-',
       (dir) => write(dir, '.gitmodules', '[submodule "x"]\n'),
       /\.gitmodules is present/,
+    ],
+    [
+      'check-syntax-guard-mjs-',
+      (dir) => write(dir, 'evil.mjs', 'const = ;\n'),
+      /evil\.mjs is present/,
+    ],
+    [
+      'check-syntax-guard-node-',
+      (dir) => write(dir, 'evil.node', 'binary'),
+      /evil\.node is present/,
+    ],
+    [
+      'check-syntax-guard-cjs-case-',
+      (dir) => write(dir, 'evil.CJS', 'const = ;\n'),
+      /evil\.CJS is present/,
+    ],
+    [
+      'check-syntax-guard-nested-package-',
+      (dir) => write(dir, 'sub/package.json', '{"type":"module"}'),
+      /sub\/package\.json is present/,
+    ],
+    [
+      'check-syntax-guard-nested-package-case-',
+      (dir) => write(dir, 'sub/PACKAGE.JSON', '{"type":"module"}'),
+      /sub\/PACKAGE\.JSON is present/,
     ],
   ]) {
     const dir = packageTree(prefix);

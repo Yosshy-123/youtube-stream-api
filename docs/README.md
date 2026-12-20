@@ -26,4 +26,17 @@ When something goes wrong, see the [FAQ](faq.md). To contribute, start with [CON
 | [Development](development.md) | Contributors | Local checks, scripts, changing the Innertube client definitions, CI, changes and versioning, changing files and layout, CI failures and flakes, release automation |
 | [FAQ](faq.md) | Everyone | Common questions and troubleshooting |
 
-Each set of numbers has one source of truth: the [API reference](api.md) for the caller-facing contract, [Configuration](configuration.md) for environment variables, [Deployment and operations](deployment.md) for public exposure and operations, and [State and limits](state-and-limits.md) for internal state and limits. Other documents link to these rather than duplicating the numbers.
+Each topic has one source of truth, and other documents link to it rather than restating it:
+
+| Topic | Source of truth |
+|---|---|
+| Caller-facing contract and its numbers | [API reference](api.md) |
+| Format selection and classification | [Format selection rules](format-selection.md) for which formats are returned; [Fetch routes](architecture.md#fetch-routes) for restriction and refusal classification |
+| Environment variables | [Configuration](configuration.md) |
+| Public exposure and operations | [Deployment and operations](deployment.md) |
+| Internal state, limits, and expiries | [State and limits](state-and-limits.md) |
+| Route priority order and terminology | [Terminology](architecture.md#terminology) |
+| Development and CI | [Development](development.md) |
+| Examples and benchmarks | The [top-level README](../README.md); the response example is repeated in the API reference, and the copies are updated together |
+
+The exceptions are deliberate and narrow: examples repeat the response shape, summaries in the README and the FAQ restate outcomes without the full conditions, the coverage thresholds and test timeout are stated in `package.json`, the CI workflow, and [Development](development.md) and change together, [Contributing](../CONTRIBUTING.md) repeats the local-check commands, the version-bump, label, bilingual-update, and no-dependency rules as a checklist, and a few summaries restate a condition where the reader needs it (the stream-URL conditions in [Security](security.md), the counted-size unit and the header limit in [State and limits](state-and-limits.md), the no-authentication warning in [Deployment and operations](deployment.md), and the body-cache retention rule in [API reference](api.md)); each restatement changes together with its source.

@@ -42,21 +42,22 @@ Development and CI scripts are not loaded when the server runs (they are include
 
 `npm run check` runs `scripts/check-syntax.js`, which does the following.
 
-- Syntax-checks `.js` files, including tests, test helpers, and scripts. It does not execute them; it checks syntax only, with `vm.compileFunction` (excluding the root `.git/`; `.js` files under a `.git/` at a deeper level are in scope). Because `.js` is checked as CommonJS, `import`, `export`, and top-level await are errors. Files with extensions other than `.js`, such as `.mjs` and `.cjs`, are not syntax-checked. The root of the tree to check can be given as an argument (the default is the current directory; `npm run check` runs it from the package root).
-- YAML under `.github/` is not validated. GitHub itself parses it, and a workflow that cannot be parsed does not report the required checks, so merging is blocked. A parse error in non-workflow YAML (`dependabot.yml`, `release.yml`) does not block merging, so check the contents when changing them.
+- Syntax-checks `.js` files, including tests, test helpers, and scripts. It does not execute them; it checks syntax only, with `vm.compileFunction` (excluding the root `.git/`; `.js` files under a `.git/` at a deeper level are in scope). Because `.js` is checked as CommonJS, `import`, `export`, and top-level await are errors. `.js` files are collected in any letter case (Node's `require` loads a `.JS` spelling as JavaScript). The root of the tree to check can be given as an argument (the default is the current directory; `npm run check` runs it from the package root).
+- YAML under `.github/` is not validated. GitHub itself parses it, and a workflow that cannot be parsed does not report the required checks, so merging is blocked. A parse error in non-workflow YAML (`dependabot.yml`, `release.yml`) does not block merging, so read those files through yourself when changing them, because no check parses them as YAML (the textual guards pin specific lines of them, so only a syntax error breaking one of those lines is caught).
 - A tree with nothing to check is an error, not a pass.
-- Rejects a tree containing `node_modules` (at any depth), `.gitmodules`, or symbolic links outside the root `.git/` (only the contents of the root `.git/` are excluded; if the root `.git` itself is a symbolic link, that is also rejected; with no dependencies and no submodules, those would only serve to bypass the checks).
+- Rejects a tree containing `node_modules` (at any depth), `.gitmodules`, symbolic links outside the root `.git/`, `.mjs`, `.cjs`, or `.node` files, or a `package.json` other than the root one (only the contents of the root `.git/` are excluded; if the root `.git` itself is a symbolic link, that is also rejected; with no dependencies and no submodules, those would only serve to bypass the checks or change how `.js` files are interpreted). These names are judged without regard to letter case, because a case-insensitive filesystem resolves those spellings as the same files.
 
 `scripts/create-releases.js` imports shared helpers (semver
 parsing/comparison and log sanitizing) from
 `scripts/check-version-bump.js`, and `scripts/check-syntax.js` imports the
-log sanitizer from the same file, so that file's self-contained constraint
-also protects its importers. Release subprocesses receive an allowlisted
+log sanitizer from the same file, so keeping that file self-contained
+(loading only `node:fs`, as noted below) also keeps its importers free of
+extra dependencies. Release subprocesses receive an allowlisted
 environment plus explicit overrides, never the whole ambient environment,
 so ambient `GIT_*` / `GH_*` variables cannot redirect git or gh; each
 subprocess is bounded by a 60-second timeout and a 16 MiB output cap.
 
-In `npm test` and `npm run test:coverage`, each test is cut off at 60 seconds (`--test-timeout=60000`). CI likewise runs node directly rather than via npm scripts, with the same per-test timeout. The coverage thresholds and test timeout are duplicated in `package.json` and the CI workflow by design; change all copies together.
+In `npm test` and `npm run test:coverage`, each test is cut off at 60 seconds (`--test-timeout=60000`). CI likewise runs node directly rather than via npm scripts, with the same per-test timeout. The coverage thresholds and test timeout are duplicated by design in `package.json`, the CI workflow, and this document and its Japanese counterpart; change all copies together.
 
 ## Changing the Innertube client definitions
 
@@ -104,7 +105,7 @@ The checks required for merging are the following three. These are made required
 
 Other branch protection settings (requiring branches to be up to date, the number of approvals, prohibiting force pushes and deletion, and so on) are also settings outside the repository and are not guaranteed by this document. When changing the settings, update this section as well.
 
-Dependabot monitors only GitHub Actions updates, weekly. `.github/dependabot.yml` is the source of truth for its configuration. It does not create a PR until 7 days after a new version is published (this delay is a Dependabot setting and is a separate concept from the cooldown on refusal; it does not apply to security updates, for which PRs are created without delay). At most 5 PRs are open at once.
+Dependabot monitors only GitHub Actions updates, weekly. `.github/dependabot.yml` is the source of truth for its configuration, including the delay before a PR is created for a newly published version and the limit on open PRs; those numbers live in that file and are not repeated here. The delay is a Dependabot setting and is a separate concept from the cooldown on refusal, and it does not apply to security updates, for which PRs are created without delay.
 For version updates, codeql-action is grouped into one PR including majors, and other Actions have minor/patch grouped and majors as individual PRs. For security updates as well, codeql-action is grouped into one PR as an init/analyze pair, and other Actions are individual PRs.
 
 ### Automatic disabling of the weekly schedule
@@ -121,7 +122,7 @@ Changes are made on a branch and merged by Pull Request, and `version` in `packa
 
 The PR's CI (the `version bump` job) verifies that the version is higher than on the merge-target branch, and fails if it was not bumped.
 
-- A Dependabot PR is exempt if the changed-file list is non-empty and all changes, including rename sources, are under `.github/`. However, if the changed-file list has 3,000 or more lines, the list may have been truncated, so the exemption no longer applies and a version bump is required as usual. A pinned update with the version left unchanged does not create a new version (past uncreated versions are backfilled). Even under the exemption, lowering the version or an invalid version does not pass.
+- A Dependabot PR is exempt if the changed-file list is non-empty and all changes, including rename sources, are under `.github/`. However, if the changed-file list has 3,000 or more lines, the list may have been truncated, so the exemption no longer applies and a version bump is required as usual. A pinned update with the version left unchanged introduces no new version of its own, so it creates no release for itself; releases still missing for earlier versions are created by the usual backfilling. Even under the exemption, lowering the version or an invalid version does not pass.
 - The check uses `scripts/check-version-bump.js` from the merge-target branch (the PR side's copy is not used; if that file does not exist on the merge target, it fails rather than substituting the PR side's).
 - Only semver without build metadata (`+build`) is valid as a version.
 - A version with a prerelease component is created as a prerelease, and any other as a regular release (for the conditions for moving Latest, see [Release automation](#release-automation)).
@@ -137,7 +138,7 @@ Merging Dependabot PRs by merge commit is recommended. With squash merge, the to
 The English documentation (`README.md`, `CONTRIBUTING.md`, `docs/*.md`) is the authoritative version; the Japanese documentation (`README.ja.md`, `CONTRIBUTING.ja.md`, `docs/ja/*.md`) is a translation of it. Documentation changes must update both in the same change, and if they disagree, the English text prevails.
 
 - When adding, deleting, or renaming a module in `src/`, also update the module table in [Architecture](architecture.md#module-layout) (enforced by tests).
-- Put tests in `test/*.test.js` and shared helpers in `test-helpers/`. Symbolic links, `node_modules`, and `.gitmodules` are rejected by the tree check ([Scripts](#scripts)); `.mjs` and `.cjs` files are not syntax-checked, so do not add code with those extensions expecting it to be checked.
+- Put tests in `test/*.test.js` and shared helpers in `test-helpers/`. Symbolic links, `node_modules`, `.gitmodules`, `.mjs`, `.cjs`, and `.node` files, and a `package.json` other than the root one are rejected by the tree check ([Scripts](#scripts)), in any letter case.
 - The workflow files are `ci.yml` and `codeql.yml`. When adding one, also review the guard tests and [Required checks](#required-checks). Pin Actions by SHA, and maintain `persist-credentials: false` and the permission ceiling.
 - Keep `scripts/check-version-bump.js` self-contained (it loads only `node:fs`; the check uses the copy from the merge-target branch).
 - Do not add dependency packages. When changing the handling of `private`, `engines`, `files`, or `workspaces` in `package.json`, update the guard tests and this document as well.
@@ -146,7 +147,7 @@ The English documentation (`README.md`, `CONTRIBUTING.md`, `docs/*.md`) is the a
 ## CI failures and flakes
 
 - Even when re-running only the failed job makes it green, check whether the cause of the failure was a flake. If the same test fails repeatedly, do not make a habit of re-running until it passes; fix the test or the server code.
-- In re-runs of release creation and CodeQL, an old run never moves Latest ([Release automation](#release-automation)). Re-run against the latest state of main.
+- In re-runs of release creation, a run whose HEAD is not the current tip of main never moves Latest ([Release automation](#release-automation)). Re-run against the latest state of main.
 - For CodeQL alerts, either fix them or dismiss them with a reason why they are false positives. The same handling applies to alerts newly appearing on the weekly schedule. Check them separately from Dependabot security updates.
 
 ## Release automation
@@ -177,7 +178,7 @@ The scan range for release creation is all versions `package.json` has ever had 
 - Versions with no release, including intermediate versions, are backfilled together in the order of their first appearance in the history.
 - Even if the same version appears again, the target commit remains the commit that first had that version.
 - A version that never appeared in the history is not created.
-- If a past commit's `package.json` is missing, broken, or has an invalid version (including build metadata), that commit is warned about and skipped, but if the version in the last commit touching `package.json` is invalid, it fails. Deleting `package.json` at HEAD is therefore a failure state, not a skipped commit.
+- If a past commit's `package.json` is missing, broken, or has an invalid version (including build metadata), that commit is warned about and skipped. The version that decides validity is the one in `package.json` at HEAD: if that file is missing at HEAD (deleted or renamed away), broken, or has an invalid version, the run fails rather than skipping it.
 
 ### Fail-closed states and recovery
 
@@ -196,7 +197,7 @@ To recover, fix the state, then manually run the CI workflow on the main branch 
 
 - Drafts, prerelease flags, extra tags, invalid or duplicated releases: publish, delete, fix flags, and so on on the GitHub side to bring the state in line with the version.
 - Latest: check that the regular release it should point to exists, and re-attach it.
-- When the version in the last commit touching `package.json` is invalid (including `package.json` having been deleted): re-running alone does not fix it. Land a change on main that bumps the version in `package.json` to a valid value, then re-run.
+- When `package.json` at HEAD is missing or its version is invalid: re-running alone does not fix it. Land a change on main that restores `package.json` with a valid version (bumped, as usual), then re-run.
 - For a shallow clone: set the checkout to fetch the full history (`fetch-depth: 0`), then re-run.
 - For git/gh operational failures: resolve the cause, such as authentication, network, or a GitHub-side outage, then re-run.
 

@@ -7,10 +7,9 @@ const assert = require('node:assert/strict');
 const https = require('node:https');
 const net = require('node:net');
 const zlib = require('node:zlib');
-const { fetchSession } = require('../src/session');
 const { listen, waitFor, withDateOffset } = require('../test-helpers/common');
 const { mock } = test;
-const { stubFetch, makeProvider, flush, fillBothSlots, homepageSession } = require('../test-helpers/session');
+const { fetchSession, stubFetch, makeProvider, flush, fillBothSlots, homepageSession } = require('../test-helpers/session');
 
 test('pool rotates sessions round-robin and caches them', async () => {
   const provider = makeProvider(stubFetch());
@@ -147,6 +146,35 @@ test('a failed slot fetch cools down for 30s; a hung fetch is cut by the total c
   } finally {
     for (const s of serverSockets) s.destroy();
     server.close();
+  }
+});
+
+test('the homepage fetch cap aborts the proxy-connect signal', async (t) => {
+  // A homepage fetch abandoned at its total cap while queued
+  // in the agent must start no CONNECT when the queue reaches
+  // it: the cap aborts the signal handed to the agent.
+  const { EventEmitter } = require('node:events');
+  const originalRequest = https.request;
+  let seenOptions = null;
+  https.request = (options) => {
+    seenOptions = options;
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = () => {};
+    return req;
+  };
+  t.after(() => {
+    https.request = originalRequest;
+  });
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const pending = fetchSession(new https.Agent());
+    assert.equal(seenOptions.proxyConnectSignal.aborted, false);
+    mock.timers.tick(15_000);
+    assert.equal(await pending, null);
+    assert.equal(seenOptions.proxyConnectSignal.aborted, true);
+  } finally {
+    mock.timers.reset();
   }
 });
 

@@ -6,9 +6,8 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
-const { createAgent } = require('../src/agent');
 const { listen } = require('../test-helpers/common');
-const { rawProxy, connectOnce } = require('../test-helpers/agent');
+const { makeAgent, rawProxy, connectOnce } = require('../test-helpers/agent');
 
 test('a 101 CONNECT answer fails at once, not at the deadline', async (t) => {
   const proxy = http.createServer();
@@ -25,7 +24,7 @@ test('a 101 CONNECT answer fails at once, not at the deadline', async (t) => {
     for (const s of sockets) s.destroy();
     proxy.close();
   });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
   const started = Date.now();
   const err = await new Promise((resolve) => {
@@ -67,7 +66,7 @@ test('a fresh proxy socket gets TCP_NODELAY unless noDelay: false was spelled', 
       [{ host: 'www.youtube.com', port: 443, timeout: 10_000, noDelay: true }, [true]],
       [{ host: 'www.youtube.com', port: 443, timeout: 10_000, noDelay: false }, []],
     ]) {
-      const agent = createAgent('http://127.0.0.1:8080');
+      const agent = makeAgent('http://127.0.0.1:8080');
       const outcome = new Promise((resolve) => {
         agent.createConnection(options, (err) => resolve(err));
       });
@@ -94,7 +93,7 @@ test('concurrent failed CONNECTs each discard their socket; the next batch opens
   const { state, url } = await rawProxy(t, (socket) => {
     socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   // The pending cap is raised so all seventeen CONNECTs run at
   // once; every failure destroys its own socket.
@@ -108,4 +107,3 @@ test('concurrent failed CONNECTs each discard their socket; the next batch opens
   assert.equal(state.requests, 34);
   assert.equal(state.connections, 34, 'no failed socket was reused');
 });
-

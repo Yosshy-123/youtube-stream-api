@@ -297,6 +297,22 @@ test('container and codecs split from mimeType', () => {
   ] })]);
   assert.equal(empty.streams.video[0].codecs, '');
   assert.equal(empty.streams.audio[0].codecs, '');
+  // The first codecs parameter settles it, name case aside.
+  const first = buildPayload('ABCDEFGHIJK', [
+    wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; CODECS=""; codecs="avc1"' })] }),
+  ]);
+  assert.equal(first.streams.video[0].codecs, '');
+  // A quoted value is its contents as stated: a backslash is
+  // an ordinary character, not an escape, so an escaped quote
+  // ends the value and the trailing text excludes the format.
+  const backslash = buildPayload('ABCDEFGHIJK', [
+    wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs="a\\b"' })] }),
+  ]);
+  assert.equal(backslash.streams.video[0].codecs, 'a\\b');
+  const escapedQuote = buildPayload('ABCDEFGHIJK', [
+    wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs="a\\"b"' })] }),
+  ]);
+  assert.equal(escapedQuote.streams.video.length, 0);
 });
 
 test('malformed upstream shapes never throw and never leak wrong types', () => {
@@ -486,15 +502,14 @@ test('audio tracks group by id alone; a numeric id is missing; id-less identity 
     ['https://x.example.com/hi251', 'https://x.example.com/fr251']);
 });
 
-test('usable formats: URL must parse with a hostname and the default port, no credentials, whitespace, control characters or backslash', () => {
+test('usable formats: URL must parse with a hostname and the default port, no credentials, and no raw characters that change the destination', () => {
   const bad = [
     'https://user:pass@example.com/v', // credentials
     'https://@example.com/v', // empty userinfo
     'https:///v', // empty authority
     'https://exa\tmple.com/v', // control character the parser would strip
     'https://example.com:2379/v', // only the default https port is a stream endpoint
-    'https://example.com/v with space', // whitespace
-    'https://example.com\\v', // backslash: the parser reads it as a path delimiter
+    'https://exa mple.com/v', // whitespace in the authority
     'https://example.com:99999/v', // authority parses as text, the URL itself does not
   ];
   const p = buildPayload('ABCDEFGHIJK', [
@@ -502,12 +517,19 @@ test('usable formats: URL must parse with a hostname and the default port, no cr
       adaptiveFormats: [
         ...bad.map((url, i) => fmt({ itag: 100 + i, url })),
         fmt({ itag: 137, url: 'https://example.com/ok?x=1' }),
+        // Space and backslash past the authority do not change
+        // the destination.
+        fmt({ itag: 135, url: 'https://example.com/v with space' }),
+        fmt({ itag: 134, url: 'https://example.com\\v' }),
+        // A tab past the authority does not change the
+        // destination either.
+        fmt({ itag: 133, url: 'https://example.com/v\twith-tab' }),
         // An explicit default port is the same endpoint.
         fmt({ itag: 136, url: 'https://sub.domain.example.com:443/v' }),
       ],
     }),
   ]);
-  assert.deepEqual(p.streams.video.map((v) => v.itag).sort(), [136, 137]);
+  assert.deepEqual(p.streams.video.map((v) => v.itag).sort((a, b) => a - b), [133, 134, 135, 136, 137]);
 });
 
 test('usable formats: MIME subtype must be non-empty; long MIME parts pass through', () => {
@@ -519,12 +541,19 @@ test('usable formats: MIME subtype must be non-empty; long MIME parts pass throu
         fmt({ itag: 135, mimeType: `video/${'x'.repeat(65)}` }),
         fmt({ itag: 134, mimeType: `video/mp4; codecs="${'x'.repeat(257)}"` }),
         fmt({ itag: 132, mimeType: 'video/mp4' }), // no codecs: usable, codecs null
+        fmt({ itag: 131, mimeType: 'video/*' }), // wildcard is not a subtype
+        fmt({ itag: 130, mimeType: 'video/mp4/extra' }), // subtype ends at the second slash
+        fmt({ itag: 129, mimeType: 'video/mp4 ' }), // trailing whitespace after the subtype
+        fmt({ itag: 128, mimeType: 'video/mp4 codecs=vp9' }), // not a parameter: outside the one grammar
+        fmt({ itag: 127, mimeType: 'video/mp4 garbage' }), // trailing garbage: outside the grammar
+        fmt({ itag: 126, mimeType: 'video/mp4; codecs=;' }), // a parameter with no value
+        fmt({ itag: 125, mimeType: 'video/mp4; codecs=vp9,opus' }), // a bare value is one token
         audioFmt({ itag: 251, mimeType: 'audio/' }),
         audioFmt({ itag: 250, mimeType: 'audio/webm; codecs="opus"' }),
       ],
     }),
   ]);
-  assert.deepEqual(p.streams.video.map((v) => v.itag).sort((a, b) => a - b), [132, 134, 135]);
+  assert.deepEqual(p.streams.video.map((v) => v.itag).sort((a, b) => a - b), [129, 132, 134, 135]);
   assert.equal(p.streams.video.find((v) => v.itag === 132).codecs, null);
   assert.equal(p.streams.video.find((v) => v.itag === 134).codecs.length, 257);
   assert.deepEqual(p.streams.audio.map((a) => a.itag), [250]);
@@ -626,7 +655,7 @@ test('a dropped duplicate copy does not flag its track as the default track', ()
   );
 });
 
-test('DRC judgment ignores the fragment and reads only the plain spelling', () => {
+test('DRC judgment ignores the fragment and reads the percent-encoded spelling upstream states', () => {
   // xtags in the fragment flags nothing: the copy counts as plain
   // and beats the DRC copy. A fragment after a real xtags value
   // is not part of the value either.
@@ -637,18 +666,31 @@ test('DRC judgment ignores the fragment and reads only the plain spelling', () =
   assert.deepEqual(frag.streams.audio.map((a) => a.url), ['https://x.example.com/plain#?xtags=drc=1']);
 
   // Other segments around a plainly spelled drc=1 segment do
-  // not hide it, malformed percent-encoding included.
-  const bad = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
-    audioFmt({ itag: 251, bitrate: 141_000, url: 'https://x.example.com/drc?xtags=acont=original:drc=1:%E0%A4%A' }),
+  // not hide it.
+  const around = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
+    audioFmt({ itag: 251, bitrate: 141_000, url: 'https://x.example.com/drc?xtags=acont=original:drc=1' }),
     audioFmt({ itag: 251, bitrate: 140_000, url: 'https://x.example.com/plain' }),
   ] })]);
-  assert.deepEqual(bad.streams.audio.map((a) => a.url), ['https://x.example.com/plain']);
+  assert.deepEqual(around.streams.audio.map((a) => a.url), ['https://x.example.com/plain']);
 
-  // Only the plain spelling counts: a flag spelled through
-  // percent sequences is not DRC, malformed remainder or not,
-  // so each of these copies counts as plain and wins over the
-  // DRC copy. drc=10 and drc=0 are not the flag either.
-  for (const xtags of ['drc%3d1', 'drc=10', 'drc=0']) {
+  // The percent-encoded spelling upstream states counts, in
+  // either hex case, so those copies lose to the plain copy.
+  for (const xtags of ['drc%3D1', 'drc%3d1', 'acont%3Doriginal%3Adrc%3D1']) {
+    const encoded = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
+      audioFmt({ itag: 251, bitrate: 141_000, url: `https://x.example.com/drc?xtags=${xtags}` }),
+      audioFmt({ itag: 251, bitrate: 140_000, url: 'https://x.example.com/plain' }),
+    ] })]);
+    assert.deepEqual(
+      encoded.streams.audio.map((a) => a.url),
+      ['https://x.example.com/plain'],
+      `${xtags} is DRC`
+    );
+  }
+  // drc=10 and drc=0 are not the flag. The value is decoded
+  // once as a whole, so a double-encoded flag and a value with
+  // an undecodable remainder are not DRC either, however the
+  // readable part is spelled.
+  for (const xtags of ['drc=10', 'drc=0', 'drc%3', 'drc%253D1', 'acont=original:drc=1:%E0%A4%A', 'acont%3Doriginal%3Adrc%3D1:%E0%A4%A']) {
     const notDrc = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
       audioFmt({ itag: 251, bitrate: 141_000, url: 'https://x.example.com/drc?xtags=drc=1' }),
       audioFmt({ itag: 251, bitrate: 140_000, url: `https://x.example.com/plain?xtags=${xtags}` }),
@@ -720,12 +762,12 @@ test('stream URLs to non-public destinations are not usable formats', () => {
   }
 });
 
-test('expiresInSeconds past 21540 is valid; missing or overflowing is NaN', () => {
+test('expiresInSeconds with a large stated lifetime is valid; missing or overflowing is NaN', () => {
   const src = (expiresInSeconds) => ({
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },
   });
-  assert.equal(expiresInSecondsOf(src(21_541)), 21_541);
-  assert.equal(expiresInSecondsOf(src('21541')), 21_541);
+  assert.equal(expiresInSecondsOf(src(999_999)), 999_999);
+  assert.equal(expiresInSecondsOf(src('999999')), 999_999);
   for (const bad of ['0x10', ' 3600 ', '1e999', Infinity, 'Infinity', '', '   ', undefined, null]) {
     assert.ok(Number.isNaN(expiresInSecondsOf(src(bad))), String(bad));
   }
@@ -855,6 +897,27 @@ test('empty strings are as stated in every string field and identity', () => {
   assert.deepEqual(p.streams.audio.map((a) => a.track.label), ['', '', null]);
 });
 
+test('a track with neither id nor label has no identity but shares one ordering group', () => {
+  const noIdentity = { audioIsDefault: false };
+  const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
+    audioFmt({ itag: 251, bitrate: 90_000, audioTrack: noIdentity, url: 'https://x.example.com/no-id-drc?xtags=drc=1' }),
+    audioFmt({ itag: 140, bitrate: 85_000, audioTrack: { id: 'fr.3', displayName: 'French', audioIsDefault: false }, url: 'https://x.example.com/fr140' }),
+    audioFmt({ itag: 251, bitrate: 80_000, audioTrack: noIdentity, url: 'https://x.example.com/no-id-plain' }),
+    audioFmt({ itag: 249, bitrate: 70_000, audioTrack: noIdentity, url: 'https://x.example.com/no-id-249' }),
+  ] })]);
+  // No identity: the DRC copy is not replaced by the plain copy
+  // of the same itag, and neither copy is deduplicated away.
+  // Ordering still groups every such entry together (best
+  // bitrate 90k), ahead of the French track (85k), so the 70k
+  // entry precedes it despite its lower bitrate.
+  assert.deepEqual(p.streams.audio.map((a) => a.url), [
+    'https://x.example.com/no-id-drc?xtags=drc=1',
+    'https://x.example.com/no-id-plain',
+    'https://x.example.com/no-id-249',
+    'https://x.example.com/fr140',
+  ]);
+});
+
 test('fractional values are as stated in every numeric field, never rounded', () => {
   const p = buildPayload('ABCDEFGHIJK', [
     {
@@ -900,4 +963,3 @@ test('fractional values are as stated in every numeric field, never rounded', ()
   assert.equal(whole.duration, null);
   assert.equal(whole.streams.video[0].itag, null);
 });
-

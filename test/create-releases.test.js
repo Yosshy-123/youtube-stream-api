@@ -15,13 +15,14 @@ const {
   defaultRun,
 } = require('../scripts/create-releases');
 
-// A scripted runner: history is a list of [commit, version|null]
-// (null = package.json missing or malformed there), releases maps
-// tag -> 'exists' | 'draft' | { isDraft, isPrerelease }, tags
-// lists tags present without a release. Created releases join
-// the map, so the Latest lookup answers like GitHub's: the
-// highest published stable tag, or a 404 when there is none.
-// Every gh/git invocation is recorded.
+// A scripted runner: history is a list of [commit,
+// version|null] (null = package.json missing there, so git
+// show fails), releases maps tag -> 'exists' | 'draft' |
+// { isDraft, isPrerelease }, tags lists tags present without
+// a release. Created releases join the map, so the Latest
+// lookup answers like GitHub's: the highest published stable
+// tag, or a 404 when there is none. Every gh/git invocation
+// is recorded.
 function fakeRun({
   history,
   releases = {},
@@ -72,7 +73,8 @@ function fakeRun({
     }
     if (command === 'git' && args[0] === 'show') {
       const commit = args[1].split(':')[0];
-      const entry = history.find(([c]) => c === commit);
+      const entry =
+        commit === 'HEAD' ? history[history.length - 1] : history.find(([c]) => c === commit);
       if (!entry || entry[1] === null) return { code: 128, stdout: '', stderr: 'fatal' };
       return { code: 0, stdout: JSON.stringify({ version: entry[1] }), stderr: '' };
     }
@@ -230,6 +232,35 @@ test('invalid historical versions are skipped, an invalid HEAD version fails', a
   await assert.rejects(createReleases({ run: badHead.run, ...quiet }), /at HEAD/);
 });
 
+test('a malformed package.json is skipped in history, fatal at HEAD', async () => {
+  // git show succeeds but the file is not JSON: the fake's
+  // history cannot spell that (null is a failed show), so wrap
+  // it and answer the malformed commit's show directly.
+  const malformedAt = (fake, commit) => async (command, args, env) => {
+    if (command === 'git' && args[0] === 'show' && args[1].startsWith(`${commit}:`)) {
+      return { code: 0, stdout: '{not json', stderr: '' };
+    }
+    return fake.run(command, args, env);
+  };
+
+  const warnings = [];
+  const historical = fakeRun({ history: [['c1', '0.9.0'], ['c2', '1.0.0']] });
+  await createReleases({
+    run: malformedAt(historical, 'c1'),
+    log: () => {},
+    warn: (m) => warnings.push(m),
+  });
+  assert.equal(warnings.length, 1);
+  assert.equal(creates(historical.calls).length, 1);
+
+  const atHead = fakeRun({ history: [['c1', '1.0.0'], ['c2', '1.1.0']] });
+  await assert.rejects(
+    createReleases({ run: malformedAt(atHead, 'HEAD'), ...quiet }),
+    /at HEAD/
+  );
+  assert.equal(creates(atHead.calls).length, 0);
+});
+
 test('a version that reappears keeps its first commit as target', async () => {
   const { run } = fakeRun({
     history: [['c1', '1.0.0'], ['c2', '1.1.0'], ['c3', '1.0.0']],
@@ -324,6 +355,35 @@ test('a draft naming no tag does not wedge the scan', async () => {
     await createReleases({ run, ...quiet });
     assert.equal(creates(calls).length, 1, `isPrerelease=${isPrerelease}`);
   }
+});
+
+test('a malformed release listing stops the run instead of reading as absence', async () => {
+  for (const listStdout of [
+    'not json\n',
+    '[]\n',
+    '{"tagName":7,"isDraft":false,"isPrerelease":false}\n',
+    '{"tagName":"v1.0.0","isDraft":"false","isPrerelease":false}\n',
+    '{"tagName":"v1.0.0","isDraft":false}\n',
+  ]) {
+    const { run, calls } = fakeRun({ history: [['c1', '1.0.0']], listStdout });
+    await assert.rejects(
+      createReleases({ run, ...quiet }),
+      /could not list releases: unexpected entry/,
+      listStdout
+    );
+    assert.equal(creates(calls).length, 0, listStdout);
+  }
+  const duplicate = fakeRun({
+    history: [['c1', '1.0.0']],
+    listStdout:
+      '{"tagName":"v1.0.0","isDraft":false,"isPrerelease":false}\n' +
+      '{"tagName":"v1.0.0","isDraft":false,"isPrerelease":false}\n',
+  });
+  await assert.rejects(
+    createReleases({ run: duplicate.run, ...quiet }),
+    /duplicate release for tag v1\.0\.0/
+  );
+  assert.equal(creates(duplicate.calls).length, 0);
 });
 
 test('existing releases are listed once, however long the history', async () => {

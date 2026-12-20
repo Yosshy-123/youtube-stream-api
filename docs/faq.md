@@ -2,19 +2,28 @@
 
 [Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/faq.md)
 
+## Contents
+
+- [I get a 403](#i-get-a-403)
+- [Whether I get a 404 or a 502](#whether-i-get-a-404-or-a-502)
+- [Qualities or audio tracks are missing](#qualities-or-audio-tracks-are-missing)
+- [A GET on a stream URL returns 403](#a-get-on-a-stream-url-returns-403)
+- [Responses are slow](#responses-are-slow)
+- [I get an error at startup](#i-get-an-error-at-startup)
+
 ## I get a 403
 
-This happens when upstream refuses the fetch due to bot detection or similar (a `LOGIN_REQUIRED` that is not classified as an age restriction; it does not mean that logging in would make the fetch succeed), or when the video cannot be fetched due to an age restriction. It is a 403 only when all routes fail. If even a partial fetch succeeds, the result is 200, and if every fetched route has expired by assembly time, the result is 502.
+This happens when upstream refuses the fetch due to bot detection or similar (a `LOGIN_REQUIRED` that is not classified as an age restriction; it does not mean that logging in would make the fetch succeed), or when the video cannot be fetched due to an age restriction. It is a 403 only when no route that was tried produced a usable response: an age-restriction answer takes top priority among the failures in that case, and when both main routes answer with an age restriction, IOS and IOS_PRODUCER are not tried at all. Barring an internal error, if even a partial fetch succeeds, the result is 200, and if every fetched route has expired by assembly time, the result is 502.
 
 For the automatic handling of refusals, see [Bot-detection countermeasures](architecture.md#bot-detection-countermeasures); for the conditions used to classify age restrictions and region restrictions, see [Fetch routes](architecture.md#fetch-routes). Exposing the API to the general public makes refusal more likely, so apply authentication, rate limiting, and access restrictions (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
 
 ## Whether I get a 404 or a 502
 
-A 404 means an unknown path, or a video that does not exist or cannot be played (private, region-restricted, and so on). A 502 means the fetch itself failed: upstream connection errors, upstream HTTP errors including redirects, unusable upstream responses (not JSON, a different video, expired, and so on), unknown playability statuses, and upstream HTTP 403/429 refusals. First check the spelling of the path and the video ID. In short, a 404 reflects the state of the video (including region-restriction classification), while a 502 reflects an upstream-side problem, an internal limit, a different video, expiry exclusion, or an upstream HTTP refusal. For the full list, see [When you get 404](api.md#when-you-get-404) and [When you get 502](api.md#when-you-get-502); for retry guidance, see [Compatibility and retries](api.md#compatibility-and-retries).
+A 404 means an unknown path, a region restriction, or a video confirmed gone (both main routes and IOS all returned 404). A mix of failures with no usable response is a 502, not a 404: upstream connection errors, upstream HTTP errors including redirects, unusable upstream responses (not JSON, a different video, every responding route expired by assembly time, and so on), unknown playability statuses, and upstream HTTP 403/429 refusals. First check the spelling of the path and the video ID. For the full list, see [When you get 404](api.md#when-you-get-404) and [When you get 502](api.md#when-you-get-502); for retry guidance, see [Compatibility and retries](api.md#compatibility-and-retries).
 
 ## Qualities or audio tracks are missing
 
-The available qualities vary by video, and a quality the source does not have is not included. Formats that upstream does not return, or that could only be fetched partially, are also missing. Language tracks and surround audio are included only when upstream returns them and they pass validation, deduplication, and DRC exclusion (success of a track-complete route does not by itself guarantee that all language tracks are present). Only one of `video` / `audio` may be returned. When one group is missing, a completion fetch is attempted, but if the group still cannot be completed, the result is returned as-is without an error, and the missing group is an empty array.
+The available qualities vary by video, and a quality the source does not have is not included. Formats that upstream does not return, or that could only be fetched partially, are also missing. Language tracks and surround audio are included only when upstream returns them and they pass validation, deduplication, and DRC exclusion (success of a track-complete route does not by itself guarantee that all language tracks are present). A response may also contain entries in only one of the two groups, with the other group empty. When one group is missing, a completion fetch is attempted — except when there is a restriction answer, the video is confirmed gone, or the only reason a group is missing is that a route that responded had expired by assembly time. If the group still cannot be completed, the result is returned as-is without an error, and the missing group is an empty array.
 
 For how long a partial result is retained by the cache, see [Caching and state](api.md#caching-and-state).
 
@@ -24,7 +33,7 @@ Check three things: that you are using a Range GET, that you are downloading fro
 
 ## Responses are slow
 
-On a cache miss, the upstream fetch dominates, and elapsed time varies with the network, proxy, session resolution, and upstream conditions. When a retry on refusal, a fallback route, queueing for a concurrency slot, waiting after a disconnect, or waiting for body-cache gzip generation runs, that time is added serially (when the request merely hits the failure cache, there is no retry and the response comes from that record).
+On a cache miss, the upstream fetch dominates, and elapsed time varies with the network, proxy, session resolution, and upstream conditions. When a retry on refusal, a fallback route, queueing for a concurrency slot, or waiting after a disconnect runs, that time is added serially (when the request merely hits the failure cache, there is no retry and the response comes from that record). Waiting for body-cache gzip generation can add time on a cache-miss response as well as on a later hit.
 
 Check server-side processing time in `X-Response-Time`, and whether it was a cache hit in `X-Cache`. For the list of measures, see [Performance](deployment.md#performance).
 

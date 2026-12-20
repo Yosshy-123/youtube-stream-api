@@ -147,7 +147,25 @@ async function fetchExistingReleases(run, env) {
   const releases = new Map();
   for (const line of list.stdout.split('\n')) {
     if (line.trim() === '') continue;
-    const entry = JSON.parse(line);
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      throw new Error(`could not list releases: unexpected entry ${line}`);
+    }
+    // The jq projection above states these types; anything
+    // else is a listing this script cannot read as absence,
+    // presence, draft or prerelease, so it stops the run.
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      Array.isArray(entry) ||
+      (entry.tagName !== null && typeof entry.tagName !== 'string') ||
+      typeof entry.isDraft !== 'boolean' ||
+      typeof entry.isPrerelease !== 'boolean'
+    ) {
+      throw new Error(`could not list releases: unexpected entry ${line}`);
+    }
     if (entry.tagName === null && entry.isDraft) continue;
     if (releases.has(entry.tagName)) {
       throw new Error(`duplicate release for tag ${entry.tagName}`);
@@ -216,13 +234,12 @@ async function collectVersions(run, warn, env = {}) {
   );
   if (log.code !== 0) throw new Error(`git log failed: ${log.stderr.trim()}`);
   const commits = log.stdout.split('\n').filter(Boolean);
-  // HEAD's package.json is at the last commit touching it;
-  // shown once and reused below. Any git show failure is the
-  // same invalid-version throw, cause undistinguished.
+  // HEAD's own package.json decides validity: the last commit
+  // touching it is not HEAD if the file was later deleted or
+  // renamed. Any git show failure is the same invalid-version
+  // throw, cause undistinguished.
   const headCommit = commits[commits.length - 1];
-  const headShow = headCommit
-    ? await run('git', ['show', `${headCommit}:package.json`], gitEnv(env))
-    : null;
+  const headShow = await run('git', ['show', 'HEAD:package.json'], gitEnv(env));
   const headVersion =
     headShow && headShow.code === 0 ? versionFromPackageJson(headShow.stdout) : null;
   if (!parseSemver(headVersion)) {

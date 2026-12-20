@@ -7,6 +7,23 @@ const net = require('node:net');
 const { EventEmitter } = require('node:events');
 const { listen, realSetTimeout, realClearTimeout } = require('./common');
 
+// Bound as server.js binds it: the socket pool is sized from
+// the player concurrency cap and the session pool, with two
+// spare, stated once here instead of at every call site. A
+// test exercising the bound itself states its own size. The
+// src/ modules load lazily, on first use: server-boot.test.js
+// imports this helper before stating the environment the
+// in-process boot's config must read, so importing the
+// helper must load no src/ module.
+const makeAgent = (proxyUrl, maxSockets) => {
+  const { createAgent } = require('../src/agent');
+  const config = require('../src/config');
+  return createAgent(
+    proxyUrl,
+    maxSockets ?? config.upstreamConcurrency + config.sessionPoolSize + 2
+  );
+};
+
 function rawProxy(t, respond) {
   const state = { connections: 0, requests: 0 };
   const sockets = new Set();
@@ -95,4 +112,4 @@ const stubTlsSocket = () => {
   return socket;
 };
 
-module.exports = { rawProxy, refusingProxy, connectOnce, stubTlsSocket };
+module.exports = { makeAgent, rawProxy, refusingProxy, connectOnce, stubTlsSocket };

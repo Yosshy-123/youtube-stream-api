@@ -1,9 +1,9 @@
 'use strict';
 // Content-Encoding decoding for upstream responses. Only gzip
-// is decoded, matching what the requests ask for: missing or
-// "identity" passes through, a lone "gzip" is gunzipped, and
-// anything else (another/several codings, parameters, empty or
-// non-string) throws synchronously with code
+// is decoded, matching what the requests ask for: missing,
+// empty or "identity" passes through, a lone "gzip" is
+// gunzipped, and anything else (another/several codings,
+// parameters) throws synchronously with code
 // DECODE_UNSUPPORTED_ENCODING before any byte is consumed.
 // Matching is case-insensitive, ignoring surrounding whitespace.
 //
@@ -19,6 +19,7 @@ const { Transform } = require('node:stream');
 // chunks (design choice).
 const DECODER_CHUNK_BYTES = 64 * 1_024;
 
+// Callers judge a tripped cap by the error code.
 const byteCap = (maxBytes) => {
   let total = 0;
   return new Transform({
@@ -30,7 +31,7 @@ const byteCap = (maxBytes) => {
         // lose in-cap bytes because their chunk crossed it.
         const allowed = maxBytes - (total - chunk.length);
         if (allowed > 0) this.push(chunk.subarray(0, allowed));
-        const err = new Error('decoded body too large');
+        const err = new Error('body too large');
         err.code = 'DECODE_TOO_LARGE';
         callback(err);
         return;
@@ -49,7 +50,7 @@ const byteCap = (maxBytes) => {
 function decodeResponse(res, header, maxBytes) {
   // Node gives a string or undefined here (repeats are joined).
   const encoding = header == null ? null : header.trim().toLowerCase();
-  if (encoding !== null && encoding !== 'identity' && encoding !== 'gzip') {
+  if (encoding !== null && encoding !== '' && encoding !== 'identity' && encoding !== 'gzip') {
     const err = new Error('unsupported Content-Encoding');
     err.code = 'DECODE_UNSUPPORTED_ENCODING';
     throw err;

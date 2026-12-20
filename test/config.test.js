@@ -1,5 +1,5 @@
 'use strict';
-// Config env parsing and pinned production constants: a set but
+// Config env parsing and production-constant relations: a set but
 // invalid PORT, CACHE_TTL_MS or proxy is a startup error; unset
 // or empty values take the default.
 
@@ -21,6 +21,7 @@ const loadConfig = (env = {}) =>
       PORT: undefined,
       CACHE_TTL_MS: undefined,
       HTTPS_PROXY: undefined,
+      https_proxy: undefined,
       ...env,
     },
     () => {
@@ -38,7 +39,7 @@ test('an invalid CACHE_TTL_MS or PORT is a startup error', async () => {
   // and finite, is an operator error, not a silent default or
   // a way to disable the cache.
   const invalidTtls = [
-    'abc', '30m', '0', '-1', '0.5', '1e999',
+    'abc', '30m', '0', '-1', '0.5', '1.5', '+60000', '6e4', '1e999',
     ' 60000', '60000 ', 'NaN', 'Infinity', '0x10', '1_000',
   ];
   for (const ttl of invalidTtls) {
@@ -48,7 +49,7 @@ test('an invalid CACHE_TTL_MS or PORT is a startup error', async () => {
       `CACHE_TTL_MS=${ttl} must fail at startup, not silently fall back`
     );
   }
-  for (const port of ['xyz', '0', '-1', '65536', '1.5', '8080x', ' 8080', '8080 ']) {
+  for (const port of ['xyz', '0', '-1', '+8080', '65536', '1.5', '8080.0', '8.08e3', '8080x', ' 8080', '8080 ']) {
     await assert.rejects(
       () => loadConfig({ PORT: port }),
       /PORT/,
@@ -61,11 +62,8 @@ test('valid CACHE_TTL_MS / PORT are honored, with no TTL ceiling', async () => {
   const c = await loadConfig({ CACHE_TTL_MS: '60000', PORT: '18080' });
   assert.equal(c.cacheTtlMs, 60_000);
   assert.equal(c.port, 18080);
-  // Plain numeric spellings are read as stated: sign, exponent
-  // and leading zeros included, and a fractional value is kept
-  // as stated.
-  assert.equal((await loadConfig({ CACHE_TTL_MS: '+6e4' })).cacheTtlMs, 60_000);
-  assert.equal((await loadConfig({ CACHE_TTL_MS: '1500.9' })).cacheTtlMs, 1500.9);
+  // Digits only; leading zeros are read as stated.
+  assert.equal((await loadConfig({ CACHE_TTL_MS: '060000' })).cacheTtlMs, 60_000);
   assert.equal((await loadConfig({ PORT: '08080' })).port, 8080);
   // There is no ceiling: retention is bounded by the stream
   // URLs' stated lifetime in service.js, not by clamping here.
@@ -77,16 +75,25 @@ test('HTTPS_PROXY is read from the uppercase variable only', async () => {
   assert.equal(c.httpsProxy, 'http://proxy.example:3128');
   // Windows environment names are case-insensitive, so the
   // lowercase spelling is the same variable there and cannot
-  // be stated separately; the ignored-lowercase half of the
-  // contract only exists where the names are distinct.
+  // be stated separately; the lowercase-only startup error
+  // only exists where the names are distinct.
   if (process.platform !== 'win32') {
     const both = await loadConfig({
       HTTPS_PROXY: 'http://proxy.example:3128',
       https_proxy: 'http://lower.example:3128',
     });
     assert.equal(both.httpsProxy, 'http://proxy.example:3128');
-    const lowerOnly = await loadConfig({ https_proxy: 'http://lower.example:3128' });
-    assert.equal(lowerOnly.httpsProxy, null);
+    await assert.rejects(
+      () => loadConfig({ https_proxy: 'http://lower.example:3128' }),
+      /https_proxy is set but HTTPS_PROXY is not/,
+      'lowercase-only https_proxy must fail at startup, not silently connect directly'
+    );
+    await assert.rejects(
+      () => loadConfig({ HTTPS_PROXY: '', https_proxy: 'http://lower.example:3128' }),
+      /https_proxy is set but HTTPS_PROXY is not/,
+      'an empty HTTPS_PROXY does not excuse a set https_proxy'
+    );
+    assert.equal((await loadConfig({ https_proxy: '' })).httpsProxy, null);
   }
   // The value is read exactly as spelled; judging it is the
   // agent's startup validation (agent tests), not config's.
@@ -96,31 +103,56 @@ test('HTTPS_PROXY is read from the uppercase variable only', async () => {
   );
 });
 
-test('every production constant is pinned', async () => {
+test('production constants keep their relations', async () => {
+  // The values themselves are design choices stated in the
+  // documentation; what a casual edit must not break silently
+  // is the relations between them -- a zero or negative bound
+  // disabling a cache or a limit, budgets or windows swapped
+  // between caches, a retry schedule that does not back off.
   const c = await loadConfig();
-  assert.deepEqual(
-    { ...c, apiKey: undefined },
-    {
-      maxHeaderSizeBytes: 16_384,
-      port: 8080,
-      cacheTtlMs: 7_200_000, // 2 hours
-      cacheMaxEntries: 1_000,
-      cacheMaxBytes: 192 * 1024 * 1024,
-      bodyCacheMaxEntries: 1_024,
-      bodyCacheMaxBytes: 64 * 1024 * 1024,
-      upstreamTimeoutMs: 3_000,
-      upstreamConcurrency: 12,
-      failureCacheMs: 15_000,
-      goneCacheMs: 60_000,
-      sessionPoolSize: 2,
-      sessionMaxAgeMs: 6 * 3_600_000,
-      retryDelaysMs: [250, 750],
-      refusalCooldownMs: 20_000,
-      httpsProxy: null,
-      apiKey: undefined,
-    }
-  );
-  // The Innertube key is part of the contract, not a value to
-  // drift silently.
-  assert.equal(c.apiKey, 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8');
+  const positive = [
+    'maxHeaderSizeBytes', 'cacheTtlMs', 'cacheMaxEntries', 'cacheMaxCharge',
+    'bodyCacheMaxEntries', 'bodyCacheMaxCharge', 'failureCacheMaxEntries',
+    'failureCacheMaxCharge', 'upstreamTimeoutMs', 'upstreamConcurrency',
+    'maxInFlightDecodedBytes', 'failureCacheMs', 'longFailureCacheMs',
+    'sessionPoolSize', 'sessionMaxAgeMs', 'refusalCooldownMs',
+  ];
+  for (const name of positive) {
+    assert.ok(
+      Number.isFinite(c[name]) && c[name] > 0,
+      `${name} must be a positive finite bound, not a disabled one`
+    );
+  }
+  assert.ok(c.port >= 1 && c.port <= 65_535, 'default port is a valid port');
+  assert.equal(c.httpsProxy, null, 'no proxy by default');
+  assert.equal(typeof c.apiKey, 'string');
+  assert.ok(c.apiKey.length > 0, 'the public client key is present');
+  // Counted-size budgets are whole MiB, ordered by what each
+  // cache retains: failure records smallest, then bodies, then
+  // fetch results; the in-flight decoded-byte budget sits
+  // between the failure and body budgets.
+  for (const name of ['cacheMaxCharge', 'bodyCacheMaxCharge', 'failureCacheMaxCharge']) {
+    assert.equal(c[name] % (1024 * 1024), 0, `${name} is a whole number of MiB`);
+  }
+  assert.ok(c.failureCacheMaxCharge < c.maxInFlightDecodedBytes);
+  assert.ok(c.maxInFlightDecodedBytes < c.bodyCacheMaxCharge);
+  assert.ok(c.bodyCacheMaxCharge < c.cacheMaxCharge);
+  // Windows: the long failure window outlasts the usual one,
+  // the cooldown outlasts a failure window, and a session
+  // outlasts the fetch-result cache it can mint results for.
+  assert.ok(c.failureCacheMs < c.longFailureCacheMs);
+  assert.ok(c.failureCacheMs < c.refusalCooldownMs);
+  assert.ok(c.longFailureCacheMs < c.cacheTtlMs);
+  assert.ok(c.cacheTtlMs < c.sessionMaxAgeMs);
+  // Parallel main routes need at least two concurrency slots
+  // and a pool that can rotate.
+  assert.ok(c.upstreamConcurrency >= 2);
+  assert.ok(c.sessionPoolSize >= 2);
+  // Retries back off, each delay positive and shorter than a
+  // single upstream fetch's deadline.
+  assert.ok(Array.isArray(c.retryDelaysMs) && c.retryDelaysMs.length > 0);
+  for (let i = 0; i < c.retryDelaysMs.length; i++) {
+    assert.ok(c.retryDelaysMs[i] > 0 && c.retryDelaysMs[i] < c.upstreamTimeoutMs);
+    if (i > 0) assert.ok(c.retryDelaysMs[i] > c.retryDelaysMs[i - 1]);
+  }
 });

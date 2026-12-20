@@ -22,12 +22,11 @@ const { abortError } = require('./errors');
 
 // Starvation bound; design choice.
 const MAX_CONSECUTIVE_PRIORITY_JOBS = 4;
-// Cancelled queued jobs leave husks pump() skips. A lane
-// compacts at cancellation only once husks reach the threshold
-// and outnumber live jobs; otherwise husks stay until pump()
-// reaches them. takeNext splices the consumed prefix only when
-// it both passes the threshold and is at least half the queue.
-// Threshold is a design choice.
+// Cancelled queued jobs leave husks pump() skips; takeNext
+// splices the consumed prefix only when it both passes the
+// threshold and is at least half the queue, so a long queue
+// does not retain its consumed prefix. Threshold is a design
+// choice.
 const LANE_COMPACT_THRESHOLD_JOBS = 1_024;
 
 // Live jobs beyond the cap queue without bound, oldest first.
@@ -35,14 +34,8 @@ function limitConcurrency(fn, max) {
   let active = 0;
   let consecutivePriority = 0;
   const lanes = {
-    priority: { queue: [], head: 0, live: 0, husks: 0 },
-    normal: { queue: [], head: 0, live: 0, husks: 0 },
-  };
-
-  const compactLane = (lane) => {
-    lane.queue = lane.queue.slice(lane.head).filter((job) => !job.canceled);
-    lane.head = 0;
-    lane.husks = 0;
+    priority: { queue: [], head: 0, live: 0 },
+    normal: { queue: [], head: 0, live: 0 },
   };
 
   const laneHasLive = (lane) => lane.live > 0;
@@ -55,10 +48,7 @@ function limitConcurrency(fn, max) {
         lane.queue.splice(0, lane.head);
         lane.head = 0;
       }
-      if (job.canceled) {
-        lane.husks--;
-        continue;
-      }
+      if (job.canceled) continue;
       lane.live--;
       return job;
     }
@@ -106,26 +96,19 @@ function limitConcurrency(fn, max) {
         return;
       }
       const lane = priority ? lanes.priority : lanes.normal;
-      const job = { args, resolve, reject, signal, onAbort: null, canceled: false, lane };
+      const job = { args, resolve, reject, signal, onAbort: null, canceled: false };
       job.onAbort = () => {
         job.canceled = true;
-        job.lane.live--;
-        // The husk stays until pump() reaches it or the lane
-        // compacts (removing it here would be a linear scan), but
-        // retains only the shell and lane.
+        lane.live--;
+        // The husk stays until pump() reaches it (removing it
+        // here would be a linear scan), but retains only the
+        // shell.
         job.args = null;
         job.signal = null;
         job.onAbort = null;
         const rejectJob = job.reject;
         job.resolve = null;
         job.reject = null;
-        job.lane.husks++;
-        if (
-          job.lane.husks >= LANE_COMPACT_THRESHOLD_JOBS &&
-          job.lane.husks > job.lane.live
-        ) {
-          compactLane(job.lane);
-        }
         rejectJob(abortError());
       };
       signal.addEventListener('abort', job.onAbort, { once: true });

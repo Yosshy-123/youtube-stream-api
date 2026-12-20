@@ -6,7 +6,6 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { limitConcurrency } = require('../src/limit');
 const { httpError } = require('../src/errors');
-const { createTtlCache } = require('../src/cache');
 const { createStreamService } = require('../src/service');
 const { waitFor } = require('../test-helpers/common');
 const {
@@ -18,6 +17,7 @@ const {
   recordingPlayer,
   sessionOf,
   makeService,
+  makeCache,
   withDefaultSignal,
 } = require('../test-helpers/service');
 
@@ -42,7 +42,7 @@ test('a round queued in the limiter resolves its session at job start, not at qu
     seen.push([id, client.context.clientName, session.visitorId]);
     if (!gated) {
       gated = true;
-      await gate; // round A's first primary holds the slot
+      await gate; // round A's first main route holds the slot
     }
     return okData(client.context.clientName);
   }, 1);
@@ -52,12 +52,15 @@ test('a round queued in the limiter resolves its session at job start, not at qu
     limitedPlayer([id, client, resolveSession, options], options);
   const svc = withDefaultSignal(createStreamService({
     fetchPlayer,
-    cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 }),
+    cache: makeCache(60_000),
     session,
     retryDelaysMs: [0, 0],
     refusalCooldownMs: 0,
     failureCacheMs: 15_000,
-    goneCacheMs: 60_000,
+    longFailureCacheMs: 60_000,
+    failureCacheMaxEntries: 1_000,
+    failureCacheMaxCharge: 8 * 1024 * 1024,
+    generationMaxEntries: 1_000,
   }));
   const roundA = svc.getStreams('ABCDEFGHIJK');
   await waitFor(() => seen.length === 1, 'round A first job to start');
@@ -74,7 +77,7 @@ test('a round queued in the limiter resolves its session at job start, not at qu
 });
 
 test('an unknown playability status runs the fallbacks, never the retry or the gone judgment', async () => {
-  // Both primaries unknown, IOS answers: the payload exists,
+  // Both main routes unknown, IOS answers: the payload exists,
   // and no session was replaced for the unknown statuses.
   let refreshes = 0;
   const session = sessionStub({ onRefresh: () => refreshes++ });
@@ -120,13 +123,13 @@ test('an unknown playability status runs the fallbacks, never the retry or the g
   assert.deepEqual(ageCalled.sort(), ['ANDROID_VR', 'VISIONOS']);
 });
 
-test('unknown status mixed with 404: the outward status follows client priority', async () => {
+test('unknown status mixed with 404: the outward status is 502 either way round', async () => {
   // An unknown status is a 502-class failure and a known
   // unplayable status is a 404; when both appear and no refusal
-  // (LOGIN_REQUIRED / HTTP 403/429) outranks them, the first
-  // failure in client-priority order (VISIONOS, IOS, ANDROID_VR,
-  // IOS_PRODUCER) is the outward answer — so the same mix can
-  // answer 404 or 502 depending on which route said what.
+  // (LOGIN_REQUIRED / HTTP 403/429) outranks them, the mix is
+  // a 502 — 404 is reserved for gone confirmed or every
+  // attempted route answering 404, so which route said what
+  // does not flip the outward status.
   const byClient = (map) => async (id, client) => ({
     playabilityStatus: { status: map[client.context.clientName], reason: client.context.clientName },
   });
@@ -136,8 +139,8 @@ test('unknown status mixed with 404: the outward status follows client priority'
   }));
   await assert.rejects(
     () => goneFirst.getStreams('ABCDEFGHIJK'),
-    (e) => e.code === 404 && e.message === 'VISIONOS',
-    'VISIONOS 404 outranks the unknown statuses behind it'
+    (e) => e.code === 502 && e.message === 'ANDROID_VR',
+    'the unknown statuses make the mix a 502 despite the 404s ahead of them'
   );
   const unknownFirst = makeService(byClient({
     VISIONOS: 'SOME_FUTURE_STATUS', ANDROID_VR: 'UNPLAYABLE',
@@ -146,25 +149,20 @@ test('unknown status mixed with 404: the outward status follows client priority'
   await assert.rejects(
     () => unknownFirst.getStreams('ABCDEFGHIJK'),
     (e) => e.code === 502 && e.message === 'VISIONOS',
-    'VISIONOS unknown status outranks the 404s behind it'
+    'the same mix the other way round is the same 502'
   );
 });
 
-test('a sub-second expiresInSeconds is an expired (failed) source', async () => {
-  const svc = makeService(async (id, client) => {
-    const name = client.context.clientName;
-    if (name === 'VISIONOS') return okBothData(name, 0.5);
-    return okBothData(name);
-  });
-  const { payload, complete } = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(complete, true, 'IOS takes the expired source place');
-  assert.equal(payload.expiresInSeconds, 3_600);
-  const allTiny = makeService(async (id, client) => okBothData(client.context.clientName, 0.001));
-  await assert.rejects(() => allTiny.getStreams('ABCDEFGHIJK'), (e) => e.code === 502);
+test('a sub-second expiresInSeconds is taken as stated; non-positive is expired', async () => {
+  const svc = makeService(async (id, client) => okBothData(client.context.clientName, 0.5));
+  const { payload } = await svc.getStreams('ABCDEFGHIJK');
+  assert.equal(payload.expiresInSeconds, 0.5);
+  const allDead = makeService(async (id, client) => okBothData(client.context.clientName, 0));
+  await assert.rejects(() => allDead.getStreams('ABCDEFGHIJK'), (e) => e.code === 502);
 });
 
 test('the response cache keeps only the cacheable player response', async () => {
-  const inner = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 });
+  const inner = makeCache(60_000);
   const stored = [];
   const cache = {
     getEntry: (key) => inner.getEntry(key),
@@ -208,7 +206,7 @@ test('the response cache keeps only the cacheable player response', async () => 
 });
 
 test('a source expired by payload time is dropped from the merge, with no replacement fetch', async () => {
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 });
+  const cache = makeCache(60_000);
   // VISIONOS answered two seconds ago stating a one-second URL
   // lifetime: dead by the time this round builds its payload.
   cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
@@ -236,7 +234,7 @@ test('a source expired by payload time is dropped from the merge, with no replac
 });
 
 test('every answered source expired by payload time fails 502, and the next request re-fetches', async () => {
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 });
+  const cache = makeCache(60_000);
   cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
@@ -257,7 +255,7 @@ test('every answered source expired by payload time fails 502, and the next requ
 });
 
 test('an expired IOS source is dropped without firing IOS_PRODUCER', async () => {
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 });
+  const cache = makeCache(60_000);
   cache.set('ios:ABCDEFGHIJK', okBothData('IOS', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
@@ -272,7 +270,7 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
 });
 
 test('an expired IOS_PRODUCER source fails 502 and is re-fetched on the next request', async () => {
-  const cache = createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 });
+  const cache = makeCache(60_000);
   cache.set('ios_producer:ABCDEFGHIJK', okBothData('IOS_PRODUCER', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
@@ -329,7 +327,9 @@ test('an IOS_PRODUCER-only payload does not clear the cooldown: the next video s
 test('two refusals among four fresh attempts arm the cooldown', async () => {
   let refreshes = 0;
   const session = sessionStub({
-    onRefresh: () => refreshes++,
+    onRefresh: (old, options) => {
+      if (!options?.background) refreshes++;
+    },
     refreshVisitorId: () => null,
   });
   const svc = makeService(async (id, client) => {
@@ -341,7 +341,7 @@ test('two refusals among four fresh attempts arm the cooldown', async () => {
     return refused();
   }, { session, refusalCooldownMs: 60_000 });
   // VISIONOS and IOS refuse; ANDROID_VR and the IOS_PRODUCER 404. Only one
-  // primary refused, so no provisional window: the final tally
+  // main route refused, so no provisional window: the final tally
   // (2 of 4) is what arms.
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   const refreshesAfterFirst = refreshes;
@@ -352,11 +352,20 @@ test('two refusals among four fresh attempts arm the cooldown', async () => {
 
 test('recorded failure errors do not retain the session they used', async () => {
   const captured = [];
-  const svc = makeService(async () => {
-    const err = httpError(403, 'refused');
-    captured.push(err);
-    throw err;
-  });
+  const svc = makeService(
+    async () => {
+      const err = httpError(403, 'refused');
+      captured.push(err);
+      throw err;
+    },
+    {
+      // Background replacement throttled, so the recorded
+      // entries stand for the replay below.
+      session: sessionStub({
+        refreshVisitorId: (old, options) => (options?.background ? null : 'v2'),
+      }),
+    }
+  );
   const thrown = await svc.getStreams('ABCDEFGHIJK').then(
     () => null,
     (e) => e
@@ -364,10 +373,10 @@ test('recorded failure errors do not retain the session they used', async () => 
   assert.equal(thrown.code, 403);
   assert.equal(thrown.sessionUsed, undefined, 'the surfaced error carries no session');
   // Every error the round produced -- the final recorded ones
-  // and the primary errors a retry replaced alike -- has its
+  // and the main route errors a retry replaced alike -- has its
   // session stripped, so the failure cache retains none of
   // them for an entry's window.
-  assert.ok(captured.length > 4, 'the round retried, replacing the first primaries');
+  assert.ok(captured.length > 4, 'the round retried, replacing the first main routes');
   for (const err of captured) {
     assert.equal(err.sessionUsed, undefined);
   }
@@ -380,4 +389,3 @@ test('recorded failure errors do not retain the session they used', async () => 
   assert.equal(replayed.sessionUsed, undefined, 'a failure-cache hit carries no session');
   assert.equal(captured.length, fetchesAfterFirst, 'the repeat replays the failure cache');
 });
-

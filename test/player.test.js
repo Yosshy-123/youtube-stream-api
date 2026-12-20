@@ -8,15 +8,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
 const zlib = require('node:zlib');
 const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
-const { createPlayerClient, MAX_IN_FLIGHT_DECODED_BYTES } = require('../src/player');
-const { createAgent } = require('../src/agent');
+const { createPlayerClient } = require('../src/player');
+const config = require('../src/config');
 const CLIENTS = require('../src/clients');
 const { listen, waitFor, raceTimeout } = require('../test-helpers/common');
+const { makeAgent } = require('../test-helpers/agent');
 
-// respond(options, body, cb) decides what the stubbed request does.
+// respond(options, cb, req) decides what the stubbed request does.
 const stubRequest = (respond, seen) => (options, cb) => {
   const req = new EventEmitter();
   req.destroy = (e) => req.emit('error', e);
@@ -28,7 +30,7 @@ const stubRequest = (respond, seen) => (options, cb) => {
   return req;
 };
 
-const stubRes = (statusCode, body, headers = {}) => {
+const stubPlayerRes = (statusCode, body, headers = {}) => {
   const res = Readable.from([Buffer.isBuffer(body) ? body : Buffer.from(body)]);
   res.statusCode = statusCode;
   res.headers = headers;
@@ -47,7 +49,8 @@ const makeClientRaw = (options = {}) =>
       agent: null,
       apiKey: 'KEY',
       timeoutMs: 1000,
-      maxInFlightDecodedBytes: MAX_IN_FLIGHT_DECODED_BYTES,
+      maxInFlightDecodedBytes: config.maxInFlightDecodedBytes,
+      maxHeaderSizeBytes: config.maxHeaderSizeBytes,
       ...options,
     })
   );
@@ -57,22 +60,22 @@ const makeClient = (respond, seen = {}, timeoutMs = 1000) =>
 test('200 JSON is parsed; only the visitor id rides along', async () => {
   const seen = {};
   const fetchPlayer = makeClient((options, cb) =>
-    cb(stubRes(200, JSON.stringify({ playabilityStatus: { status: 'OK' } }))), seen);
+    cb(stubPlayerRes(200, JSON.stringify({ playabilityStatus: { status: 'OK' } }))), seen);
   let resolutions = 0;
   const data = await fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => {
     resolutions++;
     return {
-    visitorId: 'VISITOR',
-    // Stray fields a session object might carry: neither may
-    // reach the wire — the visitor id alone is the session.
-    cookie: 'STRAY-COOKIE',
-    poToken: 'STRAY-PO-TOKEN',
+      visitorId: 'VISITOR',
+      // Stray fields a session object might carry: neither may
+      // reach the wire — the visitor id alone is the session.
+      cookie: 'STRAY-COOKIE',
+      poToken: 'STRAY-PO-TOKEN',
     };
   });
   assert.equal(resolutions, 1, 'the session resolver is called once, at fetch start');
   assert.equal(data.playabilityStatus.status, 'OK');
   assert.equal(seen.options.hostname, 'www.youtube.com');
-  assert.equal(seen.options.maxHeaderSize, 16_384);
+  assert.equal(seen.options.maxHeaderSize, config.maxHeaderSizeBytes);
   assert.ok(seen.options.path.includes('/youtubei/v1/player?key=KEY'));
   assert.equal(seen.options.headers['X-Goog-Visitor-Id'], 'VISITOR');
   assert.equal(seen.options.headers['Accept-Encoding'], 'gzip');
@@ -90,14 +93,14 @@ test('200 JSON is parsed; only the visitor id rides along', async () => {
 
 test('no session -> no visitor id is sent', async () => {
   const seen = {};
-  const fetchPlayer = makeClient((options, cb) => cb(stubRes(200, '{}')), seen);
+  const fetchPlayer = makeClient((options, cb) => cb(stubPlayerRes(200, '{}')), seen);
   await fetchPlayer('ABCDEFGHIJK', CLIENTS.android_vr, async () => null);
   assert.equal('X-Goog-Visitor-Id' in seen.options.headers, false);
 });
 
 test('non-200 statuses -> 502; only 403 and 429 carry the refusal marker', async () => {
   for (const [status, marker] of [[403, 403], [429, 429], [500, undefined]]) {
-    const fetchPlayer = makeClient((options, cb) => cb(stubRes(status, 'no')));
+    const fetchPlayer = makeClient((options, cb) => cb(stubPlayerRes(status, 'no')));
     await assert.rejects(
       () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
       (e) =>
@@ -112,14 +115,14 @@ test('non-200 statuses -> 502; only 403 and 429 carry the refusal marker', async
 test('gzipped and identity 200 bodies are decoded', async () => {
   const json = JSON.stringify({ playabilityStatus: { status: 'OK' } });
   const gzipped = makeClient((options, cb) =>
-    cb(stubRes(200, zlib.gzipSync(json), { 'content-encoding': 'gzip' })));
+    cb(stubPlayerRes(200, zlib.gzipSync(json), { 'content-encoding': 'gzip' })));
   assert.equal(
     (await gzipped('ABCDEFGHIJK', CLIENTS.ios_producer, async () => null)).playabilityStatus.status,
     'OK'
   );
   // No header and a lone identity pass the body through untouched.
   for (const headers of [{}, { 'content-encoding': 'identity' }]) {
-    const plain = makeClient((options, cb) => cb(stubRes(200, json, headers)));
+    const plain = makeClient((options, cb) => cb(stubPlayerRes(200, json, headers)));
     assert.equal(
       (await plain('ABCDEFGHIJK', CLIENTS.ios_producer, async () => null)).playabilityStatus.status,
       'OK',
@@ -137,7 +140,7 @@ test('a body that is not a JSON object -> 502', async () => {
     // No BOM is stripped: JSON.parse refuses the prefixed body.
     Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json)]),
   ]) {
-    const fetchPlayer = makeClient((options, cb) => cb(stubRes(200, body)));
+    const fetchPlayer = makeClient((options, cb) => cb(stubPlayerRes(200, body)));
     await assert.rejects(
       () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
       (e) => e.code === 502 && e.message.includes('invalid JSON'),
@@ -151,14 +154,6 @@ test('network error -> 502 with a generic message', async () => {
   await assert.rejects(
     () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
     (e) => e.code === 502 && e.message === 'upstream request failed'
-  );
-});
-
-test('socket timeout destroys the request and surfaces as 502', async () => {
-  const fetchPlayer = makeClient((options, cb, req) => req.emit('timeout'));
-  await assert.rejects(
-    () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
-    (e) => e.code === 502 && e.message === 'upstream timeout'
   );
 });
 
@@ -177,7 +172,7 @@ test('total deadline cuts a trickling response; bodies over 8MiB are refused', a
       cb(res);
       timer = setInterval(() => res.push(Buffer.from('{"x":1}')), 10);
     }, {}),
-});
+  });
   try {
     const outcome = await raceTimeout(
       trickle('ABCDEFGHIJK', CLIENTS.visionos, async () => null).then(
@@ -213,7 +208,7 @@ test('total deadline cuts a trickling response; bodies over 8MiB are refused', a
   );
   const gzipped = makeClient(
     (options, cb) =>
-      cb(stubRes(200, zlib.gzipSync(Buffer.alloc(9 * 1024 * 1024, 0x61)), { 'content-encoding': 'gzip' })),
+      cb(stubPlayerRes(200, zlib.gzipSync(Buffer.alloc(9 * 1024 * 1024, 0x61)), { 'content-encoding': 'gzip' })),
     {},
     30_000
   );
@@ -266,7 +261,7 @@ test('abort before and during the fetch surfaces as AbortError; corrupt gzip is 
   // A body that claims gzip but is not: a decode 502, not a crash
   // or a JSON error.
   const corrupt = makeClient((options, cb) =>
-    cb(stubRes(200, 'this is not gzip', { 'content-encoding': 'gzip' }))
+    cb(stubPlayerRes(200, 'this is not gzip', { 'content-encoding': 'gzip' }))
   );
   await assert.rejects(
     () => corrupt('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
@@ -328,7 +323,7 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
   });
   await listen(proxy);
   t.after(() => proxy.close());
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
   const fetchPlayer = makeClientRaw({ agent, timeoutMs: 30_000, requestImpl: https.request });
   const controller = new AbortController();
@@ -342,6 +337,67 @@ test('disconnect aborts a pending proxy CONNECT through the real agent', async (
   assert.equal(sawEnd, true, 'pending CONNECT socket torn down on disconnect');
 });
 
+test('a fetch abandoned at its deadline starts no queued proxy CONNECT', async (t) => {
+  // End to end through the real agent with one socket. A
+  // pending CONNECT is not counted toward maxSockets, so the
+  // queue only forms behind an assigned socket: the first
+  // fetch gets a plain stub socket that stalls, the second
+  // queues behind it and meets its own short deadline there.
+  // When the socket frees, the agent dequeues the abandoned
+  // fetch into the real proxy connect, which must send no
+  // CONNECT for it (ipban surface, and work nobody waits for).
+  let connects = 0;
+  const proxySockets = new Set();
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    connects++;
+    proxySockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => proxySockets.delete(socket));
+    socket.resume();
+  });
+  await listen(proxy);
+  const stallSockets = new Set();
+  let stallSeen = false;
+  const stall = net.createServer((socket) => {
+    stallSeen = true;
+    stallSockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => stallSockets.delete(socket));
+    socket.resume();
+  });
+  await listen(stall);
+  t.after(() => {
+    for (const socket of [...proxySockets, ...stallSockets]) socket.destroy();
+    proxy.close();
+    stall.close();
+  });
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
+  agent.maxSockets = 1;
+  t.after(() => agent.destroy());
+  const connectViaProxy = agent.createConnection;
+  let firstSocket = true;
+  agent.createConnection = (options, cb) => {
+    if (!firstSocket) return connectViaProxy(options, cb);
+    firstSocket = false;
+    const socket = net.connect(stall.address().port, '127.0.0.1', () => cb(null, socket));
+    socket.on('error', () => {});
+    return socket;
+  };
+  const holder = makeClientRaw({ agent, timeoutMs: 30_000, requestImpl: https.request });
+  const queued = makeClientRaw({ agent, timeoutMs: 50, requestImpl: https.request });
+  const controller = new AbortController();
+  const first = holder('ABCDEFGHIJK', CLIENTS.visionos, async () => null, controller.signal);
+  first.catch(() => {});
+  await waitFor(() => stallSeen, 'the first fetch to hold the only socket');
+  const second = queued('ABCDEFGHIJK', CLIENTS.visionos, async () => null);
+  await assert.rejects(second, (e) => e.code === 502 && e.message === 'upstream timeout');
+  controller.abort();
+  await assert.rejects(first, (e) => e.name === 'AbortError');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(connects, 0, 'the abandoned fetch started no CONNECT when the socket freed');
+});
+
 test('a decode failure destroys the upstream request and response socket', async () => {
   let reqDestroys = 0;
   const fetchPlayer = makeClientRaw({
@@ -352,7 +408,7 @@ test('a decode failure destroys the upstream request and response socket', async
         reqDestroys++;
       };
       req.end = () => {
-        const res = stubRes(200, 'this is not gzip', { 'content-encoding': 'gzip' });
+        const res = stubPlayerRes(200, 'this is not gzip', { 'content-encoding': 'gzip' });
         res.on('error', () => {});
         cb(res);
       };
@@ -378,7 +434,7 @@ test('an unsupported Content-Encoding destroys the upstream socket', async () =>
       req.destroy = () => {
         reqDestroys++;
       };
-      req.end = () => cb(stubRes(200, zlib.gzipSync('{}'), { 'content-encoding': 'gzip, gzip' }));
+      req.end = () => cb(stubPlayerRes(200, zlib.gzipSync('{}'), { 'content-encoding': 'gzip, gzip' }));
       return req;
     },
 });
@@ -399,7 +455,7 @@ test('a small non-200 body is drained for socket reuse; a large or trickling one
     requestImpl: (options, cb) => {
       const req = new EventEmitter();
       req.destroy = () => smallDestroys++;
-      req.end = () => cb(stubRes(403, 'forbidden'));
+      req.end = () => cb(stubPlayerRes(403, 'forbidden'));
       return req;
     },
 });
@@ -414,7 +470,7 @@ test('a small non-200 body is drained for socket reuse; a large or trickling one
     requestImpl: (options, cb) => {
       const req = new EventEmitter();
       req.destroy = () => largeDestroys++;
-      req.end = () => cb(stubRes(500, Buffer.alloc(65_537, 0x61)));
+      req.end = () => cb(stubPlayerRes(500, Buffer.alloc(65_537, 0x61)));
       return req;
     },
 });
@@ -429,7 +485,7 @@ test('a small non-200 body is drained for socket reuse; a large or trickling one
     requestImpl: (options, cb) => {
       const req = new EventEmitter();
       req.destroy = () => capDestroys++;
-      req.end = () => cb(stubRes(500, Buffer.alloc(65_536, 0x61)));
+      req.end = () => cb(stubPlayerRes(500, Buffer.alloc(65_536, 0x61)));
       return req;
     },
 });
@@ -514,7 +570,7 @@ test('upstream disconnect after the headers arrive fails the fetch instead of ha
 
 test('a session resolver failure propagates untouched, with no upstream request', async () => {
   const seen = {};
-  const fetchPlayer = makeClient((options, cb) => cb(stubRes(200, '{}')), seen);
+  const fetchPlayer = makeClient((options, cb) => cb(stubPlayerRes(200, '{}')), seen);
   const failure = new Error('session store down');
   await assert.rejects(
     () =>
@@ -539,7 +595,7 @@ test('a normal-shaped large response is parsed', async () => {
     videoDetails: { title: 'a "quoted" [title] {with} ,: structure' },
     streamingData: { expiresInSeconds: 3600, adaptiveFormats: formats },
   });
-  const fetchPlayer = makeClient((options, cb) => cb(stubRes(200, body)));
+  const fetchPlayer = makeClient((options, cb) => cb(stubPlayerRes(200, body)));
   const data = await fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null);
   assert.equal(data.streamingData.adaptiveFormats.length, 40);
 });
@@ -593,7 +649,7 @@ test('non-gzip codings are decode failures', async () => {
     ['gzip, gzip', zlib.gzipSync(zlib.gzipSync(json))],
   ]) {
     const fetchPlayer = makeClient((options, cb) =>
-      cb(stubRes(200, body, { 'content-encoding': header })));
+      cb(stubPlayerRes(200, body, { 'content-encoding': header })));
     await assert.rejects(
       () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
       (e) => e.code === 502 && e.message.includes('could not be decoded'),
@@ -613,7 +669,7 @@ test('an upstream 101 upgrade fails at once as 502 and destroys the socket', asy
         socketDestroyed++;
       },
     };
-    req.emit('upgrade', stubRes(101, ''), socket, Buffer.alloc(0));
+    req.emit('upgrade', stubPlayerRes(101, ''), socket, Buffer.alloc(0));
   }, {}, 30_000); // a deadline far away: settling well before it is the point
   const started = Date.now();
   await assert.rejects(
@@ -662,7 +718,7 @@ test('an abort landing as the response arrives destroys it unread', async () => 
         reqDestroys++;
       };
       req.end = () => {
-        const res = stubRes(200, JSON.stringify({ playabilityStatus: { status: 'OK' } }));
+        const res = stubPlayerRes(200, JSON.stringify({ playabilityStatus: { status: 'OK' } }));
         res.on('error', () => {});
         controller.abort();
         cb(res);

@@ -2,8 +2,15 @@
 // Syntax-check every .js file in a tree, including ones no
 // test loads. Usage: node scripts/check-syntax.js [root]
 //
-// The walk refuses node_modules, .gitmodules, or any symlink:
-// each could smuggle code past the checks. The root .git is
+// The walk refuses node_modules, .gitmodules, any symlink,
+// .mjs/.cjs/.node files, and any package.json other than the
+// root one: this tree carries none of them by policy, and
+// each could smuggle code past the checks or change how a
+// .js file is interpreted. Names are judged without regard
+// to letter case, because a case-insensitive filesystem (the
+// Windows legs) and Node's own require resolve those spellings
+// as the same files; .js files are collected in any case for
+// the same reason. The root .git is
 // not entered; a deeper .git is ordinary content. A tree with
 // nothing to check is an error, not a pass: it means the root
 // is not the tree this checker was pointed at.
@@ -35,20 +42,35 @@ function scanTree(root) {
           `${shown} is a symlink; this tree carries no symlinks, so nothing it names can bypass the checks`
         );
       }
-      if (entry.name === 'node_modules') {
+      const lowerName = entry.name.toLowerCase();
+      if (lowerName === 'node_modules') {
         throw new Error(
           `${shown} is present; this tree has no dependencies, and node_modules content is never syntax-checked`
         );
       }
-      if (entry.name === '.gitmodules') {
+      if (lowerName === '.gitmodules') {
         throw new Error(
           `${shown} is present; this tree has no submodules, whose content would bypass the checks`
+        );
+      }
+      if (entry.isFile() && /\.(mjs|cjs|node)$/i.test(entry.name)) {
+        throw new Error(
+          `${shown} is present; only .js files are syntax-checked, so this extension would bypass the checks`
+        );
+      }
+      if (
+        entry.isFile() &&
+        lowerName === 'package.json' &&
+        !(isRoot && entry.name === 'package.json')
+      ) {
+        throw new Error(
+          `${shown} is present; a package.json other than the root one could change how the .js files under it are interpreted`
         );
       }
       if (entry.isDirectory()) {
         if (isRoot && entry.name === '.git') continue;
         visit(full, false);
-      } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      } else if (entry.isFile() && lowerName.endsWith('.js')) {
         jsFiles.push(full);
       }
     }

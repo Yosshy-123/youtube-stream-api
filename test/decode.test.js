@@ -1,9 +1,8 @@
 'use strict';
 // Content-Encoding decoding tests: only a lone gzip is decoded,
-// a missing header or identity passes through, and anything else
-// (another coding, several codings, parameters, an empty
-// value) is a decode failure before any byte is
-// consumed. The raw input and the gunzipped output are both
+// a missing or empty header or identity passes through, and
+// anything else (another coding, several codings, parameters)
+// is a decode failure before any byte is consumed. The raw input and the gunzipped output are both
 // byte-capped at the caller's maxBytes.
 
 const test = require('node:test');
@@ -30,7 +29,7 @@ const unsupported = (header) =>
   );
 
 test('missing and identity codings pass through; unknown codings fail', async () => {
-  for (const header of [undefined, null, 'identity', ' Identity ']) {
+  for (const header of [undefined, null, '', '  ', 'identity', ' Identity ']) {
     const { stream, stages } = decodeResponse(Readable.from([Buffer.from('plain body')]), header, MAX_BYTES);
     assert.equal(stages.length, 2, `only the source and the input cap for ${header}`);
     assert.equal(await collect(stream), 'plain body', String(header));
@@ -39,9 +38,9 @@ test('missing and identity codings pass through; unknown codings fail', async ()
   // surrounding whitespace.
   const gzipped = decodeResponse(Readable.from([zlib.gzipSync('decoded body')]), ' GZIP ', MAX_BYTES);
   assert.equal(await collect(gzipped.stream), 'decoded body');
-  // Another coding, several codings, parameters and an empty
-  // value all fail the same way.
-  for (const header of ['br', 'x-gzip', 'gzip, gzip', 'gzip;q=1', '']) {
+  // Another coding, several codings and parameters all fail
+  // the same way.
+  for (const header of ['br', 'x-gzip', 'gzip, gzip', 'gzip;q=1']) {
     unsupported(header);
   }
 });
@@ -51,7 +50,9 @@ test('gzip expanding past the cap fails the decode', async () => {
   const { stream } = decodeResponse(Readable.from([wire]), 'gzip', 1024 * 1024);
   await assert.rejects(
     () => collect(stream),
-    (e) => e.code === 'DECODE_TOO_LARGE'
+    // One message whichever stage tripped the cap; callers
+    // judge by the code.
+    (e) => e.code === 'DECODE_TOO_LARGE' && e.message === 'body too large'
   );
 });
 
@@ -76,4 +77,3 @@ test('a chunk crossing the cap delivers its in-cap prefix before the error', asy
   });
   assert.deepEqual(events, ['data:1000', 'error:DECODE_TOO_LARGE']);
 });
-

@@ -34,25 +34,29 @@ test('VISITOR_DATA scan reads the first plain pair only', async (t) => {
     '<script>{"VISITOR_DATA":"bad\u0001token"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
   );
   assert.equal(controlFirst, null);
-  // A token Node cannot send in a header (past latin1) is
-  // likewise dropped before sending: a failed fetch, so the
-  // player fetch proceeds session-less instead of erroring.
-  const unsendable = await homepageBody(t,
-    '<script>{"VISITOR_DATA":"visitor-\u3042"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
-  );
-  assert.equal(unsendable, null);
-  // A latin1 token is header-sendable and kept as stated.
-  const latin1 = await homepageBody(t,
-    '<script>{"VISITOR_DATA":"visitor-\u00e9"}</script>'
-  );
-  assert.equal(latin1.visitorId, 'visitor-\u00e9');
-  // A blank token, or one with edge whitespace a header would
-  // not carry as stated, is unusable.
-  for (const blank of ['   ', ' visitor ', 'visitor ']) {
-    const session = await homepageBody(t,
-      `<script>{"VISITOR_DATA":"${blank}"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>`
+  // A character above U+00FF cannot be sent in a header
+  // value and is likewise dropped before sending: a failed
+  // fetch, so the player fetch proceeds session-less instead
+  // of erroring. DEL is dropped on the same ground.
+  for (const unsendableToken of ['visitor-\u3042', 'visitor-\u0100', 'visitor-\u007f', 'visitor-\n']) {
+    const unsendable = await homepageBody(t,
+      `<script>{"VISITOR_DATA":"${unsendableToken}"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>`
     );
-    assert.equal(session, null, JSON.stringify(blank));
+    assert.equal(unsendable, null, JSON.stringify(unsendableToken));
+  }
+  // The U+0080-U+00FF range can be sent and is used as read.
+  const latin1 = await homepageBody(t,
+    '<script>{"VISITOR_DATA":"\u0080visitor-\u00e9\u00ff"}</script>'
+  );
+  assert.equal(latin1.visitorId, '\u0080visitor-\u00e9\u00ff');
+  // Spaces and tabs, at the edges included, can be sent and
+  // are not trimmed. Only the empty token is dropped for
+  // emptiness (covered by the empty-first-pair test below).
+  for (const spaced of ['   ', ' visitor ', 'visitor ', '\tvisitor\tid\t']) {
+    const session = await homepageBody(t,
+      `<script>{"VISITOR_DATA":"${spaced}"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>`
+    );
+    assert.equal(session.visitorId, spaced, JSON.stringify(spaced));
   }
   // The first pair wins over later ones.
   const firstUsable = await homepageBody(t,
@@ -82,6 +86,31 @@ test('replacement history is capped: old replacements are forgotten, recent ones
   // nothing to hand back, and still no fetch churn.
   assert.equal(await provider.refresh(sessions[0]), null);
   assert.equal(fetches, before);
+});
+
+test('replacement history is least-recently-used: a looked-up entry survives eviction', async () => {
+  let fetches = 0;
+  const provider = makeProvider(async () => ({ visitorId: `s${++fetches}` }), { poolSize: 1 });
+  const sessions = [await provider.get()];
+  // Fill the remembered history to its cap (16 entries).
+  for (let i = 0; i < 16; i++) sessions.push(await provider.refresh(sessions[i]));
+  // Looking up an early replacement touches it: it becomes
+  // the most recently used entry, ahead of its successors.
+  const touched = sessions[4];
+  assert.equal((await provider.refresh(touched)).visitorId, sessions[16].visitorId);
+  // Twelve further replacements evict twelve coldest entries:
+  // the untouched successor of the touched entry goes, the
+  // touched entry itself stands.
+  let current = sessions[16];
+  for (let i = 0; i < 12; i++) current = await provider.refresh(current);
+  const before = fetches;
+  assert.equal(await provider.refresh(sessions[5]), null, 'untouched successor evicted');
+  assert.equal(
+    (await provider.refresh(touched)).visitorId,
+    current.visitorId,
+    'touched entry still answers with the session in the pool'
+  );
+  assert.equal(fetches, before, 'lookups spend no homepage fetch');
 });
 
 test('token scan: plain pair split across chunks, empty first pair fails', async (t) => {
@@ -149,14 +178,15 @@ test('a small non-200 homepage body is drained, not destroyed; a large one destr
 
 test('an escaped VISITOR_DATA inside a token is never picked up', async (t) => {
   // The scan reads the first plain pair's token up to the next
-  // quote, escapes undecoded; the escaped nested spelling and
-  // the later pair are not the answer.
+  // quote, escapes undecoded; that token carries a backslash,
+  // so it is unusable, and neither the escaped nested
+  // spelling nor the later pair is the answer.
   const nested = '\\"VISITOR_DATA\\":\\"visitor-inside\\"';
   const body =
     `<script>{"VISITOR_DATA":"bad token ${nested} tail"}</script>` +
     '<script>{"VISITOR_DATA":"visitor-after"}</script>';
   const session = await homepageBody(t, body);
-  assert.equal(session.visitorId, 'bad token \\');
+  assert.equal(session, null);
 });
 
 test('background refresh returns the refused session itself when throttled or the landing fails', async () => {

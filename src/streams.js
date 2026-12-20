@@ -32,9 +32,25 @@ const numText = (v) => {
 // included; only a non-string is missing (null).
 const str = (v) => (typeof v === 'string' ? v : null);
 
-const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
-const CODECS_PARAM_RE = /;\s*codecs\s*=\s*(?:"([^"]*)"|([^;\s]+))/i;
-const MIME_KIND_RE = /^(video|audio)\/[^/;\s]+/i;
+// One media-type grammar for acceptance and extraction:
+// video|audio "/" token, then only "; name=value" parameters
+// (token or quoted-string values), then optional trailing
+// spaces/tabs. Anything else is not a usable MIME type, so
+// no part of the string is judged by a second, looser rule.
+// The subtype token excludes "*", so a wildcard is not a
+// subtype.
+const MIME_TOKEN = "[!#$%&'+.^_`|~0-9A-Za-z-]+";
+const MIME_RE = new RegExp(
+  `^(video|audio)/(${MIME_TOKEN})` +
+    `((?:[ \\t]*;[ \\t]*${MIME_TOKEN}[ \\t]*=[ \\t]*` +
+    `(?:${MIME_TOKEN}|"[^"]*"))*)[ \\t]*$`,
+  'i'
+);
+const MIME_PARAM_RE = new RegExp(
+  `;[ \\t]*(${MIME_TOKEN})[ \\t]*=[ \\t]*` +
+    `(?:(${MIME_TOKEN})|"([^"]*)")`,
+  'gi'
+);
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 
@@ -44,26 +60,29 @@ const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 // an allowlist would be an invented restriction. There is no
 // format-count cap either: the response byte cap (player.js)
 // bounds what one source can state.
-// A stated lifetime below this is an expired (failed) fetch
-// in service.js, like a non-positive one (design choice).
-const MIN_EXPIRES_IN_SECONDS = 1;
-
-// Only called with an accepted MIME type, so no guards of its
-// own. The container is lower-cased; codecs is as stated. The
-// first codecs parameter the pattern can read wins — a quoted
-// value may be empty, an unquoted one cannot — and the value
-// is as stated, empty included.
+// Null for anything outside the grammar above. The container
+// is lower-cased; codecs is the first codecs parameter's
+// value as stated, empty quoted value included.
 function parseMime(mimeType) {
-  const container = mimeType.match(MIME_SUBTYPE_RE)[1].toLowerCase();
-  const c = mimeType.match(CODECS_PARAM_RE);
-  const codecs = c ? (c[1] ?? c[2]) : null;
-  return { container, codecs: str(codecs) };
+  const m = mimeType.match(MIME_RE);
+  if (!m) return null;
+  let codecs = null;
+  for (const param of m[3].matchAll(MIME_PARAM_RE)) {
+    if (param[1].toLowerCase() !== 'codecs') continue;
+    codecs = param[2] ?? param[3];
+    break;
+  }
+  return {
+    kind: m[1].toLowerCase(),
+    mime: { container: m[2].toLowerCase(), codecs },
+  };
 }
 
-const trackOf = (f) =>
-  f.audioTrack && typeof f.audioTrack === 'object' && !Array.isArray(f.audioTrack)
-    ? f.audioTrack
-    : null;
+// One shape judgment: a record is a non-null, non-array
+// object; anything else is missing.
+const recordOf = (v) =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
+const trackOf = (f) => recordOf(f.audioTrack);
 
 // Every entry field is always present; unprovided is null,
 // never a missing key, and never drops the format. Only an
@@ -105,11 +124,12 @@ function audioEntry({ f, mime, itag, bitrateValue, track, trackId }) {
 
 // DRC copy: dropped only when the plain copy of the same
 // identity is present (shapeAudio); a DRC-only identity is
-// kept. Only the plain spelling counts: a query parameter
-// named exactly "xtags" with a colon-separated segment exactly
-// "drc=1". The fragment is not query, and "xtags=" inside
-// another parameter's value is part of that value, so
-// parameters are judged whole, not searched for.
+// kept. A query parameter named exactly "xtags" whose value,
+// percent-decoded once and split on ":", has a segment exactly
+// "drc=1" (the spelling upstream states). The fragment is not
+// query, and "xtags=" inside another parameter's value is part
+// of that value, so parameters are judged whole, not searched
+// for. An undecodable value is not DRC.
 function isDrc(url) {
   const hash = url.indexOf('#');
   const beforeFragment = hash === -1 ? url : url.slice(0, hash);
@@ -118,7 +138,13 @@ function isDrc(url) {
   for (const parameter of beforeFragment.slice(question + 1).split('&')) {
     const eq = parameter.indexOf('=');
     if (eq === -1 || parameter.slice(0, eq) !== 'xtags') continue;
-    if (parameter.slice(eq + 1).split(':').includes('drc=1')) return true;
+    let value;
+    try {
+      value = decodeURIComponent(parameter.slice(eq + 1));
+    } catch {
+      continue;
+    }
+    if (value.split(':').includes('drc=1')) return true;
   }
   return false;
 }
@@ -149,8 +175,10 @@ function shapeVideo(formats) {
 }
 
 // Audio identity is (itag, track): with an id, the id alone;
-// id-less, the label as stated, so distinct id-less tracks do
-// not merge; untracked is its own identity. Order: default
+// id-less with a stated label, the label as stated, so
+// distinct id-less tracks do not merge; id-less and label-less
+// claims no identity and is always kept, as is an entry
+// without an itag; untracked is its own identity. Order: default
 // track first (bitrate desc, so audio[0] is its best entry
 // when one exists), then untracked entries such as surround
 // (bitrate desc), then other tracks grouped by their best
@@ -190,7 +218,12 @@ function shapeAudio(formats) {
   for (const wrapper of formats) {
     const f = wrapper.f;
     const entry = describe(wrapper);
-    if (entry.itag == null) {
+    if (
+      entry.itag == null ||
+      (entry.track !== null &&
+        entry.trackId === null &&
+        str(entry.track.displayName) === null)
+    ) {
       kept.push(entry);
       continue;
     }
@@ -264,9 +297,10 @@ const isNonPublicHost = (hostname) => {
   // parser brackets IPv6 and normalizes IPv4, so these two
   // shapes are every literal.
   if (host.startsWith('[') || IPV4_RE.test(host)) return true;
-  // Judge without trailing dots, or "localhost." walks past
-  // every suffix rule.
-  host = host.replace(/\.+$/, '');
+  // Judge without one trailing dot, or "localhost." walks
+  // past every suffix rule. More dots fail the hostname
+  // judgment in isUsableUrl.
+  host = host.replace(/\.$/, '');
   // Dotting makes the bare suffix and a subdomain one test.
   const dotted = `.${host}`;
   return NON_PUBLIC_SUFFIXES.some((suffix) => dotted.endsWith(`.${suffix}`));
@@ -274,9 +308,13 @@ const isNonPublicHost = (hostname) => {
 
 const isUsableUrl = (url) => {
   if (typeof url !== 'string') return false;
-  if (/[\x00-\x20\x7f\\]/.test(url)) return false;
+  // Raw control, space or backslash characters matter only
+  // in the authority, where parser stripping or delimiter
+  // reading changes the destination; in the path/query/
+  // fragment they do not, and are accepted as stated.
   const authority = url.match(HTTPS_AUTHORITY_RE)?.[1];
   if (!authority || authority.includes('@')) return false;
+  if (/[\x00-\x20\x7f]/.test(authority)) return false;
   let parsed;
   try {
     parsed = new URL(url);
@@ -294,7 +332,7 @@ const isUsableUrl = (url) => {
   }
   // Well-formed and dotted (hostname.js): a single label could
   // be expanded by search domains into an internal name.
-  return isWellFormedHostname(parsed.hostname, { requireDot: true });
+  return isWellFormedHostname(parsed.hostname, { requireDot: true, allowUnderscore: false });
 };
 
 // Classify once per format object, memoized: URL validation is
@@ -311,9 +349,7 @@ const classifyFormat = (f) => {
   }
   let result = null;
   if (isUsableUrl(f?.url) && typeof f.mimeType === 'string') {
-    // A non-empty subtype is required.
-    const kind = f.mimeType.match(MIME_KIND_RE)?.[1].toLowerCase();
-    if (kind) result = { kind, mime: parseMime(f.mimeType) };
+    result = parseMime(f.mimeType);
   }
   if (memoizable) classificationMemo.set(f, result);
   return result;
@@ -424,7 +460,7 @@ const copyScalarFields = (out, source, fields) => {
   return out;
 };
 const cacheableFormat = (f) => {
-  if (!f || typeof f !== 'object' || Array.isArray(f)) return {};
+  if (!recordOf(f)) return {};
   const out = copyScalarFields({}, f, FORMAT_FIELDS);
   const track = trackOf(f);
   if (track) out.audioTrack = copyScalarFields({}, track, TRACK_FIELDS);
@@ -432,14 +468,8 @@ const cacheableFormat = (f) => {
 };
 
 function cacheablePlayerResponse(data) {
-  const details =
-    data?.videoDetails && typeof data.videoDetails === 'object' && !Array.isArray(data.videoDetails)
-      ? data.videoDetails
-      : null;
-  const streaming =
-    data?.streamingData && typeof data.streamingData === 'object' && !Array.isArray(data.streamingData)
-      ? data.streamingData
-      : null;
+  const details = recordOf(data?.videoDetails);
+  const streaming = recordOf(data?.streamingData);
   const out = {
     videoDetails: details ? copyScalarFields({}, details, ['title', 'lengthSeconds']) : {},
     streamingData: { adaptiveFormats: adaptiveFormats(data).map(cacheableFormat) },
@@ -455,5 +485,4 @@ module.exports = {
   streamGroups,
   expiresInSecondsOf,
   cacheablePlayerResponse,
-  MIN_EXPIRES_IN_SECONDS,
 };

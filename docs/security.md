@@ -4,6 +4,14 @@
 
 This document summarizes this API's trust boundaries and the points to watch when operating it. For the caller-facing contract, see the [API reference](api.md); for how to expose it publicly, see [Deployment and operations](deployment.md).
 
+## Contents
+
+- [Authentication and rate limiting](#authentication-and-rate-limiting)
+- [Proxy authentication](#proxy-authentication)
+- [Validating upstream responses and format URLs](#validating-upstream-responses-and-format-urls)
+- [Connecting upstream](#connecting-upstream)
+- [Other notes](#other-notes)
+
 ## Authentication and rate limiting
 
 - There is no authentication and no per-caller rate limiting. [Before exposing it publicly](deployment.md#before-exposing-it-publicly) is the source of truth for the countermeasures to apply.
@@ -20,23 +28,22 @@ When going through a proxy, the CONNECT destination hostname and port, the proxy
 
 Upstream responses are not returned as-is; only formats that pass validation are returned.
 
-- A returned format URL must parse as an https URL, contain no credentials and no ASCII whitespace, control characters, or backslashes, have a host that is neither an IP literal, a name with a non-public suffix, a single label, nor an invalid DNS label, and have a port that is omitted, empty, or 443. The host is checked in its form after URL parsing; DNS resolution results and redirect destinations are not validated. There is no allowlist of public hostnames, so an arbitrary hostname that looks public may be returned. Format URLs are fetched not by this server but by the caller, so the risks of DNS re-resolution and redirect destinations fall on the caller (for the full set of conditions, see [Format URL conditions](format-selection.md#format-url-conditions)).
-- A format whose URL or MIME type does not meet the conditions is excluded, and a field with an unexpected type generally becomes `null` or falls back to another route's value (for exceptions, see [Response](api.md#response)). An invalid `expiresInSeconds`, or one below 1 second, counts as a fetch failure for that route. There is no limit on the number of formats per route; it is bounded by the byte limit on the player response body. For details, see [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks) and [Format URL conditions](format-selection.md#format-url-conditions).
-- Upstream response headers and bodies also have internal limits (see [State and limits](state-and-limits.md) for the numbers). A route whose player response exceeds the limit is a fetch failure. For the home page, if the token completes within the scan limit, it is accepted even if the whole page exceeds the limit; if it does not complete, it counts as a session-fetch failure (a session-fetch failure itself does not become a 502; fetching is attempted with an alternative session or with no session; see [Fetching with a session](architecture.md#fetching-with-a-session)).
-- Decoding of the upstream content encoding supports only a single gzip; no header and `identity` pass through, and anything else (multi-stage, `br`, `deflate`, an empty value, and so on) is unsupported. For how unsupported encodings are handled, see [Upstream connections and state](architecture.md#upstream-connections-and-state).
+- A returned format URL must begin literally with `https://` (case-insensitive) and parse as a URL with a hostname. Its authority (which ends at the first `/`, `?`, `#`, or `\`, so a backslash immediately after the authority acts as the path delimiter) must contain no credentials, ASCII whitespace, or control characters, an `@`, space, tab, or backslash after the authority delimiter is not a reason for exclusion. The host must not be an IP literal, a name ending in a non-public suffix (a trailing dot does not change this), a single label, an invalid DNS label (an empty label, an underscore, a label starting or ending with a hyphen, or an over-long label), or an over-long hostname, and the port must be omitted, empty, or 443 (a 443 with leading zeros counts as 443). The host is checked in its punycode form after URL parsing, and the length limits apply to that parsed name; DNS resolution results and redirect destinations are not validated. There is no allowlist of public hostnames, so an arbitrary hostname that looks public may be returned. Format URLs are fetched not by this server but by the caller, so the risks of DNS re-resolution and redirect destinations fall on the caller (for the full set of conditions, see [Format URL conditions](format-selection.md#format-url-conditions)).
+- A format whose URL or MIME type does not meet the conditions is excluded, and a field with an unexpected type generally becomes `null` or falls back to another route's value (for exceptions, see [Response](api.md#response)). An invalid `expiresInSeconds`, or one non-positive, counts as a fetch failure for that route. There is no limit on the number of formats per route; it is bounded by the byte limit on the player response body. For details, see [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks) and [Format URL conditions](format-selection.md#format-url-conditions).
+- Upstream response headers and bodies also have internal limits (see [State and limits](state-and-limits.md) for the numbers). A route whose player response exceeds the limit is a fetch failure. For the homepage, if the token completes within the scan limit (which caps both the raw and the decoded bytes), it is accepted even if the whole page exceeds the limit; if it does not complete, it counts as a session-fetch failure (a session-fetch failure itself does not become a 502; fetching proceeds with whatever session resolution returns — a substitute session, an existing session returned past its expiry while a refresh is attempted, and kept in use if that refresh fails, or no session; see [Fetching with a session](architecture.md#fetching-with-a-session)).
+- Decoding of the upstream content encoding supports only a single gzip; no header, an empty value, and `identity` pass through, and anything else (multi-stage, `br`, `deflate`, and so on) is unsupported. For how unsupported encodings are handled, see [Upstream connections and state](architecture.md#upstream-connections-and-state).
 - The fetch-result cache retains only the fields used for shaping and validation; the rest of the upstream response is not retained.
 
 ## Connecting upstream
 
 - Upstream connections use HTTP/1.1 over HTTPS.
 - The Innertube API key is a key for public Innertube clients, held in the code (`src/config.js`) and sent upstream in player requests. It is not a user secret.
-- TLS certificate verification and hostname matching for upstream connections follow the Node.js / TLS defaults and are performed both for direct connections and via a proxy (CONNECT tunnel).
+- In the default runtime environment, TLS certificate verification and hostname matching for upstream connections follow the Node.js / TLS defaults and are performed both for direct connections and via a proxy (CONNECT tunnel). Runtime settings that weaken or replace those defaults are the operator's, and this server does not restore them.
 
 ## Other notes
 
 - The video ID format and the upstream destinations are fixed; caller input never makes the server connect to an arbitrary destination.
 - The visitor session and caches are shared across all callers. A refusal triggered by one caller's usage can cause session replacement and cooldown for everyone, and partial results and failures may be replayed to other callers.
-- There is no limit on the number of inbound connections or on the wait queue for upstream fetches. The header limit, receive time, upstream limits, and cache budgets protect only so much. For restrictions to apply when exposing it publicly, see [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
+- There is no limit on the number of inbound connections or on the wait queue for upstream fetches. The header limit, receive time, upstream limits, and cache budgets provide only limited protection against that. For restrictions to apply when exposing it publicly, see [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
 - Video IDs and sessions are not logged (see [Monitoring](deployment.md#monitoring)). Upstream strings (titles, reasons, and so on) are returned JSON-encoded.
 - The reason returned by upstream appears in an error message only when a playability error is the one returned to the caller (see [Errors](api.md#errors) and [Fetch routes](architecture.md#fetch-routes)). The error message wording itself is not part of the contract; go by the status code.
-

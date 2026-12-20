@@ -94,17 +94,23 @@ test('an empty slot answers with the substitute at once instead of waiting for i
   assert.equal(fetches, 2);
 });
 
-test('VISITOR_DATA escapes are not decoded', async (t) => {
-  // Only the plain spelling is read, and the token text is
-  // taken literally: escapes stay spelled as they arrived.
+test('VISITOR_DATA escapes are not decoded: a backslash token is unusable', async (t) => {
+  // Only the plain spelling is read. A token containing a
+  // backslash would need escape decoding to mean what it
+  // states, so it is a failed fetch, not a literal token;
+  // the first pair still decides and later pairs are unread.
   const escaped = await homepageBody(t,
-    '<script>{"VISITOR_DATA":"vis\\u0069tor\\/a\\\\b"}</script>'
+    '<script>{"VISITOR_DATA":"vis\\u0069tor\\/a\\\\b"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
   );
-  assert.equal(escaped.visitorId, 'vis\\u0069tor\\/a\\\\b');
+  assert.equal(escaped, null);
   const quotedFirst = await homepageBody(t,
     '<script>{"VISITOR_DATA":"bad\\"token"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>'
   );
-  assert.equal(quotedFirst.visitorId, 'bad\\');
+  assert.equal(quotedFirst, null);
+  const plainBackslash = await homepageBody(t,
+    '<script>{"VISITOR_DATA":"visitor\\\\id"}</script>'
+  );
+  assert.equal(plainBackslash, null);
 });
 
 test('with every slot empty, the candidate fills run in parallel', async () => {
