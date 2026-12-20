@@ -15,12 +15,21 @@ video-only and audio-only formats, grouped and sorted, in a single JSON
 response. Start with the [documentation index](docs/README.md)
 or jump straight to the [API reference](docs/api.md).
 
-> This project is run from source.
+## Contents
+
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Response example](#response-example)
+- [Benchmarks](#benchmarks)
+- [Documentation](#documentation)
+- [Limitations](#limitations)
+- [Notes](#notes)
+- [License](#license)
 
 ## Features
 
 - **One endpoint**: `GET /api/stream?id=` is the entire API surface.
-- **Adaptive formats as fetched**: the video-only and audio-only formats
+- **Every adaptive format fetched**: the video-only and audio-only formats
   that were fetched and passed validation, including language tracks and
   surround audio when available. Formats upstream does not return,
   formats dropped by deduplication, DRC exclusion, or the format-URL /
@@ -31,7 +40,7 @@ or jump straight to the [API reference](docs/api.md).
   cached, so a repeat request can be answered without an upstream fetch
   while the relevant cache entries are retained. See
   [Benchmarks](#benchmarks).
-- **Partial results over hard failures**: if some fetch routes fail but the
+- **Partial results instead of failing outright**: if some fetch routes fail but the
   rest can answer, you still get a response, unless every responding route
   has expired by assembly time. Formats and audio tracks that only exist
   on failed or expired routes are then missing.
@@ -77,12 +86,24 @@ const bestVideo = data.streams.video[0] ?? null; // best by height, then fps, th
 const bestAudio = data.streams.audio[0] ?? null; // see the ordering rules in the API reference
 ```
 
+From Python (standard library only):
+
+```python
+import json, urllib.request
+
+with urllib.request.urlopen(
+    "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+) as res:
+    data = json.load(res)
+best_video = data["streams"]["video"][0] if data["streams"]["video"] else None
+best_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
+```
+
 Either group can be empty, so handle a missing first entry as above. The
 response has two groups: `streams.video` (video only, sorted by height,
-then fps, then bitrate) and `streams.audio` (audio only; when
-default-track audio is
-present, its best entry comes first, followed by audio with no track
-information). Video and audio are returned separately, so combine them for
+then fps, then bitrate) and `streams.audio` (audio only; default-track audio first in
+descending bitrate order, then audio with no track information, then the
+non-default tracks). Video and audio are returned separately, so combine them for
 playback or saving. Sorting details, field definitions, errors, and usage
 examples are in the [API reference](docs/api.md).
 
@@ -124,6 +145,15 @@ default-track audio entry, so its first audio entry is trackless audio.
     ]
   }
 }
+```
+
+An audio entry with track information looks like this:
+
+```json
+{ "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
+  "sampleRate": 48000, "size": 10202210,
+  "track": { "id": "en.4", "label": "English original", "isDefault": true },
+  "url": "https://...googlevideo.com/videoplayback?..." }
 ```
 
 ## Benchmarks
@@ -171,8 +201,8 @@ contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
   track display names come from that locale.
 - There is no authentication or per-caller rate limiting. Add those in
   front of it if you expose it publicly.
-- Age-restricted videos cannot be fetched, and upstream changes can break
-  a fetch route. Partial results and the error contract are documented in
+- A video classified as age-restricted on every route returns 403, and
+  upstream changes can break a fetch route. Partial results and the error contract are documented in
   the [API reference](docs/api.md).
 
 ## Notes

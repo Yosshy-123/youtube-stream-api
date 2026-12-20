@@ -6,25 +6,31 @@
 
 const { isWellFormedHostname } = require('./hostname');
 
-// Numeric parsing: a finite JSON number is taken as stated,
-// fraction and sign included. A string is read with Number()
-// (contentLength and friends arrive as strings), except an
-// empty or whitespace-only string, which states no number
-// rather than 0; a non-finite result is null. Anything else
-// is null. expiresInSeconds uses the same reading
-// (expiresInSecondsOf), so service.js can tell an expired
-// fetch (a stated value under its floor) from an invalid
-// statement (null there, NaN from that helper).
-const num = (v) => {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v !== 'string' || v.trim() === '') return null;
+// Numeric parsing, by the type each field arrives in. Fields
+// that arrive as JSON numbers (itag, width, height, fps,
+// bitrate) are taken as stated, fraction and sign included; a
+// string there is a wrong type. Fields that arrive as integer
+// strings (contentLength, audioSampleRate, lengthSeconds,
+// expiresInSeconds) also read an integer string; a finite
+// JSON number there is likewise taken as stated. Anything
+// else, and a non-finite result, is null. expiresInSeconds
+// uses the integer-string reading (expiresInSecondsOf), so
+// service.js can tell an expired fetch (a stated value under
+// its floor) from an invalid statement (null there, NaN from
+// that helper).
+const num = (v) =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+const INTEGER_TEXT_RE = /^-?\d+$/;
+const numText = (v) => {
+  if (typeof v === 'number') return num(v);
+  if (typeof v !== 'string' || !INTEGER_TEXT_RE.test(v)) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
 
-// String fields as stated, whitespace-only included; a
-// non-string or empty string is missing (null).
-const str = (v) => (typeof v === 'string' && v !== '' ? v : null);
+// String fields as stated, empty and whitespace-only
+// included; only a non-string is missing (null).
+const str = (v) => (typeof v === 'string' ? v : null);
 
 const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
 const CODECS_PARAM_RE = /;\s*codecs\s*=\s*(?:"([^"]*)"|([^;\s]+))/i;
@@ -45,9 +51,8 @@ const MIN_EXPIRES_IN_SECONDS = 1;
 // Only called with an accepted MIME type, so no guards of its
 // own. The container is lower-cased; codecs is as stated. The
 // first codecs parameter the pattern can read wins — a quoted
-// value may be empty, an unquoted one cannot — and an empty
-// value is null, like missing. A whitespace-only value is as
-// stated.
+// value may be empty, an unquoted one cannot — and the value
+// is as stated, empty included.
 function parseMime(mimeType) {
   const container = mimeType.match(MIME_SUBTYPE_RE)[1].toLowerCase();
   const c = mimeType.match(CODECS_PARAM_RE);
@@ -59,16 +64,6 @@ const trackOf = (f) =>
   f.audioTrack && typeof f.audioTrack === 'object' && !Array.isArray(f.audioTrack)
     ? f.audioTrack
     : null;
-
-// A track id as stated; a finite numeric id is stringified so
-// it keeps its identity (and the string type) instead of
-// merging with every other id-less track. Anything else
-// non-string, and the empty string, is a missing id.
-const trackIdOf = (track) => {
-  const id = track?.id;
-  if (typeof id === 'number' && Number.isFinite(id)) return String(id);
-  return str(id);
-};
 
 // Every entry field is always present; unprovided is null,
 // never a missing key, and never drops the format. Only an
@@ -84,7 +79,7 @@ function videoEntry({ f, mime, itag, height, fps, bitrate }) {
     height,
     fps,
     bitrate,
-    size: num(f.contentLength),
+    size: numText(f.contentLength),
     url: f.url,
   };
 }
@@ -94,8 +89,8 @@ function audioEntry({ f, mime, itag, bitrateValue, track, trackId }) {
     itag,
     ...mime,
     bitrate: bitrateValue,
-    sampleRate: num(f.audioSampleRate),
-    size: num(f.contentLength),
+    sampleRate: numText(f.audioSampleRate),
+    size: numText(f.contentLength),
     track: track
       ? {
           id: trackId,
@@ -167,11 +162,11 @@ function shapeAudio(formats) {
   // copy always wins over DRC. Without an itag, always kept.
   // The group key doubles as the track half of the identity:
   // it distinguishes no track object, a track with a missing
-  // id (by label), and id "null", JSON-encoded so no id or
-  // label can forge a collision.
+  // id (by label), and any stated id, empty included,
+  // JSON-encoded so no id or label can forge a collision.
   const describe = ({ f, mime }) => {
     const track = trackOf(f);
-    const trackId = trackIdOf(track);
+    const trackId = str(track?.id);
     const bitrateValue = num(f.bitrate);
     const isDefault = track?.audioIsDefault === true;
     return {
@@ -360,7 +355,7 @@ const hasVideoAndAudio = (data) => {
 // else is NaN (invalid statement, failed fetch) — never
 // collapsed into a usable or merely-expired value.
 const expiresInSecondsOf = (data) => {
-  const v = num(data?.streamingData?.expiresInSeconds);
+  const v = numText(data?.streamingData?.expiresInSeconds);
   return v === null ? NaN : v;
 };
 
@@ -391,13 +386,13 @@ function buildPayload(id, adaptiveSources) {
   };
   return {
     id,
-    // First stated title; empty/non-string falls through.
+    // First stated title; only a non-string falls through.
     title: first(
       (d) => str(d.videoDetails?.title),
       (v) => v !== null
     ),
     duration: first(
-      (d) => num(d.videoDetails?.lengthSeconds),
+      (d) => numText(d.videoDetails?.lengthSeconds),
       (v) => v !== null
     ),
     // Shortest-lived source bounds the merged set. Every source

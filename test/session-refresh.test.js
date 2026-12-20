@@ -46,6 +46,14 @@ test('VISITOR_DATA scan reads the first plain pair only', async (t) => {
     '<script>{"VISITOR_DATA":"visitor-\u00e9"}</script>'
   );
   assert.equal(latin1.visitorId, 'visitor-\u00e9');
+  // A blank token, or one with edge whitespace a header would
+  // not carry as stated, is unusable.
+  for (const blank of ['   ', ' visitor ', 'visitor ']) {
+    const session = await homepageBody(t,
+      `<script>{"VISITOR_DATA":"${blank}"}</script><script>{"VISITOR_DATA":"visitor-ok"}</script>`
+    );
+    assert.equal(session, null, JSON.stringify(blank));
+  }
   // The first pair wins over later ones.
   const firstUsable = await homepageBody(t,
     '<script>{"VISITOR_DATA":"visitor-first"}</script><script>{"VISITOR_DATA":"visitor-later"}</script>'

@@ -343,10 +343,11 @@ function createStreamService({
     };
     const { status, reason, subreason } = data.playabilityStatus ?? {};
     if (status !== 'OK') {
-      // Reason text as stated, whitespace-only included; only
-      // a non-string or empty value states nothing.
+      // Reason text for classification and the error message:
+      // a part with no text in it contributes nothing, so the
+      // message is never blank.
       const detailText = [reason, subreason]
-        .filter((v) => typeof v === 'string' && v !== '')
+        .filter((v) => typeof v === 'string' && v.trim() !== '')
         .join(' ');
       const restricted = AGE_STATUSES.has(status) ||
         (status === 'LOGIN_REQUIRED' && AGE_REASON_RE.test(detailText))
@@ -360,7 +361,7 @@ function createStreamService({
         restricted === 'region' ? 404 : restricted === 'age' || status === 'LOGIN_REQUIRED' ? 403 : unknown ? 502 : 404,
         detailText ||
           `playability: ${
-            typeof status === 'string' && status !== '' ? status : 'unknown'
+            typeof status === 'string' && status.trim() !== '' ? status : 'unknown'
           }`
       );
       if (restricted) err.restricted = restricted;

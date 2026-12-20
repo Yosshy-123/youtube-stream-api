@@ -26,7 +26,6 @@ Given a video ID, this API returns the URLs of the adaptive streams it was able 
 - [When fields are null](#when-fields-are-null)
 - [Compatibility and retries](#compatibility-and-retries)
 - [Caching and state](#caching-and-state)
-- [Terms of use](#terms-of-use)
 - [Format selection rules](format-selection.md)
 
 For terminology (route, round, refusal, restriction, complete set / partial set, and so on), see [Terminology](architecture.md#terminology) in the architecture document.
@@ -57,7 +56,7 @@ The locale used when fetching is fixed to `hl=en` / `gl=US`. Values that can var
 
 ## Response
 
-The following is an excerpt. An actual response contains the formats that were fetched and passed validation, and the values may change between fetches. As a rule, a field with an unexpected type becomes `null` or falls back to another route's value. The exceptions are: a numeric track ID is converted to a string; a numeric string is converted to a number; the container name is lowercased; `track` is `null` when `audioTrack` is not an object; a wrongly typed video ID fails the whole route as a different-video error; a wrongly typed playability status fails the whole route as an unknown-status error; and a non-array list of adaptive formats fails the whole route as a no-usable-formats error (each section states whether individual formats are excluded or the whole route fails). No top-level, video, audio, or track key is omitted; a missing value is `null` (a group is an empty array).
+The following is an excerpt. An actual response contains the formats that were fetched and passed validation, and the values may change between fetches. As a rule, a field with an unexpected type becomes `null` or falls back to another route's value. The exceptions are: an integer string is converted to a number for `duration`, `expiresInSeconds`, `size`, and `sampleRate`; the container name is lowercased; `track` is `null` when `audioTrack` is not an object; when the playability status is `OK`, a wrongly typed video ID fails the whole route as a different-video error and a non-array list of adaptive formats fails the whole route as a no-usable-formats error; a wrongly typed playability status fails the whole route as an unknown-status error unless the reason text classifies it as a region restriction (404); and a format whose URL or MIME type does not meet the conditions is excluded as a whole (each section states whether individual formats are excluded or the whole route fails). No top-level, video, audio, or track key is omitted; a missing value is `null` (a group is an empty array).
 
 ```json
 {
@@ -91,15 +90,15 @@ The following is an excerpt. An actual response contains the formats that were f
 | Field | Type | Description |
 |---|---|---|
 | `id` | string | Video ID |
-| `title` | string \| null | Video title. Taken in route priority order (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER): among the routes still valid at assembly time, the first non-empty string is used unchanged (a missing, empty, or non-string value falls back to the next route; if all are missing, it is `null`. A whitespace-only string is also used unchanged) |
-| `duration` | number \| null | Length in seconds. Falls back in the same route priority order as `title`; the first value that reads as a finite number is used unchanged (negative values and fractions included. An empty or whitespace-only string, a value that does not read as a number, and a form that overflows to a non-finite value count as missing, so the next route's value is used instead. If all are missing, it is `null`) |
+| `title` | string \| null | Video title. Taken in route priority order (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER): among the routes still valid at assembly time, the first string is used unchanged (a missing or non-string value falls back to the next route; if all are missing, it is `null`) |
+| `duration` | number \| null | Length in seconds. Falls back in the same route priority order as `title`; the first value that reads as a finite number is used unchanged (negative values and fractions included. A value that is neither a finite number nor an integer string, and a form that overflows to a non-finite value, count as missing, so the next route's value is used instead. If all are missing, it is `null`) |
 | `expiresInSeconds` | number | How long the URLs remain valid, in seconds, as reported by upstream at fetch time. Always a number in a successful response. See below for details |
 | `streams` | object | Stream list (the two groups below) |
 
 #### expiresInSeconds
 
 - When multiple fetch routes are merged, this is the smallest value reported by the routes still valid at assembly time.
-- A route whose value is missing, has the wrong type, does not read as a number, is an empty or whitespace-only string, uses a form that overflows to a non-finite value, or is less than 1 second counts as a fetch failure for that route (equivalent to a 502), and that route's formats are not included. A numeric string is accepted in any form that reads as a number, including surrounding whitespace and hexadecimal. It is never `null` in a successful response.
+- A route whose value is missing, has the wrong type, is neither a finite number nor an integer string, uses a form that overflows to a non-finite value, or is less than 1 second counts as a fetch failure for that route (equivalent to a 502), and that route's formats are not included. It is never `null` in a successful response.
 - In a cached response, the value from fetch time is returned and the elapsed time is not subtracted, so it is not the remaining time.
 - A route whose validity window (fetch time plus this value) had already ended by assembly time is excluded rather than counted as a fetch failure, and that route's formats are not included. If the remaining routes can produce a response, a partial result is returned; if every route that responded is excluded, the result is a 502 (for how exclusion affects fallback-route triggering and the next request, see [Excluding expired routes](architecture.md#excluding-expired-routes)).
 
@@ -110,7 +109,7 @@ Video and audio are returned separately. Combine `video` and `audio` for playbac
 | Group | Contents | Order |
 |---|---|---|
 | `video` | Video only. Combine with `audio` for playback | Best quality first (height → fps → bitrate). A `null` height, fps, or bitrate counts as 0, so such entries rank alongside 0 values: after positive values and before negative ones. **The first entry is the best by this criterion** |
-| `audio` | Audio only (including language tracks and surround audio, as far as they could be fetched) | The **leading group** comes first, followed by the non-default tracks, track by track. Within the leading group, the default track's audio comes first in descending bitrate order, followed by audio with no track information in descending bitrate order. Tracks are ordered by their highest bitrate, descending; ties keep first-appearance order. Within a track, entries are in descending bitrate order. A `null` bitrate counts as 0, and a negative bitrate comes after 0. For both video and audio, ties keep route priority order, then order of appearance in the upstream response. **If there is default-track audio, the first entry is the best of it**; if not, it is the best audio with no track information, and if the leading group is empty, it is the best of the non-default tracks |
+| `audio` | Audio only (including language tracks and surround audio, as far as they could be fetched) | The **leading group** comes first, followed by the non-default tracks, track by track. Within the leading group, the default track's audio comes first in descending bitrate order, followed by audio with no track information in descending bitrate order. Tracks are ordered by their highest bitrate, descending; ties keep first-appearance order. Within a track, entries are in descending bitrate order. A `null` bitrate counts as 0, and a negative bitrate comes after 0. For both video and audio, ties keep route priority order, then order of appearance in the upstream response, except that a regular version replacing a DRC copy keeps the DRC copy's position. **If there is default-track audio, the first entry is the best of it**; if not, it is the best audio with no track information, and if the leading group is empty, it is the best of the non-default tracks |
 
 A **track-complete route** is a route that returns a set of formats including language tracks (VISIONOS, or IOS when VISIONOS fails or when filling in a missing group; for complete-set purposes, a responding VISIONOS takes that role and an IOS used only for completion does not). Even on success, not all language tracks are guaranteed to be present. Tracks upstream does not return, formats excluded by deduplication, DRC exclusion, or the format URL / MIME type conditions, and tracks present only on a route that could not be fetched are missing. Surround audio, when obtained, has no track information in current upstream responses and therefore comes after the default track's audio; grouping follows the upstream adaptive list and MIME type, and the code does not separately verify that a `video/*` entry has no audio or an `audio/*` entry has no video. For details of deduplication and track grouping, see [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks).
 
@@ -119,7 +118,7 @@ A **track-complete route** is a route that returns a set of formats including la
 | Field | Type | Description |
 |---|---|---|
 | `itag` | number \| null | Number identifying the format |
-| `quality` | string \| null | Quality label (for example, `1080p60`, `720p`). It is `null` when upstream does not provide it or it is an empty string, and it is not derived from the height or anything else. A whitespace-only string is returned as-is |
+| `quality` | string \| null | Quality label (for example, `1080p60`, `720p`). It is `null` when upstream does not provide it as a string, and it is not derived from the height or anything else |
 | `container` | string | Container format (for example, `mp4`, `webm`). This is the MIME subtype, lowercased, so other values are possible |
 | `codecs` | string \| null | Codec (for example, `avc1.64002A`, `vp9`). For how `codecs=` is read from the MIME type, see [Format URL conditions](format-selection.md#format-url-conditions) |
 | `width` | number \| null | Width (px) |
@@ -129,7 +128,6 @@ A **track-complete route** is a route that returns a set of formats including la
 | `size` | number \| null | File size (bytes) |
 | `url` | string | Stream URL (with an expiry) |
 
-A 10-bit profile in `codecs` (vp09.02 or av01) suggests the format is HDR.
 
 ### Audio fields (audio)
 
@@ -148,7 +146,7 @@ A 10-bit profile in `codecs` (vp09.02 or av01) suggests the format is HDR.
 
 - For a video with multiple tracks, this holds the track ID, display name, and whether it is the default, in the form `{ "id": "en.4", "label": "English original", "isDefault": true }`.
 - It is `null` for entries to which upstream attached no track information (such as a single-track video or surround audio).
-- Even when `track` is present, any of `id` / `label` / `isDefault` that upstream did not provide is `null`. A numeric `id` is returned converted to a string. Even if `id` is missing, an entry with `isDefault: true` still counts as the default track and is placed at the front of the leading group. An entry whose upstream `audioTrack` is not an object (a string, number, array, `null`, etc.) is treated as having no track information, with `track: null`, and goes in the leading group after the default track. For details of how missing values, whitespace, and wrong types are handled, see [Missing and blank track information](format-selection.md#missing-and-blank-track-information).
+- Even when `track` is present, any of `id` / `label` / `isDefault` that upstream did not provide in the stated type is `null`. Even if `id` is missing, an entry with `isDefault: true` still counts as the default track and is placed at the front of the leading group. An entry whose upstream `audioTrack` is not an object (a string, number, array, `null`, etc.) is treated as having no track information, with `track: null`, and goes in the leading group after the default track. For details, see [Missing track information](format-selection.md#missing-track-information).
 
 ## Usage examples
 
@@ -262,7 +260,7 @@ The main headers on responses generated by this server are listed below. A heade
 
 On error, `{"error": "message"}` is returned together with the status code (for HEAD, the body is not sent, per the HTTP specification).
 
-**The wording of error messages is not part of the contract.** Go by the status code. Only when a playability error is the one returned to the caller does the message carry the upstream reason: the non-empty string reason and subreason joined with a single space (a whitespace-only value is included as-is; an empty or non-string value is omitted), or, if neither is present, `playability: <status>` (`playability: unknown` if the status is an empty string or not a string; a whitespace-only status is included as-is). Other errors carry this server's own wording. The 500 message is fixed.
+**The wording of error messages is not part of the contract.** Go by the status code. Only when a playability error is the one returned to the caller does the message carry the upstream reason text (`reason` and `subreason` joined, with parts that have no text dropped), or, if upstream gave no reason text, `playability: <status>` (`playability: unknown` if there is no status text either). Other errors carry this server's own wording. The 500 message is fixed.
 
 | Status | Meaning |
 |---|---|
@@ -357,7 +355,8 @@ If anything could be fetched, even partially, the response is a 200 (except when
 ## When fields are null
 
 - A field upstream did not provide is returned as `null`, rather than the key being omitted. `url` is always present.
-- For numeric fields, a finite number, and a string that reads as a finite number, are returned as-is. Negative values and fractions are also returned as-is. Any form that reads as a number is accepted, including signs, fractions, exponent notation, leading zeros, surrounding whitespace, and hexadecimal, binary, and octal forms. Underscores are not accepted. An empty or whitespace-only string, a value that does not read as a number, a form that overflows to a non-finite value (`1e999`, etc.), and a non-finite number supplied by upstream as a numeric type all become `null`.
+- String fields are returned as stated, except that `container` is lowercased and `codecs` is extracted from the MIME type; only a value that is not a string becomes `null`.
+- For numeric fields, a finite number is returned as-is, negative values and fractions included. `duration`, `expiresInSeconds`, `size`, and `sampleRate` also read an integer string (digits, with an optional leading `-`), when the result is finite. Anything else becomes `null`.
   - In ordering, a `null` height, fps, or bitrate is treated as 0, and negative values come after 0 (see [The two streams groups](#the-two-streams-groups)).
 
 ## Compatibility and retries
@@ -379,10 +378,3 @@ For where state is kept and its effect on scaling, see [State and scaling](deplo
 - When a route's fetch succeeds, that route's failure cache entry is deleted (including when it succeeds via a fetch-result cache hit).
 - When background session replacement on a partial refusal completes, the failure-cache entry may be deleted and the next request may refetch. However, while a complete-set body is cached, responses come from that body and no refetch occurs. A complete-set body is discarded only on expiry, LRU / byte-budget eviction, or replacement by a newer body; completion of background replacement does not discard it (see [Body cache retention](architecture.md#body-cache-retention)).
 
-## Terms of use
-
-This API is not an official YouTube API. For the terms of use, see the [top-level README](../README.md#notes).
-
-## Format selection rules
-
-For details of which formats are returned, such as deduplication, DRC exclusion, and the format URL and MIME type conditions, see [Format selection rules](format-selection.md).

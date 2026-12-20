@@ -42,14 +42,15 @@ Development and CI scripts are not loaded when the server runs (they are include
 
 `npm run check` runs `scripts/check-syntax.js`, which does the following.
 
-- Syntax-checks `.js` files, including tests, test helpers, and scripts. It does not execute them; it checks syntax only, with `vm.compileFunction` (excluding the root `.git/`; `.js` files under a `.git/` at a deeper level are in scope). Because `.js` is checked as CommonJS, `import`, `export`, and top-level await are errors. Files with extensions other than `.js`, such as `.mjs` and `.cjs`, are not syntax-checked. The root of the tree to check can be given as an argument (the default is the repository root).
+- Syntax-checks `.js` files, including tests, test helpers, and scripts. It does not execute them; it checks syntax only, with `vm.compileFunction` (excluding the root `.git/`; `.js` files under a `.git/` at a deeper level are in scope). Because `.js` is checked as CommonJS, `import`, `export`, and top-level await are errors. Files with extensions other than `.js`, such as `.mjs` and `.cjs`, are not syntax-checked. The root of the tree to check can be given as an argument (the default is the current directory; `npm run check` runs it from the package root).
 - YAML under `.github/` is not validated. GitHub itself parses it, and a workflow that cannot be parsed does not report the required checks, so merging is blocked. A parse error in non-workflow YAML (`dependabot.yml`, `release.yml`) does not block merging, so check the contents when changing them.
 - A tree with nothing to check is an error, not a pass.
 - Rejects a tree containing `node_modules` (at any depth), `.gitmodules`, or symbolic links outside the root `.git/` (only the contents of the root `.git/` are excluded; if the root `.git` itself is a symbolic link, that is also rejected; with no dependencies and no submodules, those would only serve to bypass the checks).
 
-`scripts/check-syntax.js` and `scripts/create-releases.js` import shared
-helpers (semver parsing/comparison and log sanitizing) from
-`scripts/check-version-bump.js`, so that file's self-contained constraint
+`scripts/create-releases.js` imports shared helpers (semver
+parsing/comparison and log sanitizing) from
+`scripts/check-version-bump.js`, and `scripts/check-syntax.js` imports the
+log sanitizer from the same file, so that file's self-contained constraint
 also protects its importers. Release subprocesses receive an allowlisted
 environment plus explicit overrides, never the whole ambient environment,
 so ambient `GIT_*` / `GH_*` variables cannot redirect git or gh; each

@@ -38,8 +38,5 @@ Upstream responses are not returned as-is; only formats that pass validation are
 - The visitor session and caches are shared across all callers. A refusal triggered by one caller's usage can cause session replacement and cooldown for everyone, and partial results and failures may be replayed to other callers.
 - There is no limit on the number of inbound connections or on the wait queue for upstream fetches. The header limit, receive time, upstream limits, and cache budgets protect only so much. For restrictions to apply when exposing it publicly, see [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
 - Video IDs and sessions are not logged (see [Monitoring](deployment.md#monitoring)). Upstream strings (titles, reasons, and so on) are returned JSON-encoded.
-- The reason returned by upstream appears in an error message only when a playability error is the one returned to the caller (for how it is joined and classified, see [Errors](api.md#errors) and [Fetch routes](architecture.md#fetch-routes)). The error message wording itself is not part of the contract; go by the status code.
+- The reason returned by upstream appears in an error message only when a playability error is the one returned to the caller (see [Errors](api.md#errors) and [Fetch routes](architecture.md#fetch-routes)). The error message wording itself is not part of the contract; go by the status code.
 
-## Terms of use
-
-This API is not an official YouTube API. For the terms of use, see the [top-level README](../README.md#notes).

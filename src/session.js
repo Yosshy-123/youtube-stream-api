@@ -66,7 +66,10 @@ const SESSION_SOCKET_TIMEOUT_MS = 10_000;
 // would be an invented restriction that could only reject a
 // token upstream actually issued.
 const isUsableVisitorId = (v) =>
-  typeof v === 'string' && /^[ -~\x80-\xff]+$/.test(v);
+  typeof v === 'string' &&
+  v === v.trim() &&
+  v !== '' &&
+  /^[ -~\x80-\xff]+$/.test(v);
 
 function fetchSession(agent) {
   return new Promise((resolve) => {

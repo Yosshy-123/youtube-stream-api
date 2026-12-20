@@ -22,7 +22,7 @@ const audioFormat = () => ({
   bitrate: 140_000, audioSampleRate: '48000',
   audioTrack: { id: 'en.4', displayName: 'English original', audioIsDefault: true },
 });
-const okAnswer = (adaptiveFormats, expiresInSeconds = 3600) => ({
+const okAnswer = (adaptiveFormats, expiresInSeconds = '3600') => ({
   playabilityStatus: { status: 'OK' },
   videoDetails: { title: 'T', lengthSeconds: '60' },
   streamingData: { expiresInSeconds, adaptiveFormats },

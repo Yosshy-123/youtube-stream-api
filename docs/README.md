@@ -16,11 +16,11 @@ When something goes wrong, see the [FAQ](faq.md). To contribute, start with [CON
 
 | Document | Audience | Contents |
 |---|---|---|
-| [API reference](api.md) | API users | Endpoint, response, usage examples, response headers, errors, concurrency and wait time, URL expiry and where to use URLs, quality and format availability, when fields are null, compatibility and retries, caching and state, terms of use |
-| [Format selection rules](format-selection.md) | API users and contributors | Missing and blank track information, deduplication and audio tracks, format URL conditions |
+| [API reference](api.md) | API users | Endpoint, response, usage examples, response headers, errors, concurrency and wait time, URL expiry and where to use URLs, quality and format availability, when fields are null, compatibility and retries, caching and state |
+| [Format selection rules](format-selection.md) | API users and contributors | Missing track information, deduplication and audio tracks, format URL conditions |
 | [Configuration](configuration.md) | Operators | Environment variables |
 | [Deployment and operations](deployment.md) | Operators | Runtime environment, starting and stopping, before exposing it publicly, state and scaling, monitoring, upgrading, performance |
-| [Security](security.md) | Operators | Authentication and rate limiting; proxy authentication; validating upstream responses and format URLs; connecting upstream; other notes; terms of use |
+| [Security](security.md) | Operators | Authentication and rate limiting; proxy authentication; validating upstream responses and format URLs; connecting upstream; other notes |
 | [Architecture](architecture.md) | Readers who want to understand how it works; contributors | Terminology, upstream connections and state, fetch routes, bot-detection countermeasures, failure cache, concurrency limit, caches, module layout |
 | [State and limits](state-and-limits.md) | Readers who want to understand how it works; contributors | Main state inventory, fetch and connection limits, how cache expiries are decided |
 | [Development](development.md) | Contributors | Local checks, scripts, changing the Innertube client definitions, CI, changes and versioning, changing files and layout, CI failures and flakes, release automation |

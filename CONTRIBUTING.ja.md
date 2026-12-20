@@ -1,8 +1,8 @@
-# コントリビューション
+# 貢献について
 
 [English](CONTRIBUTING.md) | 日本語
 
-youtube-stream-api への貢献を歓迎します。保守に関する詳細は
+youtube-stream-apiへの貢献を歓迎します。保守に関する詳細は
 [開発](docs/ja/development.md)を参照してください。このページは、変更時の
 簡潔なチェックリストです。
 

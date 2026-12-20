@@ -942,26 +942,28 @@ test('an all-expired round still replaces a refused session and arms the cooldow
   assert.equal(refreshes, 1, 'cooldown suppressed the retry loop');
 });
 
-test('playability text is as stated, whitespace-only included', async () => {
+test('playability text is as stated; textless parts state nothing', async () => {
   const answer = (playabilityStatus) =>
     makeService(async () => ({ playabilityStatus }));
-  // Reason and subreason are joined as stated.
+  // Reason and subreason are joined as stated; a part with no
+  // text in it (empty or whitespace-only) contributes nothing,
+  // so the message is never blank.
   await assert.rejects(
     () =>
       answer({ status: 'LOGIN_REQUIRED', reason: '   ', subreason: '\t' }).getStreams(
         'ABCDEFGHIJK'
       ),
-    (e) => e.code === 403 && e.message === '    \t'
+    (e) => e.code === 403 && e.message === 'playability: LOGIN_REQUIRED'
   );
   await assert.rejects(
     () =>
       answer({ status: 'LOGIN_REQUIRED', reason: '  ', subreason: ' real sub ' }).getStreams(
         'ABCDEFGHIJK'
       ),
-    (e) => e.code === 403 && e.message === '    real sub '
+    (e) => e.code === 403 && e.message === ' real sub '
   );
   // Empty reason and subreason state nothing: the status alone
-  // is the message. An empty or non-string status is unknown.
+  // is the message. A textless or non-string status is unknown.
   await assert.rejects(
     () =>
       answer({ status: 'LOGIN_REQUIRED', reason: '', subreason: '' }).getStreams(
@@ -971,7 +973,7 @@ test('playability text is as stated, whitespace-only included', async () => {
   );
   await assert.rejects(
     () => answer({ status: '  ', reason: '  ' }).getStreams('ABCDEFGHIJK'),
-    (e) => e.code === 502 && e.message === '  '
+    (e) => e.code === 502 && e.message === 'playability: unknown'
   );
   await assert.rejects(
     () => answer({ status: '', reason: '' }).getStreams('ABCDEFGHIJK'),
@@ -979,7 +981,7 @@ test('playability text is as stated, whitespace-only included', async () => {
   );
   await assert.rejects(
     () => answer({ status: 'UNPLAYABLE', reason: '  ' }).getStreams('ABCDEFGHIJK'),
-    (e) => e.code === 404 && e.message === '  '
+    (e) => e.code === 404 && e.message === 'playability: UNPLAYABLE'
   );
   // Restriction text with surrounding spaces still restricts:
   // no retry round is spent on it (two primaries only), and

@@ -16,7 +16,16 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 [ドキュメント索引](docs/ja/README.md)か、直接
 [APIリファレンス](docs/ja/api.md)を参照してください。
 
-> このプロジェクトはソースから実行します。
+## 目次
+
+- [特徴](#特徴)
+- [クイックスタート](#クイックスタート)
+- [レスポンス例](#レスポンス例)
+- [ベンチマーク](#ベンチマーク)
+- [ドキュメント](#ドキュメント)
+- [制限事項](#制限事項)
+- [注意](#注意)
+- [ライセンス](#ライセンス)
 
 ## 特徴
 
@@ -76,10 +85,24 @@ const bestVideo = data.streams.video[0] ?? null; // 高さ→fps→ビットレ�
 const bestAudio = data.streams.audio[0] ?? null; // 並び順はAPIリファレンス参照
 ```
 
+Python（標準ライブラリのみ）の例です。
+
+```python
+import json, urllib.request
+
+with urllib.request.urlopen(
+    "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+) as res:
+    data = json.load(res)
+best_video = data["streams"]["video"][0] if data["streams"]["video"] else None
+best_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
+```
+
 どちらのグループも空の場合があるため、コード例のように先頭要素の有無を
 確認してください。レスポンスは `streams.video`（映像のみ。高さ、fps、
 ビットレートの順）と `streams.audio`（音声のみ。既定トラックの音声が
-ある場合はその最良のものが先頭に来て、次にトラック情報のない音声が並びます）の
+ビットレートの降順で先に並び、次にトラック情報のない音声、次に非既定
+トラックが並びます）の
 2つのグループで構成されます。映像と音声は別々に返されるため、再生や保存の際は
 組み合わせて使ってください。並び順の詳細、フィールド定義、エラー、利用例は
 [APIリファレンス](docs/ja/api.md)を参照してください。
@@ -121,6 +144,15 @@ const bestAudio = data.streams.audio[0] ?? null; // 並び順はAPIリファレ�
     ]
   }
 }
+```
+
+トラック情報のある音声エントリは次の形です。
+
+```json
+{ "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
+  "sampleRate": 48000, "size": 10202210,
+  "track": { "id": "en.4", "label": "English original", "isDefault": true },
+  "url": "https://...googlevideo.com/videoplayback?..." }
 ```
 
 ## ベンチマーク
@@ -166,10 +198,10 @@ gzipを受け付けたうえで、レスポンス本文の受信完了までを�
 - 返すのは適応形式（映像のみ・音声のみに分けた形式）だけです。
 - 取得時のロケールは `hl=en` / `gl=US` に固定されているため、タイトルや音声
   トラックの表示名は、そのロケールで取得した結果が返ります。
-- 認証も呼び出し元ごとのレート制限もありません。必要な場合は、
+- 認証も呼び出し元ごとのレート制限もありません。公開する場合は、
   リバースプロキシなどの前段で用意してください。
-- 年齢制限のある動画は取得できず、上流側の変更により取得経路が使えなくなる
-  場合があります。部分的な結果やエラーに関する仕様は
+- すべての経路で年齢制限と判定された動画は403になり、上流側の変更により
+  取得経路が使えなくなる場合があります。部分的な結果やエラーに関する仕様は
   [APIリファレンス](docs/ja/api.md)に記載しています。
 
 ## 注意

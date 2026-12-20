@@ -515,6 +515,42 @@ test('documentation links and anchors resolve', () => {
   }
 });
 
+test('english and japanese documentation stay in step', () => {
+  // The two languages are one document set: same files, same
+  // heading structure, every file listed in its index, and the
+  // response example identical in all four places it appears.
+  // Drift in any of these is silent without a check.
+  const enDocs = fs.readdirSync(path.join(root, 'docs')).filter((n) => n.endsWith('.md')).sort();
+  const jaDocs = fs.readdirSync(path.join(root, 'docs', 'ja')).filter((n) => n.endsWith('.md')).sort();
+  assert.deepEqual(jaDocs, enDocs, 'docs/ja must mirror docs');
+  const headings = (rel) =>
+    read(rel).split('\n').filter((line) => /^#{1,6}\s/.test(line)).map((line) => line.match(/^#+/)[0].length);
+  const pairs = [
+    ['README.md', 'README.ja.md'],
+    ['CONTRIBUTING.md', 'CONTRIBUTING.ja.md'],
+    ...enDocs.map((name) => [`docs/${name}`, `docs/ja/${name}`]),
+  ];
+  for (const [en, ja] of pairs) {
+    assert.deepEqual(headings(ja), headings(en), `${ja} heading structure must mirror ${en}`);
+  }
+  for (const [index, dir] of [['docs/README.md', 'docs'], ['docs/ja/README.md', 'docs/ja']]) {
+    const text = read(index);
+    for (const name of enDocs) {
+      if (name === 'README.md') continue;
+      assert.ok(text.includes(`(${name})`), `${index} must list ${dir}/${name}`);
+    }
+  }
+  const example = (rel) => {
+    const match = /```json\n(\{[\s\S]*?\n\})\n```/.exec(read(rel));
+    assert.ok(match, `${rel} must carry the response example`);
+    return match[1];
+  };
+  const expected = example('README.md');
+  for (const rel of ['README.ja.md', 'docs/api.md', 'docs/ja/api.md']) {
+    assert.equal(example(rel), expected, `${rel} response example must match README.md`);
+  }
+});
+
 test('the gate job body actually requires the matrix to have succeeded', () => {
   const gate = block(read('.github/workflows/ci.yml'), '  ', 'gate');
   // The name and needs are pinned elsewhere; the run body is
