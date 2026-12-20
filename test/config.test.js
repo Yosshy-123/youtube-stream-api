@@ -20,8 +20,11 @@ const loadConfig = (env = {}) =>
     {
       PORT: undefined,
       CACHE_TTL_MS: undefined,
-      HTTPS_PROXY: undefined,
+      // Lowercase first: Windows environment names are
+      // case-insensitive, so deleting https_proxy after
+      // setting HTTPS_PROXY would delete the stated value.
       https_proxy: undefined,
+      HTTPS_PROXY: undefined,
       ...env,
     },
     () => {
