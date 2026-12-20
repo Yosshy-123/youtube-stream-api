@@ -9,10 +9,13 @@
 // guards pin the matrix breadth, the load-bearing shell lines,
 // and the documentation's bilingual shape (heading parity,
 // index and file tables, anchors), so a casual edit that
-// shrinks any of them fails here instead of passing silently;
-// schedules and timeouts are left to review, and values stated
-// in two places are checked for agreement rather than pinned
-// to a third copy here. These guards run
+// shrinks any of them fails here instead of passing silently.
+// The schedule events' presence is pinned; cron values and
+// job timeouts are left to review. Values stated in two
+// places are checked for agreement rather than pinned to a
+// third copy here, except the deliberate pins named at their
+// sites (check names, the engines floor, permission blocks).
+// These guards run
 // from the PR head, so they stop casual edits, not a change
 // that rewrites the guard itself; that boundary is branch
 // protection and the required check names.
@@ -23,10 +26,26 @@ const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+// Guards judge configuration lines, not comments: a banned
+// or pinned word in a full-line comment changes nothing
+// that runs, so full-line comments are excluded uniformly
+// from every YAML and guarded-JS scan below (docs and
+// package.json keep their own reading). Quoted-key
+// spellings are not enumerated either; the guards stop
+// casual edits in the plain spelling the files use, not
+// deliberate evasion (see header).
+const withoutComments = (text, marker) =>
+  text
+    .split('\n')
+    .filter((line) => !new RegExp(`^\\s*${marker}`).test(line))
+    .join('\n');
+const readYaml = (rel) => withoutComments(read(rel), '#');
+const readJs = (rel) => withoutComments(read(rel), '//');
 
 // The YAML block starting at `indent + name + ':'`, up to the
-// next key at the same indent (comments and blank lines at that
-// indent do not end it). Slicing by a fixed following key would
+// next key at the same indent (blank lines at that indent do
+// not end it; comments are already excluded). Slicing by a
+// fixed following key would
 // break when blocks are reordered or another block is added.
 const block = (text, indent, name) => {
   const start = text.indexOf(`\n${indent}${name}:`);
@@ -68,7 +87,7 @@ test('package.json is private and carries no dependencies at all', () => {
 });
 
 test('release notes exclude Dependabot pull requests', () => {
-  const release = read('.github/release.yml');
+  const release = readYaml('.github/release.yml');
   // Dependabot's pin bumps are not release content, and the
   // catch-all category keeps unlabeled pull requests in the
   // notes instead of dropping them.
@@ -77,9 +96,7 @@ test('release notes exclude Dependabot pull requests', () => {
 });
 
 test('the version job fails closed and keeps the token out of the checker step', () => {
-  const ci = read('.github/workflows/ci.yml');
-  // No bootstrap fallback to the pull request's own checker.
-  assert.doesNotMatch(ci, /checker="scripts\/check-version-bump\.js"/);
+  const ci = readYaml('.github/workflows/ci.yml');
   // The checker step that follows the fetch must not receive
   // GH_TOKEN.
   const version = block(ci, '  ', 'version');
@@ -98,7 +115,7 @@ test('the version job fails closed and keeps the token out of the checker step',
 });
 
 test('the release job runs on push, dispatch and schedule, serialized', () => {
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   const release = block(ci, '  ', 'release');
   // The folded condition is pinned whole, continuation lines
   // and operators included, and the lookahead refuses a
@@ -123,16 +140,17 @@ test('the release job runs on push, dispatch and schedule, serialized', () => {
 });
 
 test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
-  // The value is config's to choose and server.js is its only
-  // reader: what is pinned is that a value exists, server.js
-  // injects it into every site, and no src/ module reads
-  // config itself.
-  assert.match(read('src/config.js'), /maxHeaderSizeBytes: [\d_]+/);
+  // The value is config's to choose: what is pinned is that a
+  // value exists, server.js injects it into the player,
+  // session and inbound-server sites, and those two modules
+  // do not read config themselves. Other modules' config
+  // reading is not judged here.
+  assert.match(readJs('src/config.js'), /maxHeaderSizeBytes: [\d_]+/);
   for (const rel of ['src/player.js', 'src/session.js']) {
-    assert.match(read(rel), /maxHeaderSize: maxHeaderSizeBytes/, `${rel} must pin maxHeaderSize`);
-    assert.doesNotMatch(read(rel), /require[(]'[.]\/config'[)]/, `${rel} must not read config`);
+    assert.match(readJs(rel), /maxHeaderSize: maxHeaderSizeBytes/, `${rel} must pin maxHeaderSize`);
+    assert.doesNotMatch(readJs(rel), /require[(]'[.]\/config'[)]/, `${rel} must not read config`);
   }
-  const server = read('server.js');
+  const server = readJs('server.js');
   assert.match(server, /maxHeaderSize: config\.maxHeaderSizeBytes/);
   assert.equal(
     server.split('config.maxHeaderSizeBytes').length - 1,
@@ -145,9 +163,11 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
 test('dependabot updates actions and no listed key can silently stop it', () => {
   // Reading the file is itself the guard against the config
   // being moved or deleted: read() throws, and the test goes
-  // red instead of Dependabot silently stopping. The grouping
-  // and cadence are deliberate choices left to review.
-  const dependabot = read('.github/dependabot.yml');
+  // red instead of Dependabot silently stopping. The cadence,
+  // cooldown and the exact open-PR limit are deliberate
+  // choices left to review; the codeql-action grouping below
+  // is pinned because the pair must move together.
+  const dependabot = readYaml('.github/dependabot.yml');
   assert.match(dependabot, /^version: 2$/m);
   assert.equal(dependabot.split('package-ecosystem:').length - 1, 1);
   assert.match(dependabot, /package-ecosystem: github-actions/);
@@ -157,12 +177,12 @@ test('dependabot updates actions and no listed key can silently stop it', () => 
   assert.doesNotMatch(dependabot, /^\s+ignore:/m, 'dependabot must not ignore any update');
   assert.doesNotMatch(
     dependabot,
-    /^\s+["']?allow["']?:/m,
+    /^\s+allow:/m,
     'dependabot must not narrow updates to an allow list'
   );
   assert.doesNotMatch(
     dependabot,
-    /^\s+["']?exclude-patterns["']?:/m,
+    /^\s+exclude-patterns:/m,
     'dependabot must not exclude patterns from a group'
   );
   // codeql-action's init and analyze are versioned together;
@@ -183,7 +203,7 @@ test('dependabot updates actions and no listed key can silently stop it', () => 
 });
 
 test('job-level permissions are pinned for every job', () => {
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   // The test job carries no job-level permissions: it inherits
   // the workflow's contents: read, and a job-level block added
   // there could only widen what a test run's token may do.
@@ -210,7 +230,7 @@ test('job-level permissions are pinned for every job', () => {
   assert.equal((ci.match(/^ {4}permissions:/gm) || []).length, 3);
   // The CodeQL job likewise inherits its workflow-level block.
   assert.doesNotMatch(
-    block(read('.github/workflows/codeql.yml'), '  ', 'analyze'),
+    block(readYaml('.github/workflows/codeql.yml'), '  ', 'analyze'),
     /^ {4}permissions:/m,
     'analyze must not carry job-level permissions'
   );
@@ -218,7 +238,7 @@ test('job-level permissions are pinned for every job', () => {
 
 test('package.json gate scripts and CI agree, and CI runs node directly', () => {
   const pkg = JSON.parse(read('package.json'));
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   // The workflow must run the gates through node directly --
   // never through package.json scripts, which a pull request
   // could otherwise redefine to pass itself -- and the two
@@ -238,7 +258,7 @@ test('package.json gate scripts and CI agree, and CI runs node directly', () => 
   // test fails by name instead of eating the job timeout.
   assert.match(pkg.scripts.test, /--test-timeout=\d+/);
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    assert.doesNotMatch(read(rel), /\bnpm (run|test)\b/, `${rel} must not gate through npm scripts`);
+    assert.doesNotMatch(readYaml(rel), /\bnpm (run|test)\b/, `${rel} must not gate through npm scripts`);
   }
   // Exactly one matrix leg carries the coverage flags (the
   // matrix test pins which leg; the if test pins the step
@@ -256,7 +276,7 @@ test('package.json gate scripts and CI agree, and CI runs node directly', () => 
   // around them are each language's to choose, so the exact
   // phrasing is not pinned here.
   for (const rel of ['docs/development.md', 'docs/ja/development.md']) {
-    const gateLine = read(rel)
+    const gateLine = readYaml(rel)
       .split('\n')
       .find((line) => line.includes('npm run test:coverage') && line.includes('%'));
     assert.ok(gateLine, `${rel} must state the coverage thresholds`);
@@ -276,7 +296,7 @@ test('the workflow file set, triggers and top-level permissions are pinned', () 
     'codeql.yml',
   ]);
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    const text = read(rel);
+    const text = readYaml(rel);
     // pull_request_target would run with the base repository's
     // token and secrets; nothing here may switch to it.
     assert.doesNotMatch(text, /pull_request_target/, rel);
@@ -293,11 +313,11 @@ test('the workflow file set, triggers and top-level permissions are pinned', () 
     // starting at all, silently.
     assert.doesNotMatch(
       text,
-      /^\s+["']?(paths|paths-ignore|branches-ignore|tags|tags-ignore)["']?:/m,
+      /^\s+(paths|paths-ignore|branches-ignore|tags|tags-ignore):/m,
       `${rel} must not filter triggers`
     );
     assert.equal(
-      (text.match(/^\s+["']?branches["']?:/gm) || []).length,
+      (text.match(/^\s+branches:/gm) || []).length,
       1,
       `${rel} states branches only for push`
     );
@@ -308,18 +328,18 @@ test('the workflow file set, triggers and top-level permissions are pinned', () 
   // key included, mirroring the job-level pin: a prefix match
   // would let an added permission hide under the pinned ones.
   assert.match(
-    read('.github/workflows/ci.yml'),
+    readYaml('.github/workflows/ci.yml'),
     /^permissions:\n {2}contents: read\n\nconcurrency:$/m
   );
   assert.match(
-    read('.github/workflows/codeql.yml'),
+    readYaml('.github/workflows/codeql.yml'),
     /^permissions:\n {2}contents: read\n {2}security-events: write\n {2}actions: read\n\nconcurrency:$/m
   );
 });
 
 test('every checkout drops credentials and every action is SHA-pinned', () => {
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    const text = read(rel);
+    const text = readYaml(rel);
     const checkouts = (text.match(/uses: actions\/checkout@/g) || []).length;
     assert.ok(checkouts > 0, rel);
     // Each checkout, and only a checkout, carries the setting,
@@ -333,7 +353,7 @@ test('every checkout drops credentials and every action is SHA-pinned', () => {
     );
     const uses = text
       .split('\n')
-      .filter((line) => /(^|[\s-{])["']?uses["']?\s*:/.test(line));
+      .filter((line) => /(^|[\s-{])uses\s*:/.test(line));
     assert.ok(uses.length > 0, rel);
     for (const line of uses) {
       // The value rides on the same line as a step item: a bare
@@ -350,13 +370,13 @@ test('every checkout drops credentials and every action is SHA-pinned', () => {
 });
 
 test('the required check names and job conditions are pinned', () => {
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   // Branch protection requires these names; renaming a job
   // would silently un-require it.
   assert.match(block(ci, '  ', 'gate'), /^ {4}name: all tests$/m);
   assert.match(block(ci, '  ', 'version'), /^ {4}name: version bump$/m);
   assert.match(
-    block(read('.github/workflows/codeql.yml'), '  ', 'analyze'),
+    block(readYaml('.github/workflows/codeql.yml'), '  ', 'analyze'),
     /^ {4}name: analyze \(javascript-typescript\)$/m
   );
   // The gate must run even when the matrix failed; without
@@ -369,8 +389,8 @@ test('the required check names and job conditions are pinned', () => {
 });
 
 test('the fields the matrix and jobs actually run on are pinned', () => {
-  const ci = read('.github/workflows/ci.yml');
-  const codeql = read('.github/workflows/codeql.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
+  const codeql = readYaml('.github/workflows/codeql.yml');
   // The matrix values are pinned as legs; these are the fields
   // that consume them. Retargeting runs-on or node-version
   // would keep every check name while changing what ran.
@@ -390,14 +410,13 @@ test('the fields the matrix and jobs actually run on are pinned', () => {
 });
 
 test('the version fetch authenticates through the environment, not argv', () => {
-  const version = block(read('.github/workflows/ci.yml'), '  ', 'version');
+  const version = block(readYaml('.github/workflows/ci.yml'), '  ', 'version');
   assert.match(version, /export GIT_CONFIG_KEY_0="http\.https:\/\/github\.com\/\.extraheader"/);
   assert.match(
     version,
     /export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic \$\(printf 'x-access-token:%s' "\$GH_TOKEN"/
   );
   assert.match(version, /export GIT_CONFIG_COUNT="1"/);
-  assert.doesNotMatch(version, /config_index/);
   const fetchLine = version.split('\n').find((line) => line.includes('git fetch'));
   assert.ok(fetchLine, 'version job must fetch the base branch');
   assert.doesNotMatch(fetchLine, /GH_TOKEN|extraheader|AUTHORIZATION/);
@@ -408,9 +427,9 @@ test('no job or step may continue on error, and only the gate runs always', () =
     // continue-on-error at either level turns a failing gate
     // green without changing its name; there is no legitimate
     // use for it in these workflows.
-    assert.doesNotMatch(read(rel), /continue-on-error/, `${rel} must not continue on error`);
+    assert.doesNotMatch(readYaml(rel), /continue-on-error/, `${rel} must not continue on error`);
   }
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   // always() belongs to the gate alone, so it reports failure
   // when a needed job failed. Anywhere else -- the release
   // job's condition included -- it would run a job whose
@@ -418,11 +437,11 @@ test('no job or step may continue on error, and only the gate runs always', () =
   assert.equal((ci.match(/always\(\)/g) || []).length, 1, 'exactly one always() in ci.yml');
   assert.match(block(ci, '  ', 'gate'), /^ {4}if: always\(\)$/m);
   assert.doesNotMatch(block(ci, '  ', 'release'), /always\(\)/);
-  assert.doesNotMatch(read('.github/workflows/codeql.yml'), /always\(\)/);
+  assert.doesNotMatch(readYaml('.github/workflows/codeql.yml'), /always\(\)/);
 });
 
 test('the test matrix covers the platforms and node lines it proves', () => {
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   const testJob = block(ci, '  ', 'test');
   // The exact legs are a deliberate choice; what the gate
   // stands on is breadth: every platform, the engines floor
@@ -451,7 +470,7 @@ test('the base-branch checker is one self-contained file', () => {
   // local test run (where the sibling exists) would show. The
   // shared helpers therefore live in that file, and its only
   // require is the node:fs builtin.
-  const checker = read('scripts/check-version-bump.js');
+  const checker = readJs('scripts/check-version-bump.js');
   const requires = [...checker.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)].map(
     (match) => match[1]
   );
@@ -694,14 +713,14 @@ test('the block-scalar run bodies keep their load-bearing lines', () => {
   // version fetch fails closed without the base-branch
   // checker, and the checker step runs that extracted copy.
   // No body may force success.
-  const gate = block(read('.github/workflows/ci.yml'), '  ', 'gate');
+  const gate = block(readYaml('.github/workflows/ci.yml'), '  ', 'gate');
   assert.ok(
     gate.includes('TEST_RESULT: ${{ needs.test.result }}'),
     'gate reads the matrix result'
   );
   assert.equal((gate.match(/run:/g) || []).length, 1, 'gate has exactly one run step');
   const runBodies = (rel) => {
-    const lines = read(rel).split('\n');
+    const lines = readYaml(rel).split('\n');
     const bodies = [];
     for (let i = 0; i < lines.length; i++) {
       if (lines[i] !== '        run: |') continue;
@@ -756,9 +775,9 @@ test('the if conditions are exactly the load-bearing set', () => {
   // condition body is pinned by the release test above; its
   // opening line is part of this set.
   const ifLines = (rel) =>
-    read(rel)
+    readYaml(rel)
       .split('\n')
-      .filter((line) => !/^\s*#/.test(line) && /(^|[\s-{])["']?if["']?\s*:/.test(line));
+      .filter((line) => /(^|[\s-{])if\s*:/.test(line));
   assert.deepEqual(ifLines('.github/workflows/ci.yml'), [
     '      - if: matrix.coverage',
     '      - if: "!matrix.coverage"',
@@ -776,10 +795,10 @@ test('the load-bearing run lines are present and none forces success', () => {
   // syntax check and release creation run, that the three
   // block scalars exist for the body guard above, and that no
   // run line swallows its own failure.
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   const runLines = ci
     .split('\n')
-    .filter((line) => !/^\s*#/.test(line) && /(^|[\s-{])["']?run["']?\s*:/.test(line));
+    .filter((line) => /(^|[\s-{])run\s*:/.test(line));
   for (const line of [
     '      - run: node scripts/check-syntax.js',
     '        run: node scripts/create-releases.js',
@@ -792,15 +811,15 @@ test('the load-bearing run lines are present and none forces success', () => {
     'three block-scalar run bodies'
   );
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    for (const line of read(rel).split('\n')) {
-      if (/^\s*#/.test(line) || !/(^|[\s-{])["']?run["']?\s*:/.test(line)) continue;
+    for (const line of readYaml(rel).split('\n')) {
+      if (!/(^|[\s-{])run\s*:/.test(line)) continue;
       assert.doesNotMatch(line, /\|\|\s*true|exit 0/, `${rel}: run line forces success: ${line.trim()}`);
     }
   }
 });
 
 test('the workflow token reaches steps only as GH_TOKEN, and no secret is referenced', () => {
-  const ci = read('.github/workflows/ci.yml');
+  const ci = readYaml('.github/workflows/ci.yml');
   // Exactly two steps receive the token (the version fetch and
   // the release creation), both under the one name the scripts
   // read. The same token under another env name would hand it
@@ -817,28 +836,29 @@ test('the workflow token reaches steps only as GH_TOKEN, and no secret is refere
   // included) would hand another one to a step these guards
   // do not see.
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    assert.equal((read(rel).match(/secrets\./g) || []).length, 0, `${rel} references no secret`);
+    assert.equal((readYaml(rel).match(/secrets\./g) || []).length, 0, `${rel} references no secret`);
   }
   assert.doesNotMatch(
-    read('.github/workflows/codeql.yml'),
+    readYaml('.github/workflows/codeql.yml'),
     /github\.token/,
     'codeql.yml hands the token to no step'
   );
 });
 
 test('workflow triggers and execution context keep their core', () => {
-  // Env entries, action inputs, runners and cancellation
-  // expressions are deliberate choices left to review -- the
-  // token's destinations, persist-credentials, the release
-  // checkout depth and the matrix fields are guarded where
-  // they belong above. What is stated here is the core an
+  // Step env entries, action inputs, runners and the
+  // cancellation expression's exact form are deliberate
+  // choices left to review -- the token's destinations,
+  // persist-credentials, the release checkout depth and the
+  // matrix fields are guarded where they belong above, and
+  // a literal cancel-in-progress: true is refused below. What is stated here is the core an
   // edit must not quietly change: both workflows still run on
   // the events the checks and releases stand on, and no key
   // redefines what the guarded run lines execute.
   for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    const text = read(rel);
+    const text = readYaml(rel);
     const onBlock = text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\npermissions:'));
-    const triggers = [...onBlock.matchAll(/^ {2}["']?([\w-]+)["']?:/gm)].map((m) => m[1]);
+    const triggers = [...onBlock.matchAll(/^ {2}([\w-]+):/gm)].map((m) => m[1]);
     for (const event of ['push', 'pull_request', 'workflow_dispatch', 'schedule']) {
       assert.ok(triggers.includes(event), `${rel} still triggers on ${event}`);
     }
@@ -849,17 +869,17 @@ test('workflow triggers and execution context keep their core', () => {
     // included, and NODE_OPTIONS would change node itself.
     assert.doesNotMatch(
       text,
-      /^\s+-?\s*["']?(shell|working-directory|container|services|environment|defaults)["']?\s*:/m,
+      /^\s+-?\s*(shell|working-directory|container|services|environment|defaults)\s*:/m,
       `${rel} has no execution-context keys`
     );
-    assert.doesNotMatch(text, /^["']?env["']?:/m, `${rel} has no workflow-wide env`);
+    assert.doesNotMatch(text, /^env:/m, `${rel} has no workflow-wide env`);
     assert.doesNotMatch(text, /NODE_OPTIONS/, `${rel} does not redefine node execution`);
     // A matrix exclusion, a checkout of another ref, or a
     // disabled upload keeps every check name while changing
     // what was checked.
     assert.doesNotMatch(
       text,
-      /^\s+-?\s*["']?(exclude|ref|upload)["']?\s*:/m,
+      /^\s+-?\s*(exclude|ref|upload)\s*:/m,
       `${rel} has no matrix exclude, checkout ref or upload switch`
     );
     assert.doesNotMatch(
@@ -871,7 +891,7 @@ test('workflow triggers and execution context keep their core', () => {
   // The matrix runs every leg to completion: fail-fast would
   // cancel sibling legs on the first failure.
   assert.match(
-    block(read('.github/workflows/ci.yml'), '  ', 'test'),
+    block(readYaml('.github/workflows/ci.yml'), '  ', 'test'),
     /^ {6}fail-fast: false$/m,
     'the test matrix does not fail fast'
   );

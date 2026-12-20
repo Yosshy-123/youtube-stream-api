@@ -46,28 +46,23 @@ const {
 
 // IOS is not a main route (see its call sites). The adaptive
 // clients in route priority order (IOS in VISIONOS's slot); the
-// producer merges last and is not adaptive. Fallbacks queue
-// ahead of new main routes in the limiter.
+// producer merges last and is not adaptive. Fallbacks and
+// retries take the limiter's priority lane, ahead of new main
+// routes; that lane is not the route priority order.
 const MAIN_CLIENTS = ['visionos', 'android_vr'];
 const ADAPTIVE_CLIENTS = ['visionos', 'ios', 'android_vr'];
 const ROUTE_PRIORITY_ORDER = [...ADAPTIVE_CLIENTS, 'ios_producer'];
-const PRIORITY_CLIENTS = new Set(['ios', 'ios_producer']);
+const PRIORITY_LANE_CLIENTS = new Set(['ios', 'ios_producer']);
 // One key spelling for success and failure caches.
 const cacheKey = (name, id) => `${name}:${id}`;
 // The tombstone cap below is a design choice, for a map with
 // a different lifetime from failure entries. The failure
 // cache's own entry cap and counted-size budget are wiring
-// values (config.js), like the other two caches' budgets;
-// the failure-deletion generation cap is the body cache's
-// entry cap, injected for the same reason (one record per
-// body that can stand).
+// values (config.js), like the other two caches' budgets.
 // Tombstone grace/cap (getStreams); past the cap the oldest
 // tombstone's delay is dropped.
 const TOMBSTONE_GRACE_MS = 1_000;
 const TOMBSTONE_MAX_ENTRIES = 1_000;
-// Retry jitter, so rounds refused together do not retry in
-// lockstep (design choice).
-const RETRY_JITTER_MS = 100;
 // Fresh refusals needed, with at least half the denominator,
 // to arm the refusal cooldown (design choice).
 const MIN_REFUSALS_TO_ARM_COOLDOWN = 2;
@@ -90,7 +85,9 @@ const KNOWN_UNPLAYABLE_STATUSES = new Set([
 ]);
 const AGE_STATUSES = new Set(['AGE_VERIFICATION_REQUIRED', 'CONTENT_CHECK_REQUIRED']);
 // Matched as stated: lower-casing a copy would allocate and
-// scan the whole text first.
+// scan the whole text first. The wording is English because
+// clients.js sends hl=en; changing that locale without
+// changing these patterns silently unclassifies restrictions.
 const AGE_REASON_RE = /confirm your age|age-restricted|inappropriate/i;
 const REGION_REASON_RE = /in your country|in your region|region-restricted/i;
 
@@ -152,7 +149,6 @@ function createStreamService({
   longFailureCacheMs,
   failureCacheMaxEntries,
   failureCacheMaxCharge,
-  generationMaxEntries,
 }) {
   // When the refusal cooldown ends (0 = none).
   let cooldownUntilAt = 0;
@@ -198,81 +194,20 @@ function createStreamService({
   let failureCharge = 0;
   const failureChargeOf = (key, error) =>
     entryCharge(key, error.restricted ? [error.message, error.restricted] : [error.message]);
-  // Body-token currency is record identity: a replaced or
-  // evicted record can never match again. It proves only that
-  // no failure-entry deletion bumped this video since the body
-  // was built — not that sources are the same. Every deletion
-  // route (background replacement, a success deleting the
-  // entry, eviction, expiry sweep, an insert replacing the
-  // entry) goes through deleteFailure, which bumps; a bump
-  // happens only when a deletion actually removes an entry.
-  const failureDeletionGenerations = new Map();
-  const evictOldestGenerations = () =>
-    evictOldest(failureDeletionGenerations, generationMaxEntries);
-  // A served body must not lose its record to colder videos.
-  const touchGeneration = (id, record) => {
-    failureDeletionGenerations.delete(id);
-    failureDeletionGenerations.set(id, record);
-  };
-  const generationRecordFor = (id) => {
-    let record = failureDeletionGenerations.get(id);
-    if (record) {
-      touchGeneration(id, record);
-    } else {
-      record = {};
-      failureDeletionGenerations.set(id, record);
-      evictOldestGenerations();
-    }
-    return record;
-  };
-  const bodyTokenFor = (id) => ({ id, record: generationRecordFor(id) });
-  // Tokens issue lazily at store time, possibly after a bump
-  // landed since build; the sequence tells that apart from a
-  // record another round merely issued against.
-  let failureDeletionBumpSeq = 0;
-  const bumpFailureDeletion = (id) => {
-    const bumpSeq = ++failureDeletionBumpSeq;
-    // With no standing record there is no issued token to
-    // stale and no record to adopt later: the sequence alone
-    // makes a token built before this bump born stale, and
-    // creating a record here would only spend the record cap
-    // on videos with no served body.
-    if (failureDeletionGenerations.has(id)) {
-      touchGeneration(id, {});
-      evictOldestGenerations();
-    }
-  };
-  // A record existing at build is carried as-is; issuing
-  // creates/touches nothing. With none at build, any bump since
-  // makes the token born stale rather than adopting the
-  // standing record, which cannot prove the bump was not this
-  // video's. The sequence is global, so another video's bump
-  // also costs the store — a lost entry, never a stale one.
-  // Deletions before build are already in the captured
-  // sequence/record, so a round's own recordFailures or
-  // insertFailure deletions never stale the token it issues.
-  const issueBodyToken = (id, generationAtBuild, bumpSeqAtBuild) => {
-    if (generationAtBuild) return { id, record: generationAtBuild };
-    if (failureDeletionBumpSeq !== bumpSeqAtBuild) {
-      return { id, record: {} };
-    }
-    return bodyTokenFor(id);
-  };
   const deleteFailure = (key) => {
     const entry = failures.get(key);
     if (entry) {
-      // Stamp the deletion moment on the entry itself: a
-      // failure-cache hit carrying it (getPlayer) can then tell
-      // an expiry sweep (at/after untilAt) from a deletion
-      // while live — background replacement, eviction — which
-      // gone alignment must not undo.
-      entry.deletedAt = Date.now();
       failureCharge -= entry.charge;
       failures.delete(key);
-      // The key is cacheKey(clientKey, id) and client keys
-      // carry no colon, so the id is the rest of the key.
-      bumpFailureDeletion(key.slice(key.indexOf(':') + 1));
     }
+  };
+  // A success deletes only a failure that predates it: a
+  // late-landing older round must not delete a newer standing
+  // failure, and an equal moment does not delete either (the
+  // body cache's equal disposition).
+  const deleteFailureBefore = (key, time) => {
+    const entry = failures.get(key);
+    if (entry && entry.failedAt < time) deleteFailure(key);
   };
   const evictFailures = () => {
     while (
@@ -309,13 +244,13 @@ function createStreamService({
     clientKey,
     ensureSession,
     signal,
-    { bypassFailureCache = false, priority = false } = {}
+    { bypassFailureCache = false, priorityLane = false } = {}
   ) {
     throwIfAborted(signal);
     const key = cacheKey(clientKey, id);
     const hit = cache.getEntry(key);
     if (hit) {
-      deleteFailure(key);
+      deleteFailureBefore(key, hit.storedAt);
       return {
         data: hit.value,
         cached: true,
@@ -334,15 +269,10 @@ function createStreamService({
           // No sessionUsed on a hit (stripped when recorded);
           // a hit earns no background replacement.
           if (failed.error.restricted) err.restricted = failed.error.restricted;
-          // Original failure moment: the entry may be swept
-          // before the round-end pass reads it. The entry
-          // itself rides along so gone alignment can re-create
-          // a swept hit side with the original stored error
-          // (the identity a background replacement deletes by)
-          // and can tell that from a deletion while live.
+          // Original failure moment, kept for the late-landing
+          // guard and the round-end pass.
           err.failedAt = failed.failedAt;
           err.fromFailureCache = true;
-          err.failureCacheEntry = failed;
           throw err;
         }
         deleteFailure(key);
@@ -363,7 +293,7 @@ function createStreamService({
     };
     let data;
     try {
-      data = await fetchPlayer(id, CLIENTS[clientKey], resolveSession, { signal, priority });
+      data = await fetchPlayer(id, CLIENTS[clientKey], resolveSession, { signal, priorityLane });
     } catch (e) {
       if (session) e.sessionUsed = session;
       throw e;
@@ -424,7 +354,7 @@ function createStreamService({
     if (expiresInSeconds <= 0) {
       throw sessionFailure(502, 'upstream returned already-expired streams');
     }
-    deleteFailure(key);
+    deleteFailureBefore(key, fetchedAt);
     data = cacheablePlayerResponse(data);
     // TTL capped at stated lifetime (and the cache-wide TTL in
     // cache.js). The reported expiry bounds the body even if an
@@ -459,7 +389,7 @@ function createStreamService({
   function refreshRefusalSessionsInBackground(id, entries) {
     const bySession = new Map();
     for (const [name, r] of entries) {
-      if (!isRefusal(r) || r.reason.fromFailureCache) continue;
+      if (!isFreshRefusal(r)) continue;
       const session = r.reason.sessionUsed;
       if (!session) continue;
       const groupKey = session.generation;
@@ -476,7 +406,6 @@ function createStreamService({
         for (const { key, error } of entries) {
           const entry = failures.get(key);
           if (entry?.error !== error) continue;
-          // deleteFailure bumps the body-token generation.
           deleteFailure(key);
         }
       });
@@ -611,19 +540,24 @@ function createStreamService({
       // Only an HTTP-shaped failure is recorded. An internal
       // error (no outward status: a session-provider failure,
       // say) surfaces as itself and must not poison the window
-      // for a repeat that could succeed.
-      if (!isHttpError(error)) return;
+      // for a repeat that could succeed. A local-resource
+      // failure (player.js's in-flight decoded budget) says
+      // nothing about the route, so it is not recorded either.
+      if (!isHttpError(error) || error.localResourceFailure) return;
       const key = cacheKey(name, id);
+      // The one cache disposition (cache.js), in its order:
+      // expired entries sweep at insertion, then an entry
+      // already expired at insertion is not stored and evicts
+      // no live entry.
+      const now = Date.now();
+      sweepExpiredFailures(now);
+      if (untilAt <= now) return;
+      const standing = failures.get(key);
       // Re-recording the standing entry unchanged (the
       // round-end pass over an attempt's own insert) must not
-      // churn LRU order or bump the body-token generation:
-      // only a changed entry — alignment moving untilAt, say —
-      // is deleted and re-inserted.
-      const standing = failures.get(key);
-      // A late-landing older round (its coalescing tombstone
-      // evicted under a disconnect flood) must not overwrite a
-      // newer standing entry with its older failure.
-      if (standing && standing.failedAt > failedAt) return;
+      // churn LRU order: only a changed entry is deleted and
+      // re-inserted. The same error with a changed window
+      // (the round-end long-window judgment) still replaces.
       if (
         standing &&
         standing.error === error &&
@@ -632,13 +566,21 @@ function createStreamService({
       ) {
         return;
       }
+      // A late-landing older round (its coalescing tombstone
+      // evicted under a disconnect flood) must not overwrite a
+      // newer standing entry with its older failure; an equal
+      // failure moment does not replace either (the body
+      // cache's disposition).
+      if (standing && standing.error !== error && standing.failedAt >= failedAt) return;
+      // Nor does a failure land over a success fetched at or
+      // after it: that standing success is the newer answer
+      // for the route.
+      const successStoredAt = cache.liveStoredAt(key);
+      if (successStoredAt !== undefined && successStoredAt >= failedAt) return;
       const charge = failureChargeOf(key, error);
-      // The one cache disposition (cache.js): expired entries
-      // sweep at insertion; an entry over the whole budget is
-      // not stored and evicts no live entry, leaving a standing
-      // entry for this key (a retry's first attempt, say) in
-      // place.
-      sweepExpiredFailures(Date.now());
+      // An entry over the whole budget is not stored and evicts
+      // no live entry, leaving a standing entry for this key
+      // (a retry's first attempt, say) in place.
       if (charge > failureCacheMaxCharge) return;
       deleteFailure(key);
       failures.set(key, { error, untilAt, failedAt, charge });
@@ -652,9 +594,9 @@ function createStreamService({
     const attemptErrors = [];
     const attempt = (name, options = {}) => {
       // Fallbacks/retries queue ahead of new mainResults.
-      const priority =
-        PRIORITY_CLIENTS.has(name) || options.bypassFailureCache === true;
-      return getPlayer(id, name, ensureSession, signal, { ...options, priority }).then(
+      const priorityLane =
+        PRIORITY_LANE_CLIENTS.has(name) || options.bypassFailureCache === true;
+      return getPlayer(id, name, ensureSession, signal, { ...options, priorityLane }).then(
         (r) => {
           if (!r.cached) allCached = false;
           return r;
@@ -697,11 +639,12 @@ function createStreamService({
     // last-success judgment: a round is refusal-dominated at
     // two or more fresh refusals making up at least half the
     // denominator. The denominator is fresh answers only: it
-    // excludes failure-cache hits, restricted answers and
-    // cached successes, so a lone refusal never dominates and
-    // a cached success cannot dilute fresh refusals. A round
-    // predating the last fresh adaptive success arms nothing.
-    // A running window is never shortened or extended.
+    // excludes failure-cache hits, restricted answers,
+    // local-resource failures and cached successes, so a lone
+    // refusal never dominates and a cached success cannot
+    // dilute fresh refusals. A round predating the last fresh
+    // adaptive success arms nothing. A running window is never
+    // shortened or extended.
     const refusalDominated = (attempted) => {
       const denominator = attempted.filter(
         (r) =>
@@ -709,7 +652,8 @@ function createStreamService({
           (r.status === 'rejected' &&
             !isAbortError(r.reason) &&
             !r.reason.fromFailureCache &&
-            !r.reason.restricted)
+            !r.reason.restricted &&
+            !r.reason.localResourceFailure)
       );
       const refusals = denominator.filter(isFreshRefusal).length;
       return (
@@ -721,6 +665,32 @@ function createStreamService({
       if (roundStartedAt < lastSuccessAt || lastSuccessSeq !== successSeqAtStart) return;
       if (!refusalDominated(attempted)) return;
       armRefusalCooldown(round);
+    };
+    // The clearing / last-success judgment, once however the
+    // round ends (payload, total failure, abort or internal
+    // error): a fresh adaptive success that is not expired
+    // clears and records, unless the final tally is still
+    // refusal-dominated — both main routes refusing fresh
+    // through their retries beside a fresh IOS success is the
+    // refusal pattern continuing, not recovery, so the window
+    // is armed or kept and the last success does not move. An
+    // exempt round whose retry succeeds leaves final refusals
+    // below the tally and clears as usual. Cache-only and
+    // producer-only successes prove nothing; they arm on the
+    // usual tally. The once flag keeps a throw after the
+    // payload-path judgment from judging twice.
+    let cooldownJudged = false;
+    const judgeCooldown = (freshResults, attempted) => {
+      if (cooldownJudged) return;
+      cooldownJudged = true;
+      if (freshResults.length > 0 && !refusalDominated(attempted)) {
+        const freshFetchedAt = Math.max(...freshResults.map((r) => r.value.fetchedAt));
+        if (freshFetchedAt >= cooldownArmedAt) cooldownUntilAt = 0;
+        lastSuccessAt = Date.now();
+        lastSuccessSeq++;
+      } else {
+        maybeArmCooldown(attempted);
+      }
     };
 
     // Background replacement for this round's fresh refusals,
@@ -757,9 +727,7 @@ function createStreamService({
     const recordFailures = () => {
       if (failuresRecorded) return;
       failuresRecorded = true;
-      const names = namedResults();
-      const planned = [];
-      for (const [name, r] of names) {
+      for (const [name, r] of namedResults()) {
         if (r?.status !== 'rejected' || r.reason.fromFailureCache) continue;
         if (isAbortError(r.reason)) continue;
         const ttlMs =
@@ -768,109 +736,10 @@ function createStreamService({
             ? longFailureCacheMs
             : failureCacheMs;
         // Later retry/fallback time does not push the window
-        // out; gone alignment below is the exception.
+        // out; each route's record expires from its own
+        // failure moment.
         const failedAt = r.reason.failedAt;
-        planned.push({ name, error: r.reason, untilAt: failedAt + ttlMs, failedAt });
-      }
-      if (videoGone()) {
-        // Align before sweeping/inserting: the hit side must not
-        // lapse first into alternating lone re-fetches, steady
-        // traffic must not slide the window, and the sweep must
-        // not drop the entry being extended.
-        // Only adaptive clients this round actually judged
-        // 404 (a planned fresh failure or a failure-cache hit)
-        // align: an IOS refusal or 502 beside the gone main
-        // routes keeps its plain window and neither extends
-        // nor sets the target, and a standing entry for a
-        // client never attempted this round — a disconnect
-        // before IOS, say — is likewise left alone, so an
-        // expired-but-unswept entry is not resurrected. A
-        // restricted answer keeps the long window above
-        // without aligning unless it answered 404.
-        const aligned = names.filter(
-          ([name, r]) =>
-            ADAPTIVE_CLIENTS.includes(name) &&
-            r?.status === 'rejected' &&
-            r.reason.code === 404 &&
-            !isAbortError(r.reason)
-        );
-        const alignedNames = new Set(aligned.map(([name]) => name));
-        const adaptivePlanned = planned.filter((p) => alignedNames.has(p.name));
-        const adaptiveEntries = aligned
-          .map(([name]) => [name, failures.get(cacheKey(name, id))])
-          .filter(([, entry]) => entry);
-        // Only entries that will actually be stored set the
-        // target: an over-budget planned entry is re-fetched
-        // every round, and letting its fresh untilAt align the
-        // standing entries would slide their window forever
-        // under steady traffic.
-        const candidates = [
-          ...adaptivePlanned
-            .filter(
-              (p) =>
-                failureChargeOf(cacheKey(p.name, id), p.error) <=
-                failureCacheMaxCharge
-            )
-            .map((p) => p.untilAt),
-          ...adaptiveEntries.map(([, entry]) => entry.untilAt),
-        ];
-        // A hit side already swept as expired has no standing
-        // entry to contribute its expiry; its own lapsed
-        // moment still counts, or excluding an unattempted
-        // client's entry could leave no target to re-create
-        // it under. One deleted while live contributes
-        // nothing, as it stays deleted below.
-        for (const [, r] of aligned) {
-          const hitEntry = r.reason.failureCacheEntry;
-          if (r.reason.fromFailureCache && hitEntry?.deletedAt >= hitEntry.untilAt) {
-            candidates.push(hitEntry.untilAt);
-          }
-        }
-        if (candidates.length) {
-          const targetAt = Math.max(...candidates);
-          for (const p of adaptivePlanned) p.untilAt = targetAt;
-          // A standing hit entry is re-planned at the target
-          // rather than mutated in place, so insertFailure
-          // re-inserts it exactly when alignment moves its
-          // untilAt (and leaves LRU order alone when it does
-          // not).
-          for (const [name, entry] of adaptiveEntries) {
-            if (adaptivePlanned.some((p) => p.name === name)) continue;
-            planned.push({
-              name,
-              error: entry.error,
-              untilAt: targetAt,
-              failedAt: entry.failedAt,
-            });
-          }
-          // Re-create a hit side already swept during the
-          // fetch — only when its entry expired: one deleted
-          // while live (an eviction, say) stays deleted, or
-          // alignment would undo the deletion. The re-created
-          // entry holds the original stored error, not the
-          // hit copy with its hit markings.
-          for (const [name, r] of aligned) {
-            const hitEntry = r?.reason?.failureCacheEntry;
-            if (
-              r?.status === 'rejected' &&
-              r.reason.fromFailureCache &&
-              hitEntry &&
-              hitEntry.deletedAt >= hitEntry.untilAt &&
-              !failures.has(cacheKey(name, id)) &&
-              !adaptivePlanned.some((p) => p.name === name)
-            ) {
-              planned.push({
-                name,
-                error: hitEntry.error,
-                untilAt: targetAt,
-                failedAt: hitEntry.failedAt,
-              });
-            }
-          }
-        }
-      }
-      for (const p of planned) {
-        insertFailure(p.name, p.error, p.untilAt, p.failedAt);
+        insertFailure(name, r.reason, failedAt + ttlMs, failedAt);
       }
       sweepExpiredFailures(Date.now());
     };
@@ -924,7 +793,7 @@ function createStreamService({
             // the backoff would be dead time before the same
             // break. Stop before sleeping.
             if (!session) break;
-            await sleep(delay + Math.random() * RETRY_JITTER_MS, signal);
+            await sleep(delay, signal);
             // A window armed during backoff stops a non-exempt
             // round before it spends a replacement.
             if (cooldownBlocks(round)) break;
@@ -1012,7 +881,7 @@ function createStreamService({
           r.value.fetchedAt + expiresInSecondsOf(r.value.data) * 1_000;
         if (urlBoundUntilAt <= payloadNow) {
           droppedExpiredNames.push(name);
-          cache.delete(cacheKey(name, id));
+          cache.delete(cacheKey(name, id), r.value.fetchedAt);
         } else {
           liveByName.set(name, r);
         }
@@ -1045,29 +914,10 @@ function createStreamService({
 
       refreshRefusalsOnce();
       stripRecordedSessions();
-      // A fresh adaptive success at/after arming clears the
-      // cooldown and records the last success — unless the
-      // final tally is still refusal-dominated: both main
-      // routes refusing fresh through their retries beside a
-      // fresh IOS success is the refusal pattern continuing,
-      // not recovery, so the window is armed or kept and the
-      // last success does not move. An exempt round whose
-      // retry succeeds leaves final refusals below the tally
-      // and clears as usual. Cache-only and producer-only
-      // successes prove nothing; they arm on the usual tally.
       const freshResults = [...liveByName.entries()]
         .filter(([name, r]) => name !== 'ios_producer' && !r.value.cached)
         .map(([, r]) => r);
-      const freshSuccess = freshResults.length > 0;
-      const attempted = results.filter(Boolean);
-      if (freshSuccess && !refusalDominated(attempted)) {
-        const freshFetchedAt = Math.max(...freshResults.map((r) => r.value.fetchedAt));
-        if (freshFetchedAt >= cooldownArmedAt) cooldownUntilAt = 0;
-        lastSuccessAt = Date.now();
-        lastSuccessSeq++;
-      } else {
-        maybeArmCooldown(attempted);
-      }
+      judgeCooldown(freshResults, results.filter(Boolean));
       // After arming: leave no exemption behind.
       cooldownExempt.delete(round);
 
@@ -1132,44 +982,12 @@ function createStreamService({
         // A past deadline normalizes to null; no token issued.
         const bodyCacheUntilAt =
           bodyDeadlineAt !== null && bodyDeadlineAt > now ? bodyDeadlineAt : null;
-        // `complete` is not read by app.js; it stays on the
-        // result for tests verifying the classification.
-        const result = {
+        return {
           payload,
           cached: allCached,
-          complete,
           bodyCacheUntilAt,
           roundSeq,
         };
-        // Token issues on first read (app.js store, after its
-        // guards), so an unstored body touches no generation
-        // record. Build-time record/sequence are captured so a
-        // deletion landing before store still stales it;
-        // deletions this round already made are captured, so
-        // they do not stale the token issued here. A token
-        // issues whenever the held body rests on a failure
-        // entry or an incomplete set — a complete set beside
-        // a failed route included; only a complete set with
-        // nothing failed needs none. Subscribers share this
-        // object: issued once.
-        const generationAtBuild = failureDeletionGenerations.get(id) ?? null;
-        const bumpSeqAtBuild = failureDeletionBumpSeq;
-        let bodyToken;
-        let bodyTokenIssued = false;
-        Object.defineProperty(result, 'bodyToken', {
-          enumerable: true,
-          get() {
-            if (!bodyTokenIssued) {
-              bodyTokenIssued = true;
-              bodyToken =
-                (!complete || failedNames.length > 0) && bodyCacheUntilAt !== null
-                  ? issueBodyToken(id, generationAtBuild, bumpSeqAtBuild)
-                  : null;
-            }
-            return bodyToken;
-          },
-        });
-        return result;
       }
     } catch (e) {
       recordFailures();
@@ -1179,11 +997,26 @@ function createStreamService({
       // flag keeps a throw after an earlier call from asking
       // twice.
       refreshRefusalsOnce();
-      // The tally runs however the round ends, abort included:
-      // a refusal-dominated round that disconnects mid-flight
-      // arms the same window as one that completes (abort
-      // rejections are outside the denominator).
-      maybeArmCooldown(namedResults().map(([, r]) => r).filter(Boolean));
+      // The judgment runs however the round ends, abort
+      // included: a refusal-dominated round that disconnects
+      // mid-flight arms the same window as one that completes
+      // (abort rejections are outside the denominator), and a
+      // fresh adaptive success that is not expired clears and
+      // records the same way as on the payload path.
+      const catchNow = Date.now();
+      const catchEntries = namedResults();
+      judgeCooldown(
+        catchEntries
+          .filter(
+            ([name, r]) =>
+              name !== 'ios_producer' &&
+              r?.status === 'fulfilled' &&
+              !r.value.cached &&
+              r.value.fetchedAt + expiresInSecondsOf(r.value.data) * 1_000 > catchNow
+          )
+          .map(([, r]) => r),
+        catchEntries.map(([, r]) => r).filter(Boolean)
+      );
       stripRecordedSessions();
       cooldownExempt.delete(round);
       if (e.cached === undefined && !isAbortError(e)) {
@@ -1193,17 +1026,7 @@ function createStreamService({
     }
   }
 
-  return {
-    getStreams,
-    // Currency is record identity; other videos' deletions do
-    // not invalidate it.
-    isBodyCacheCurrent: (token) => {
-      if (failureDeletionGenerations.get(token.id) !== token.record) return false;
-      // Touch on hits, so a served body keeps its record.
-      touchGeneration(token.id, token.record);
-      return true;
-    },
-  };
+  return { getStreams };
 }
 
 module.exports = { createStreamService };

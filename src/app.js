@@ -23,14 +23,16 @@ const gzip = (buf) =>
 const jsonBuffer = (obj) => Buffer.from(JSON.stringify(obj));
 
 // Explicit gzip wins over "*"; last repeat decides. Tokens
-// and the q name are case-insensitive. A q read as a finite
-// number accepts exactly when positive: the sender stated a
-// weight, and its spelling (more decimals, above 1) does not
-// change that. A q with no numeric reading refuses. A header
-// containing a quoted string is not split on commas/semicolons
-// inside the quotes by this reader, so it is not judged at
-// all: the plain body is served, which also keeps an explicit
-// q=0 refusal in such a header from being read as acceptance.
+// and the q name are case-insensitive. A q is read only in
+// the RFC qvalue form (0 or 1, optionally followed by a dot
+// and up to three digits, the digits after 1 all zero): a
+// positive qvalue accepts, and zero or any other q spelling
+// refuses that entry. A header containing a quoted string is
+// not split on commas/semicolons inside the quotes by this
+// reader, so it is not judged at all: the plain body is
+// served, which also keeps an explicit q=0 refusal in such a
+// header from being read as acceptance.
+const QVALUE_RE = /^q\s*=\s*(0(?:\.(\d{0,3}))?|1(?:\.0{0,3})?)$/i;
 function acceptsGzip(header) {
   if (!header || header.includes('"')) return false;
   let gzipQ;
@@ -43,9 +45,10 @@ function acceptsGzip(header) {
     for (const rawParam of params) {
       const param = rawParam.trim();
       if (!/^q(?:\s|=|$)/i.test(param)) continue;
-      const m = param.match(/^q\s*=\s*(\S+)$/i);
-      const value = m ? Number(m[1]) : NaN;
-      q = Number.isFinite(value) && value > 0 ? value : 0;
+      const m = param.match(QVALUE_RE);
+      // Positive exactly when the form is 1... or 0 with a
+      // non-zero fraction digit.
+      q = m && (m[1].startsWith('1') || /[1-9]/.test(m[2] ?? '')) ? 1 : 0;
     }
     if (name === 'gzip') gzipQ = q;
     else starQ = q;
@@ -99,13 +102,11 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
   // lazily through one shared promise, so the first gzip hit
   // may still wait for that one compression, unless that form
   // was already dropped as over the whole budget, in which
-  // case the plain body serves (rechargeBody). The deadline,
-  // round sequence and body token are service.js's, stored
-  // exactly as given; handover/serialization time counts
-  // against the deadline. A body whose token stops matching
-  // is dropped so the failed route can be re-fetched. A hit that
-  // waited for the gzipped form re-checks deadline, token and
-  // stored identity.
+  // case the plain body serves (rechargeBody). The deadline
+  // and round sequence are service.js's, stored exactly as
+  // given; handover/serialization time counts against the
+  // deadline. A hit that waited for the gzipped form
+  // re-checks deadline and stored identity.
   const bodies = new Map();
   // Charged by cache.js's entryCharge over the retained
   // forms as one array value: key length, the array node,
@@ -218,10 +219,7 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
 
   // Only a strictly newer round sequence replaces a stored
   // body. A body over the whole budget is served, not stored.
-  // issueBodyToken is called only here, after every guard,
-  // so a body never stored spends no generation record in
-  // service.js; an already stale token stores nothing.
-  function storeBody(id, serializedEntry, untilAt, seq, issueBodyToken) {
+  function storeBody(id, serializedEntry, untilAt, seq) {
     if (untilAt <= Date.now()) return;
     sweepExpiredBodies();
     const existing = bodies.get(id);
@@ -235,17 +233,11 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
       // unset, as its plain body may fit.
       gzipDoesNotFit: false,
       untilAt,
-      bodyToken: null,
       seq,
       charge: 0,
     };
     entry.charge = bodyCharge(id, entry);
     if (entry.charge > bodyCacheMaxCharge) return;
-    if (issueBodyToken) {
-      const token = issueBodyToken();
-      if (token !== null && !service.isBodyCacheCurrent(token)) return;
-      entry.bodyToken = token;
-    }
     deleteBody(id);
     bodies.set(id, entry);
     totalBodyCharge += entry.charge;
@@ -327,54 +319,46 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
 
       const stored = bodies.get(id);
       if (stored && Date.now() < stored.untilAt) {
-        const tokenCurrent = () =>
-          stored.bodyToken === null ||
-          service.isBodyCacheCurrent(stored.bodyToken);
-        if (!tokenCurrent()) {
-          deleteBody(id);
-        } else {
-          touchBody(id, stored);
+        touchBody(id, stored);
+        if (
+          !stored.gzipped &&
+          !stored.gzipDoesNotFit &&
+          stored.plain.length >= GZIP_MIN_BYTES &&
+          gzipAccepted
+        ) {
+          if (!stored.gzippedPromise) {
+            stored.gzippedPromise = gzip(stored.plain);
+          }
+          const promise = stored.gzippedPromise;
+          const landed = await promise;
+          if (landed) stored.gzipped = landed;
+          else if (stored.gzippedPromise === promise) stored.gzippedPromise = null;
+          // The wait may have outlived the deadline, or
+          // a newer body may have replaced this entry; then
+          // fall through to the service rather than answer
+          // with a superseded body. Eviction alone does not
+          // divert: deadline is the freshness
+          // judgment, as on the recharge path below.
+          const held = bodies.get(id);
           if (
-            !stored.gzipped &&
-            !stored.gzipDoesNotFit &&
-            stored.plain.length >= GZIP_MIN_BYTES &&
-            gzipAccepted
+            Date.now() >= stored.untilAt ||
+            (held !== undefined && held !== stored)
           ) {
-            if (!stored.gzippedPromise) {
-              stored.gzippedPromise = gzip(stored.plain);
-            }
-            const promise = stored.gzippedPromise;
-            const landed = await promise;
-            if (landed) stored.gzipped = landed;
-            else if (stored.gzippedPromise === promise) stored.gzippedPromise = null;
-            // The wait may have outlived the deadline/token, or
-            // a newer body may have replaced this entry; then
-            // fall through to the service rather than answer
-            // with a superseded body. Eviction alone does not
-            // divert: deadline and token are the freshness
-            // judgment, as on the recharge path below.
-            const held = bodies.get(id);
-            if (
-              Date.now() >= stored.untilAt ||
-              !tokenCurrent() ||
-              (held !== undefined && held !== stored)
-            ) {
-              if (held === stored) deleteBody(id);
-            } else {
-              // Recharging may evict this entry or drop its
-              // stored gzipped form; unlike eviction during
-              // the wait, that does not divert this response —
-              // the gzipped body in hand is served either way.
-              // A failed compression serves the plain body and
-              // is retried on a later hit.
-              if (landed) rechargeBody(id, stored);
-              send(res, startedAt, 200, stored.plain, landed, true, undefined, sendOptions);
-              return;
-            }
+            if (held === stored) deleteBody(id);
           } else {
-            send(res, startedAt, 200, stored.plain, stored.gzipped, true, undefined, sendOptions);
+            // Recharging may evict this entry or drop its
+            // stored gzipped form; unlike eviction during
+            // the wait, that does not divert this response —
+            // the gzipped body in hand is served either way.
+            // A failed compression serves the plain body and
+            // is retried on a later hit.
+            if (landed) rechargeBody(id, stored);
+            send(res, startedAt, 200, stored.plain, landed, true, undefined, sendOptions);
             return;
           }
+        } else {
+          send(res, startedAt, 200, stored.plain, stored.gzipped, true, undefined, sendOptions);
+          return;
         }
       } else if (stored) {
         deleteBody(id);
@@ -382,14 +366,11 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
 
       const result = await service.getStreams(id, { signal: controller.signal });
       const { payload, cached, bodyCacheUntilAt, roundSeq } = result;
-      // A null deadline stores nothing. The body token is
-      // read only inside storeBody: reading it here would issue
-      // it for bodies never stored.
       const serializedEntry = serializePayload(payload, gzipAccepted);
       // Stored before the gzip wait; the wait does not extend
       // the deadline. A null deadline stores nothing.
       if (bodyCacheUntilAt !== null) {
-        storeBody(id, serializedEntry, bodyCacheUntilAt, roundSeq, () => result.bodyToken);
+        storeBody(id, serializedEntry, bodyCacheUntilAt, roundSeq);
       }
       const gzipped =
         gzipAccepted && serializedEntry.gzippedPromise

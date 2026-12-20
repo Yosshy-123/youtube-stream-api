@@ -1,6 +1,6 @@
 'use strict';
 // The Innertube player request.
-// fetchPlayer(videoId, client, resolveSession, { signal, priority })
+// fetchPlayer(videoId, client, resolveSession, { signal, priorityLane })
 // returns the parsed response — the same call shape service.js
 // uses, so the limiter in server.js passes it through.
 // resolveSession is called when this fetch
@@ -29,7 +29,11 @@ const MAX_RESPONSE_BYTES = 8 * 1_024 * 1_024;
 // the decoded chunks all fetches retain together: the
 // per-fetch cap does not bound that total, and the fetch
 // whose next chunk would cross the budget fails instead of
-// growing it. Only retained chunks are charged — the
+// growing it. That failure is local (localResourceFailure,
+// errors.js): it says nothing about the route, so service.js
+// neither records it in the failure cache nor counts it in
+// the cooldown denominator; the outward answer stays 502.
+// Only retained chunks are charged — the
 // concatenated body, its string form, the parsed object and
 // decoder-internal buffers are not — so it bounds one named
 // retention, not total heap.
@@ -215,7 +219,9 @@ function createPlayerClient({
           total += chunk.length;
           if (!reserveDecodedBytes(chunk.length)) {
             destroyUpstream(new Error('upstream response too large'));
-            throw httpError(502, 'upstream response too large');
+            const err = httpError(502, 'upstream response too large');
+            err.localResourceFailure = true;
+            throw err;
           }
           chunks.push(chunk);
         }

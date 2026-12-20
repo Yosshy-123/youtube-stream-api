@@ -3,13 +3,12 @@
 
 const https = require('node:https');
 const net = require('node:net');
-const { listen, sleep } = require('./common');
+const { listen, sleep, testConfig } = require('./common');
 const { createSessionProvider, fetchSession: fetchHomepageSession } = require('../src/session');
-const config = require('../src/config');
 
 // Bound as server.js binds it: the shared header-size bound
 // is injected, not read by the module.
-const fetchSession = (agent) => fetchHomepageSession(agent, config.maxHeaderSizeBytes);
+const fetchSession = (agent) => fetchHomepageSession(agent, testConfig.maxHeaderSizeBytes);
 
 const stubFetch = () => {
   let n = 0;
@@ -17,11 +16,11 @@ const stubFetch = () => {
 };
 
 // A provider with the harness defaults stated once: no agent
-// (the stub fetch needs none), the production pool size, a
+// (the stub fetch needs none), the fixed pool size, a
 // 60s session age. A test states only what it varies.
 const makeProvider = (
   fetchImpl,
-  { agent = null, poolSize = config.sessionPoolSize, maxAgeMs = 60_000 } = {}
+  { agent = null, poolSize = testConfig.sessionPoolSize, maxAgeMs = 60_000 } = {}
 ) =>
   createSessionProvider({ agent, poolSize, maxAgeMs, fetchImpl });
 

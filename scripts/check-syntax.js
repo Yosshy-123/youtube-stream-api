@@ -137,4 +137,6 @@ if (require.main === module) {
   }
 }
 
+// Exported for the unit tests; the command above is the
+// production entry.
 module.exports = { scanTree, checkFiles };

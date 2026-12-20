@@ -13,7 +13,6 @@ One principle decides whether a bound exists: retained state and upstream input 
 | Fetch-result cache | 1,000 entries, 192 MiB of counted size (key length and the retained graph at 128 per node plus string lengths counted in UTF-16 code units, with object keys charged by length only and no node charge; [Fetch-result cache budget](architecture.md#fetch-result-cache-budget)) | LRU. A hit refreshes recency. Expired entries are cleaned up at insertion, then entries are evicted oldest first until both bounds hold. There is no timer cleanup |
 | Failure cache | 1,000 entries, 8 MiB of counted size (key length, the fixed node charges, and the retained strings counted in UTF-16 code units; [Failure cache budget](architecture.md#failure-cache-budget)) | LRU. A hit and re-recording refresh recency, except that re-recording the standing entry unchanged does not refresh recency, and a re-recording whose counted size exceeds the whole budget is not stored and refreshes nothing. Expired entries are cleaned up at insertion; an over-budget re-recording leaves any live standing entry in place. Deleted on success and on completion of background replacement |
 | Body cache | 1,000 entries, 64 MiB of counted size (key length, the fixed node charges, and the uncompressed and gzipped forms at actual byte length) | LRU. A hit refreshes recency. Expired entries are cleaned up at storage time and at budget enforcement time. The counted size is recalculated when a gzipped form is retained, which may cause eviction; if the counted size of the uncompressed and gzipped forms together exceeds the entire budget, the gzipped form is not retained, no other unexpired entries are evicted for it, and later gzip-accepted hits are served the uncompressed form without recompressing it |
-| Body generation records | 1,000 entries | LRU. Recency is refreshed by new issuance, a hit, failure deletion, and the check at storage time (also refreshed when a body is stored reusing an existing record). The token-carrying body of an evicted video is discarded at the next hit |
 | In-progress rounds | No limit (1 per video) | Deleted on completion, or when all joining requests disconnect |
 | Post-disconnection wait records | 1,000 entries | Evicted oldest first (re-recording makes them newest). Deleted when the grace period has elapsed and cleanup has completed |
 | Cooldown exemption records | No limit (for the rounds that started a window) | Deleted at the end of the round |
@@ -31,7 +30,7 @@ One principle decides whether a bound exists: retained state and upstream input 
 |---|---|
 | Concurrent player fetches | See [Concurrency and wait time](api.md#concurrency-and-wait-time) for the number. The excess queues in an unbounded queue |
 | Overall deadline for one player fetch | 3 seconds (excluding queueing and session resolution) |
-| Session-replacement retry | At most 2 times, backoff of 250 ms → 750 ms plus jitter under 100 ms |
+| Session-replacement retry | At most 2 times, backoff of 250 ms → 750 ms |
 | Cooldown window | 20 seconds |
 | Minimum interval between background session replacement starts | 60 seconds per slot. Joining a replacement fetch already in progress starts nothing new and can complete sooner, and when a joined fetch fails or a cooling-down starter fetches nothing, the throttle record is rolled back, so the next background replacement can start sooner than this interval after the joined attempt |
 | Session expiry | 6 hours and 4.5 hours per slot |
@@ -57,7 +56,7 @@ One principle decides whether a bound exists: retained state and upstream input 
 | Target | Expiry |
 |---|---|
 | Fetch-result cache | Fetch time (the point session resolution completed) plus the shorter of `CACHE_TTL_MS` and `expiresInSeconds`. A hit does not extend the expiry (only LRU recency is refreshed) |
-| Failure cache | From the time of failure, for the period in [Caching and state](api.md#caching-and-state). Alignment of adaptive routes that returned 404 may make it exceed the long failure window counted from its own time of failure |
+| Failure cache | From the time of failure, for the period in [Caching and state](api.md#caching-and-state) |
 | Body cache (complete set) | The earliest of each surviving route's fetch-result cache expiry (capped by the shorter of the URL expiry and `CACHE_TTL_MS`). When a failed route is also present, the failure records' expiries are also an upper bound. When accompanied by a failure with no failure record, it is not stored |
 | Body cache (partial set) | The same upper bounds as a complete set, and no later than the earliest of the failure records' expiries. When there is no failed route, the failure cache's usual period from assembly time, still capped by the fetch-result cache expiry above. When it includes a failure with no failure record, it is not stored |
 | Session | Installation time plus the slot's expiry. Returned even when expired, and refreshed in the background |

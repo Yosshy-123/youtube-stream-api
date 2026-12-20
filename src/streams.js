@@ -6,50 +6,48 @@
 
 const { isWellFormedHostname } = require('./hostname');
 
-// Numeric parsing, by the type each field arrives in. Fields
-// that arrive as JSON numbers (itag, width, height, fps,
-// bitrate) are taken as stated, fraction and sign included; a
-// string there is a wrong type. Fields that arrive as integer
-// strings (contentLength, audioSampleRate, lengthSeconds,
-// expiresInSeconds) also read an integer string; a finite
-// JSON number there is likewise taken as stated. Anything
-// else, and a non-finite result, is null. expiresInSeconds
-// uses the integer-string reading (expiresInSecondsOf), so
-// service.js can tell an expired fetch (a stated value under
-// its floor) from an invalid statement (null there, NaN from
-// that helper).
+// Numeric parsing follows the arriving type, one rule per
+// arrival form: a finite JSON number is already a value and
+// is taken as stated, fraction and sign included (num). A
+// string is notation, read only where the field arrives as
+// an integer string -- size, sampleRate, duration and
+// expiresInSeconds -- and only in the integer spelling
+// stated there (numText). No other notation is interpreted,
+// and a non-finite result is null. expiresInSeconds uses
+// numText (expiresInSecondsOf), so service.js can tell an
+// expired fetch (a stated value under its floor) from an
+// invalid statement (null there, NaN from that helper).
+const INTEGER_TEXT_RE = /^-?\d+$/;
 const num = (v) =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
-const INTEGER_TEXT_RE = /^-?\d+$/;
 const numText = (v) => {
-  if (typeof v === 'number') return num(v);
+  const n = num(v);
+  if (n !== null) return n;
   if (typeof v !== 'string' || !INTEGER_TEXT_RE.test(v)) return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  const parsed = Number(v);
+  return Number.isFinite(parsed) ? parsed : null;
 };
 
 // String fields as stated, empty and whitespace-only
 // included; only a non-string is missing (null).
 const str = (v) => (typeof v === 'string' ? v : null);
 
-// One media-type grammar for acceptance and extraction:
-// video|audio "/" token, then only "; name=value" parameters
-// (token or quoted-string values), then optional trailing
-// spaces/tabs. Anything else is not a usable MIME type, so
-// no part of the string is judged by a second, looser rule.
+// Only the parts this API returns are judged: the kind, the
+// subtype token immediately after it, and the codecs
+// parameter. Other parameters and any other trailing text
+// are not read, so a malformed unrelated parameter does not
+// drop a format whose kind, container and codecs are stated.
 // The subtype token excludes "*", so a wildcard is not a
-// subtype.
+// subtype. Parameters are judged whole, segment by segment
+// (split on ";" outside double quotes, no escaping), so a
+// ";" inside another parameter's quoted value cannot forge
+// a codecs parameter, and an unreadable segment -- a bare
+// value with a comma, an unterminated quote -- states no
+// codecs rather than a truncated one.
 const MIME_TOKEN = "[!#$%&'+.^_`|~0-9A-Za-z-]+";
-const MIME_RE = new RegExp(
-  `^(video|audio)/(${MIME_TOKEN})` +
-    `((?:[ \\t]*;[ \\t]*${MIME_TOKEN}[ \\t]*=[ \\t]*` +
-    `(?:${MIME_TOKEN}|"[^"]*"))*)[ \\t]*$`,
-  'i'
-);
+const MIME_HEAD_RE = new RegExp(`^(video|audio)/(${MIME_TOKEN})`, 'i');
 const MIME_PARAM_RE = new RegExp(
-  `;[ \\t]*(${MIME_TOKEN})[ \\t]*=[ \\t]*` +
-    `(?:(${MIME_TOKEN})|"([^"]*)")`,
-  'gi'
+  `^[ \t]*(${MIME_TOKEN})[ \t]*=[ \t]*(?:(${MIME_TOKEN})|"([^"]*)")[ \t]*$`
 );
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
@@ -60,17 +58,40 @@ const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 // an allowlist would be an invented restriction. There is no
 // format-count cap either: the response byte cap (player.js)
 // bounds what one source can state.
-// Null for anything outside the grammar above. The container
-// is lower-cased; codecs is the first codecs parameter's
-// value as stated, empty quoted value included.
+// Null when the kind/subtype head is absent. The container
+// is lower-cased. codecs is the first readable non-empty
+// codecs parameter's value as stated; an empty readable
+// value does not settle it (empty states nothing, as with
+// title and track identity) and is returned only when no
+// non-empty readable codecs parameter is present. With no
+// readable codecs parameter at all, codecs is null.
 function parseMime(mimeType) {
-  const m = mimeType.match(MIME_RE);
+  const m = mimeType.match(MIME_HEAD_RE);
   if (!m) return null;
   let codecs = null;
-  for (const param of m[3].matchAll(MIME_PARAM_RE)) {
-    if (param[1].toLowerCase() !== 'codecs') continue;
-    codecs = param[2] ?? param[3];
-    break;
+  let segment = '';
+  let quoted = false;
+  const rest = mimeType.slice(m[0].length);
+  const segments = [];
+  for (const ch of rest) {
+    if (ch === '"') quoted = !quoted;
+    if (ch === ';' && !quoted) {
+      segments.push(segment);
+      segment = '';
+    } else {
+      segment += ch;
+    }
+  }
+  segments.push(segment);
+  for (const part of segments.slice(1)) {
+    const param = part.match(MIME_PARAM_RE);
+    if (!param || param[1].toLowerCase() !== 'codecs') continue;
+    const value = param[2] ?? param[3];
+    if (value !== '') {
+      codecs = value;
+      break;
+    }
+    codecs ??= '';
   }
   return {
     kind: m[1].toLowerCase(),
@@ -88,7 +109,12 @@ const trackOf = (f) => recordOf(f.audioTrack);
 // never a missing key, and never drops the format. Only an
 // unusable URL or MIME type drops it (classifyFormat). Entry
 // builders reuse the sort keys already computed, so no numeric
-// field is parsed twice.
+// field is parsed twice. The upstream fields read here, in
+// shapeVideo/shapeAudio and in buildPayload are the ones
+// FORMAT_FIELDS/TRACK_FIELDS and cacheablePlayerResponse
+// below retain: a field read on a fresh answer but not
+// retained there would silently read as missing on a cached
+// answer, so the two lists change together.
 function videoEntry({ f, mime, itag, height, fps, bitrate }) {
   return {
     itag,
@@ -174,11 +200,13 @@ function shapeVideo(formats) {
   return kept.map(videoEntry);
 }
 
-// Audio identity is (itag, track): with an id, the id alone;
-// id-less with a stated label, the label as stated, so
-// distinct id-less tracks do not merge; id-less and label-less
-// claims no identity and is always kept, as is an entry
-// without an itag; untracked is its own identity. Order: default
+// Audio identity is (itag, track): with a non-empty id, the
+// id alone; otherwise with a non-empty label, the label as
+// stated, so distinct tracks do not merge on an empty string;
+// with neither, no identity is claimed and the entry is
+// always kept, as is an entry without an itag; untracked is
+// its own identity. Empty id/label values are still returned
+// as stated. Order: default
 // track first (bitrate desc, so audio[0] is its best entry
 // when one exists), then untracked entries such as surround
 // (bitrate desc), then other tracks grouped by their best
@@ -189,9 +217,10 @@ function shapeAudio(formats) {
   // One representative per identity, first-seen order; a plain
   // copy always wins over DRC. Without an itag, always kept.
   // The group key doubles as the track half of the identity:
-  // it distinguishes no track object, a track with a missing
-  // id (by label), and any stated id, empty included,
-  // JSON-encoded so no id or label can forge a collision.
+  // it distinguishes no track object, a non-empty id, and a
+  // non-empty label; a track with neither shares the
+  // no-identity ordering group. JSON-encoded so no id or
+  // label can forge a collision.
   const describe = ({ f, mime }) => {
     const track = trackOf(f);
     const trackId = str(track?.id);
@@ -208,9 +237,11 @@ function shapeAudio(formats) {
       // 0 default track, 1 untracked, 2 other tracked.
       rank: isDefault ? 0 : track === null ? 1 : 2,
       groupKey:
-        trackId !== null
+        trackId
           ? JSON.stringify(['id', trackId])
-          : JSON.stringify(['label', track !== null, str(track?.displayName)]),
+          : str(track?.displayName)
+            ? JSON.stringify(['label', str(track.displayName)])
+            : JSON.stringify(['label', track !== null, null]),
     };
   };
   const byIdentity = new Map();
@@ -220,9 +251,7 @@ function shapeAudio(formats) {
     const entry = describe(wrapper);
     if (
       entry.itag == null ||
-      (entry.track !== null &&
-        entry.trackId === null &&
-        str(entry.track.displayName) === null)
+      (entry.track !== null && !entry.trackId && !str(entry.track.displayName))
     ) {
       kept.push(entry);
       continue;
@@ -422,11 +451,18 @@ function buildPayload(id, adaptiveSources) {
   };
   return {
     id,
-    // First stated title; only a non-string falls through.
-    title: first(
-      (d) => str(d.videoDetails?.title),
-      (v) => v !== null
-    ),
+    // First non-empty stated title. An empty title is still
+    // returned when no source states a non-empty one; it does
+    // not stop the fallback to a later source's title.
+    title:
+      first(
+        (d) => str(d.videoDetails?.title),
+        (v) => v !== null && v !== ''
+      ) ??
+      first(
+        (d) => str(d.videoDetails?.title),
+        (v) => v !== null
+      ),
     duration: first(
       (d) => numText(d.videoDetails?.lengthSeconds),
       (v) => v !== null
@@ -438,7 +474,10 @@ function buildPayload(id, adaptiveSources) {
   };
 }
 
-// The cacheable copy of a player response. Retained exactly:
+// The cacheable copy of a player response: the retained
+// counterpart of the fields the entry builders, shaping and
+// buildPayload read (see the note at videoEntry). Retained
+// exactly:
 // title/lengthSeconds, expiresInSeconds, and the usable
 // adaptiveFormats (FORMAT_FIELDS plus audioTrack
 // id/displayName/audioIsDefault per format) — enough for the

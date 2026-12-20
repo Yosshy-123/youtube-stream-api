@@ -67,7 +67,7 @@ test('buildPayload only takes adaptive formats from the sources', () => {
   assert.deepEqual(p.streams.video.map((v) => v.itag), [137]);
 });
 
-test('field types are enforced: integer strings coerce where they arrive, wrong types become null', () => {
+test('field types are enforced: numeric reading follows arriving type, wrong types become null', () => {
   const p = buildPayload('ABCDEFGHIJK', [
     {
       videoDetails: { title: 42, lengthSeconds: '635' },
@@ -81,8 +81,9 @@ test('field types are enforced: integer strings coerce where they arrive, wrong 
   ]);
   assert.equal(p.title, null);
   assert.equal(p.duration, 635);
-  // itag/width/height/fps/bitrate arrive as numbers; strings
-  // there are wrong types, not values to convert.
+  // Fields arriving as JSON numbers do not read string
+  // notation; duration above arrives as an integer string
+  // and is read. One rule per arriving type.
   assert.deepEqual(
     [p.streams.video[0].itag, p.streams.video[0].width, p.streams.video[0].height,
      p.streams.video[0].fps, p.streams.video[0].bitrate, p.streams.video[0].quality],
@@ -249,8 +250,9 @@ test('metadata falls back per field to later sources', () => {
   assert.equal(p.duration, 60);
   assert.equal(p.expiresInSeconds, 3600);
 
-  // An empty-string title is a stated title: it wins over the
-  // next source. Numeric zeroes are real values and are kept as 0;
+  // An empty-string title states no title for fallback: the
+  // next source's title wins. Numeric zeroes are real values
+  // and are kept as 0;
   // expiresInSeconds is the minimum stated, 0 included
   // (service.js fails an expired source before shaping).
   const zeroed = buildPayload('ABCDEFGHIJK', [
@@ -266,7 +268,7 @@ test('metadata falls back per field to later sources', () => {
     },
     wrap({ adaptiveFormats: [fmt({ itag: 248 })] }),
   ]);
-  assert.equal(zeroed.title, '');
+  assert.equal(zeroed.title, 'T');
   assert.equal(zeroed.duration, 0);
   assert.equal(zeroed.expiresInSeconds, 0);
   assert.equal(zeroed.streams.video.find((v) => v.itag === 137).size, 0);
@@ -297,14 +299,23 @@ test('container and codecs split from mimeType', () => {
   ] })]);
   assert.equal(empty.streams.video[0].codecs, '');
   assert.equal(empty.streams.audio[0].codecs, '');
-  // The first codecs parameter settles it, name case aside.
+  // An empty codecs value does not settle it, name case
+  // aside: the first non-empty readable value wins, and the
+  // empty value above is returned only when none follows.
   const first = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; CODECS=""; codecs="avc1"' })] }),
   ]);
-  assert.equal(first.streams.video[0].codecs, '');
+  assert.equal(first.streams.video[0].codecs, 'avc1');
+  // A ";" inside another parameter's quoted value cannot
+  // forge a codecs parameter; segments are judged whole.
+  const forged = buildPayload('ABCDEFGHIJK', [
+    wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; foo=";codecs=evil"; codecs=real' })] }),
+  ]);
+  assert.equal(forged.streams.video[0].codecs, 'real');
   // A quoted value is its contents as stated: a backslash is
-  // an ordinary character, not an escape, so an escaped quote
-  // ends the value and the trailing text excludes the format.
+  // an ordinary character, not an escape. An escaped quote
+  // makes the segment unreadable, so it states no codecs
+  // rather than a truncated value.
   const backslash = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs="a\\b"' })] }),
   ]);
@@ -312,7 +323,7 @@ test('container and codecs split from mimeType', () => {
   const escapedQuote = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs="a\\"b"' })] }),
   ]);
-  assert.equal(escapedQuote.streams.video.length, 0);
+  assert.equal(escapedQuote.streams.video[0].codecs, null);
 });
 
 test('malformed upstream shapes never throw and never leak wrong types', () => {
@@ -334,8 +345,9 @@ test('malformed upstream shapes never throw and never leak wrong types', () => {
   ]);
   assert.equal(p.title, 'Real');
   assert.equal(p.duration, 60);
-  // The string-itag copy states no itag and is kept without
-  // identity, behind the numbered copy by height.
+  // The string itag is not read (itag arrives as a number),
+  // so that copy has no identity and is kept beside the
+  // numbered copy rather than deduped into it.
   assert.deepEqual(p.streams.video.map((v) => v.itag), [137, null]);
   assert.equal(p.streams.video[1].height, null);
   assert.equal(p.streams.audio.length, 1);
@@ -456,7 +468,10 @@ test('titles are as stated, empty and whitespace-only included; a long title pas
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },
   });
   assert.equal(buildPayload('ABCDEFGHIJK', [src('   \n\t ', 100), src('Real', 100)]).title, '   \n\t ');
-  assert.equal(buildPayload('ABCDEFGHIJK', [src('', 100), src('Real', 100)]).title, '');
+  // Empty states no title for fallback; alone it is returned
+  // as stated, and whitespace-only still settles it.
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('', 100), src('Real', 100)]).title, 'Real');
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('', 100)]).title, '');
   assert.equal(buildPayload('ABCDEFGHIJK', [src('  ', 100)]).title, '  ');
   const long = 'x'.repeat(5_000);
   assert.equal(buildPayload('ABCDEFGHIJK', [src(long, 100), src('Real', 100)]).title, long);
@@ -542,18 +557,24 @@ test('usable formats: MIME subtype must be non-empty; long MIME parts pass throu
         fmt({ itag: 134, mimeType: `video/mp4; codecs="${'x'.repeat(257)}"` }),
         fmt({ itag: 132, mimeType: 'video/mp4' }), // no codecs: usable, codecs null
         fmt({ itag: 131, mimeType: 'video/*' }), // wildcard is not a subtype
-        fmt({ itag: 130, mimeType: 'video/mp4/extra' }), // subtype ends at the second slash
-        fmt({ itag: 129, mimeType: 'video/mp4 ' }), // trailing whitespace after the subtype
-        fmt({ itag: 128, mimeType: 'video/mp4 codecs=vp9' }), // not a parameter: outside the one grammar
-        fmt({ itag: 127, mimeType: 'video/mp4 garbage' }), // trailing garbage: outside the grammar
-        fmt({ itag: 126, mimeType: 'video/mp4; codecs=;' }), // a parameter with no value
-        fmt({ itag: 125, mimeType: 'video/mp4; codecs=vp9,opus' }), // a bare value is one token
+        fmt({ itag: 130, mimeType: 'video/mp4/extra' }), // trailing text is not read
+        fmt({ itag: 129, mimeType: 'video/mp4 ' }),
+        fmt({ itag: 128, mimeType: 'video/mp4 codecs=vp9' }), // no parameter separator: no codecs stated
+        fmt({ itag: 127, mimeType: 'video/mp4 garbage' }),
+        fmt({ itag: 126, mimeType: 'video/mp4; codecs=;' }), // unreadable codecs: null, format kept
+        fmt({ itag: 125, mimeType: 'video/mp4; codecs=vp9,opus' }), // a bare comma value is unreadable, not truncated
         audioFmt({ itag: 251, mimeType: 'audio/' }),
         audioFmt({ itag: 250, mimeType: 'audio/webm; codecs="opus"' }),
       ],
     }),
   ]);
-  assert.deepEqual(p.streams.video.map((v) => v.itag).sort((a, b) => a - b), [129, 132, 134, 135]);
+  assert.deepEqual(
+    p.streams.video.map((v) => v.itag).sort((a, b) => a - b),
+    [125, 126, 127, 128, 129, 130, 132, 134, 135]
+  );
+  assert.equal(p.streams.video.find((v) => v.itag === 125).codecs, null);
+  assert.equal(p.streams.video.find((v) => v.itag === 126).codecs, null);
+  assert.equal(p.streams.video.find((v) => v.itag === 128).codecs, null);
   assert.equal(p.streams.video.find((v) => v.itag === 132).codecs, null);
   assert.equal(p.streams.video.find((v) => v.itag === 134).codecs.length, 257);
   assert.deepEqual(p.streams.audio.map((a) => a.itag), [250]);
@@ -865,7 +886,7 @@ test('display labels are as stated, whitespace-only included', () => {
   assert.deepEqual(grouped.streams.audio.map((a) => a.track.label), ['   ', '   ', null]);
 });
 
-test('empty strings are as stated in every string field and identity', () => {
+test('empty strings are as stated in every string field, without identity', () => {
   const p = buildPayload('ABCDEFGHIJK', [
     wrap({
       adaptiveFormats: [
@@ -889,9 +910,8 @@ test('empty strings are as stated in every string field and identity', () => {
     }),
   ]);
   assert.equal(p.streams.video[0].quality, '');
-  // An empty id is a stated id, distinct from a missing id;
-  // id-less tracks are distinguished by label, empty included,
-  // so all three copies of itag 251 survive.
+  // Empty id and empty label claim no identity, so all three
+  // copies of itag 251 survive, returned as stated.
   assert.deepEqual(p.streams.audio.map((a) => a.url), [
     'https://x.example.com/empty-id',
     'https://x.example.com/no-id-empty-label',
@@ -932,7 +952,7 @@ test('fractional values are as stated in every numeric field, never rounded', ()
           fmt({
             itag: 137.5,
             width: 1920.5,
-            height: '1080.0', // a string where a number arrives: wrong type
+            height: '1080.0', // a decimal spelling is not an integer string
             fps: 29.97,
             bitrate: 4_000_000.5,
             contentLength: '1000.5',
@@ -947,8 +967,8 @@ test('fractional values are as stated in every numeric field, never rounded', ()
     [video.itag, video.width, video.height],
     [137.5, 1920.5, null]
   );
-  // Integer-string fields read integer strings only; a
-  // fractional spelling states nothing there.
+  // A fractional spelling is not an integer string and
+  // states nothing in any numeric field.
   assert.equal(p.streams.audio[0].sampleRate, null);
   assert.equal(video.fps, 29.97);
   assert.equal(p.duration, null);
@@ -956,8 +976,7 @@ test('fractional values are as stated in every numeric field, never rounded', ()
   assert.equal(video.size, null);
   assert.equal(p.streams.audio[0].bitrate, 140_000.5);
   assert.equal(p.expiresInSeconds, 3600.5);
-  // A decimal spelling is not an integer string, and a string
-  // itag is a wrong type.
+  // A decimal spelling is not an integer string in any field.
   const whole = buildPayload('ABCDEFGHIJK', [
     {
       videoDetails: { title: 'T', lengthSeconds: '60.0' },

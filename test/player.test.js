@@ -13,9 +13,8 @@ const zlib = require('node:zlib');
 const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const { createPlayerClient } = require('../src/player');
-const config = require('../src/config');
 const CLIENTS = require('../src/clients');
-const { listen, waitFor, raceTimeout } = require('../test-helpers/common');
+const { listen, waitFor, raceTimeout, testConfig } = require('../test-helpers/common');
 const { makeAgent } = require('../test-helpers/agent');
 
 // respond(options, cb, req) decides what the stubbed request does.
@@ -49,8 +48,8 @@ const makeClientRaw = (options = {}) =>
       agent: null,
       apiKey: 'KEY',
       timeoutMs: 1000,
-      maxInFlightDecodedBytes: config.maxInFlightDecodedBytes,
-      maxHeaderSizeBytes: config.maxHeaderSizeBytes,
+      maxInFlightDecodedBytes: testConfig.maxInFlightDecodedBytes,
+      maxHeaderSizeBytes: testConfig.maxHeaderSizeBytes,
       ...options,
     })
   );
@@ -75,7 +74,7 @@ test('200 JSON is parsed; only the visitor id rides along', async () => {
   assert.equal(resolutions, 1, 'the session resolver is called once, at fetch start');
   assert.equal(data.playabilityStatus.status, 'OK');
   assert.equal(seen.options.hostname, 'www.youtube.com');
-  assert.equal(seen.options.maxHeaderSize, config.maxHeaderSizeBytes);
+  assert.equal(seen.options.maxHeaderSize, testConfig.maxHeaderSizeBytes);
   assert.ok(seen.options.path.includes('/youtubei/v1/player?key=KEY'));
   assert.equal(seen.options.headers['X-Goog-Visitor-Id'], 'VISITOR');
   assert.equal(seen.options.headers['Accept-Encoding'], 'gzip');
@@ -204,7 +203,11 @@ test('total deadline cuts a trickling response; bodies over 8MiB are refused', a
   }, {}, 30_000);
   await assert.rejects(
     () => plain('ABCDEFGHIJK', CLIENTS.visionos, async () => null),
-    (e) => e.code === 502 && e.message === 'upstream response too large'
+    (e) =>
+      e.code === 502 &&
+      e.message === 'upstream response too large' &&
+      e.localResourceFailure === undefined,
+    'the per-fetch cap is a route failure, not a local-resource one'
   );
   const gzipped = makeClient(
     (options, cb) =>
@@ -629,7 +632,11 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   await new Promise((r) => setTimeout(r, 20));
   held[0].push(null); // first body completes inside the budget
   assert.equal((await first).playabilityStatus.status, 'OK');
-  await assert.rejects(second, (e) => e.code === 502 && e.message.includes('too large'));
+  await assert.rejects(
+    second,
+    (e) => e.code === 502 && e.message.includes('too large') && e.localResourceFailure === true,
+    'the budget failure is marked local (service.js neither caches nor tallies it)'
+  );
 
   // Released: a fresh fetch of the same size fits again.
   const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null);

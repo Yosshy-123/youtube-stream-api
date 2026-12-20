@@ -4,7 +4,7 @@
 
 const { createStreamService } = require('../src/service');
 const { createTtlCache } = require('../src/cache');
-const config = require('../src/config');
+const { testConfig } = require('./common');
 
 // The stated URL lifetime every stub answer carries unless a
 // test states its own: an ordinary hour, nothing load-bearing
@@ -81,7 +81,7 @@ const makeSession = () => {
 };
 
 // Wrap a fetchPlayer handler so every call is recorded as
-// { id, name, session, signal, priority } before the handler
+// { id, name, session, signal, priorityLane } before the handler
 // runs; the handler keeps the makeService stub signature.
 const recordingPlayer = (handler) => {
   const calls = [];
@@ -91,7 +91,7 @@ const recordingPlayer = (handler) => {
       name: client.context.clientName,
       session,
       signal: options?.signal,
-      priority: options?.priority,
+      priorityLane: options?.priorityLane,
     });
     return handler(id, client, session, options);
   };
@@ -108,31 +108,30 @@ const withDefaultSignal = (service) => ({
 });
 
 // Harness defaults: the failure windows and budgets and the
-// fetch-result cache budget come from config, but the
-// fetch-result cache span and entry cap are test-scale (60s,
-// 100 entries), and the retry backoff and cooldown are
-// zeroed; tests that exercise those pass their own values.
-// A fetch-result cache at test scale with the production
-// charge budget, for tests that only vary the span.
+// fetch-result cache budget are the fixed testConfig values
+// (common.js), but the fetch-result cache span and entry cap
+// are test-scale (60s, 100 entries), and the retry backoff
+// and cooldown are zeroed; tests that exercise those pass
+// their own values. A fetch-result cache at test scale with
+// the fixed charge budget, for tests that only vary the span.
 const makeCache = (ttlMs) =>
-  createTtlCache({ ttlMs, maxEntries: 100, maxCharge: config.cacheMaxCharge });
+  createTtlCache({ ttlMs, maxEntries: 100, maxCharge: testConfig.cacheMaxCharge });
 const makeService = (fetchPlayer, extra = {}) =>
   withDefaultSignal(createStreamService({
     // Like the production player client: the session resolver is
     // called when the fetch starts, and the stub receives the
     // resolved session and the production options object
-    // ({ signal, priority }) as its fourth argument.
+    // ({ signal, priorityLane }) as its fourth argument.
     fetchPlayer: async (id, client, resolveSession, options) =>
       fetchPlayer(id, client, await resolveSession(), options),
     cache: makeCache(60_000),
     session: makeSession(),
     retryDelaysMs: [0, 0], // no real backoff in tests
     refusalCooldownMs: 0,
-    failureCacheMs: config.failureCacheMs,
-    longFailureCacheMs: config.longFailureCacheMs,
-    failureCacheMaxEntries: config.failureCacheMaxEntries,
-    failureCacheMaxCharge: config.failureCacheMaxCharge,
-    generationMaxEntries: config.bodyCacheMaxEntries,
+    failureCacheMs: testConfig.failureCacheMs,
+    longFailureCacheMs: testConfig.longFailureCacheMs,
+    failureCacheMaxEntries: testConfig.failureCacheMaxEntries,
+    failureCacheMaxCharge: testConfig.failureCacheMaxCharge,
     ...extra,
   }));
 

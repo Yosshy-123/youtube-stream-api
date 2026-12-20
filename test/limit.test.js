@@ -13,8 +13,8 @@ const { limitConcurrency } = require('../src/limit');
 const liveSignal = new AbortController().signal;
 const makeLimited = (fn, max) => {
   const limited = limitConcurrency(fn, max);
-  return (args, { signal = liveSignal, priority = false } = {}) =>
-    limited(args, { signal, priority });
+  return (args, { signal = liveSignal, priorityLane = false } = {}) =>
+    limited(args, { signal, priorityLane });
 };
 
 test('never exceeds the cap, runs everything, preserves results', async () => {
@@ -108,7 +108,7 @@ test('many canceled queued jobs neither run nor block the job behind them', asyn
   assert.ok(outcomes.every((o) => o.status === 'rejected' && o.reason.name === 'AbortError'));
 });
 
-test('priority jobs run ahead of queued normal jobs, inside the same cap', async () => {
+test('priority-lane jobs run ahead of queued normal jobs, inside the same cap', async () => {
   const calls = [];
   let release;
   const gate = new Promise((r) => (release = r));
@@ -121,7 +121,7 @@ test('priority jobs run ahead of queued normal jobs, inside the same cap', async
     limited(['first']),
     limited(['normal-1']),
     limited(['normal-2']),
-    limited(['fallback'], { priority: true }),
+    limited(['fallback'], { priorityLane: true }),
   ];
   release();
   await Promise.all(jobs);
@@ -138,7 +138,7 @@ test('priority lane cannot starve normal jobs: four priority, then the oldest no
     return name;
   }, 1);
   const jobs = [limited(['first']), limited(['normal'])];
-  for (let i = 1; i <= 6; i++) jobs.push(limited([`priority-${i}`], { priority: true }));
+  for (let i = 1; i <= 6; i++) jobs.push(limited([`priority-${i}`], { priorityLane: true }));
   release();
   await Promise.all(jobs);
   assert.deepEqual(calls, [
@@ -205,4 +205,34 @@ test('draining canceled husks past the threshold compacts the lane without losin
   assert.ok(outcomes.every((o) => o.status === 'rejected' && o.reason.name === 'AbortError'));
   // The compacted lane still accepts and runs new work.
   assert.equal(await limited(['after']), 'after');
+});
+
+test('canceled husks in one lane do not block the other lane staying busy', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const limited = makeLimited(async (name) => {
+    calls.push(name);
+    if (name === 'first') await gate;
+    return name;
+  }, 1);
+  const first = limited(['first'], { priorityLane: true });
+  const controllers = [];
+  const canceled = [];
+  for (let i = 0; i < 1_100; i++) {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const job = limited([`canceled-${i}`], { signal: controller.signal });
+    job.catch(() => {});
+    canceled.push(job);
+  }
+  for (const controller of controllers) controller.abort();
+  const jobs = [first];
+  for (let i = 1; i <= 3; i++) jobs.push(limited([`priority-${i}`], { priorityLane: true }));
+  jobs.push(limited(['normal']));
+  release();
+  await Promise.all(jobs);
+  assert.deepEqual(calls, ['first', 'priority-1', 'priority-2', 'priority-3', 'normal']);
+  const outcomes = await Promise.allSettled(canceled);
+  assert.ok(outcomes.every((o) => o.status === 'rejected' && o.reason.name === 'AbortError'));
 });

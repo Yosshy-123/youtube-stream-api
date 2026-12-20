@@ -11,22 +11,25 @@
 //   integer code in 400..599 (isHttpError).
 // - upstreamStatusCode (403/429): player.js, marking an
 //   HTTP-level refusal whose outward answer stays 502.
+// - localResourceFailure: player.js, marking the in-flight
+//   decoded-budget failure. The outward answer stays 502,
+//   but service.js records no failure-cache entry for it and
+//   excludes it from the cooldown denominator: a local
+//   resource bound says nothing about the route.
 // - restricted ('age'/'region'): service.js playability
 //   classification.
 // - sessionUsed: service.js, for background replacement;
 //   stripped before the error is retained or surfaced.
-// - failedAt / fromFailureCache / failureCacheEntry:
-//   service.js failure-cache bookkeeping. A failure-cache
-//   hit is a fresh error carrying
-//   code/message/upstreamStatusCode/restricted copied from
-//   the stored one, never the stored object;
-//   failureCacheEntry is the stored entry it was copied
-//   from, carried for gone alignment at round end.
+// - failedAt / fromFailureCache: service.js failure-cache
+//   bookkeeping. A failure-cache hit is a fresh error
+//   carrying code/message/upstreamStatusCode/restricted
+//   copied from the stored one, never the stored object.
 // - cached: service.js, whether every answer came from
 //   cache; read by app.js for X-Cache.
-// Only isHttpError failures enter the failure cache: an
-// internal error without an outward status surfaces as
-// itself and is never replayed from the cache.
+// Only isHttpError failures enter the failure cache, and
+// localResourceFailure never does: an internal error without
+// an outward status surfaces as itself and is never replayed
+// from the cache.
 const httpError = (code, message, headers) =>
   Object.assign(new Error(message), { code, ...(headers ? { headers } : {}) });
 const isHttpError = (e) =>

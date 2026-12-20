@@ -759,7 +759,6 @@ test('both main routes 404 but IOS answers whole -> payload, complete set (kids)
   });
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.equal(result.payload.streams.video[0].itag, 137, 'IOS payload answers');
-  assert.equal(result.complete, true, 'whole track source + ANDROID_VR 404 is a complete set');
   assert.equal(called.filter((n) => n === 'IOS').length, 1);
   assert.ok(!called.includes('IOS_PRODUCER'));
 
@@ -771,7 +770,6 @@ test('both main routes 404 but IOS answers whole -> payload, complete set (kids)
   });
   const vrResult = await vrOnly.getStreams('ABCDEFGHIJK');
   assert.equal(vrResult.payload.streams.video[0].itag, 248);
-  assert.equal(vrResult.complete, true, 'whole ANDROID_VR + track side 404 is a complete set');
 
   // And a whole VISIONOS beside an ANDROID_VR 404 needs no IOS.
   const vosOnly = makeService(async (id, client) => {
@@ -779,7 +777,6 @@ test('both main routes 404 but IOS answers whole -> payload, complete set (kids)
     if (name === 'VISIONOS') return okBothData(name);
     return gone();
   });
-  assert.equal((await vosOnly.getStreams('ABCDEFGHIJK')).complete, true);
 });
 
 test('both main routes and IOS 404 -> gone is failure-cached, IOS tried once, IOS_PRODUCER never', async () => {
@@ -993,7 +990,6 @@ test('a restricted answer takes the gone failure window, and bounds a partial bo
     { failureCacheMs: 200, longFailureCacheMs: 5_000 }
   );
   const partial = await partialSvc.getStreams('ABCDEFGHIJK');
-  assert.equal(partial.complete, false);
   assert.ok(
     partial.bodyCacheUntilAt - Date.now() > 200 &&
       partial.bodyCacheUntilAt - Date.now() <= 5_000,

@@ -8,18 +8,17 @@ const http = require('node:http');
 const tls = require('node:tls');
 const { createAgent, parseProxyUrl } = require('../src/agent');
 const { mock } = test;
-const { sleep, listen, waitFor } = require('../test-helpers/common');
-const config = require('../src/config');
+const { sleep, listen, waitFor, testConfig } = require('../test-helpers/common');
 const { makeAgent, rawProxy, refusingProxy, connectOnce, stubTlsSocket } = require('../test-helpers/agent');
 
 test('no proxy -> plain keep-alive agent', () => {
   const agent = makeAgent(null);
   assert.equal(agent.keepAlive, true);
   // Sized as server.js sizes it: player concurrency plus the
-  // session pool, with two spare (16 at production values).
+  // session pool, with two spare (16 at the fixed values).
   assert.equal(
     agent.maxSockets,
-    config.upstreamConcurrency + config.sessionPoolSize + 2
+    testConfig.upstreamConcurrency + testConfig.sessionPoolSize + 2
   );
   // The injected size is the agent's bound, not a default
   // of its own.

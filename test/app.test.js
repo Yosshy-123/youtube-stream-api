@@ -74,7 +74,6 @@ test('body-cache storage: complete stored, partial without deadline not, bounds 
       calls++;
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-        complete: true,
         ...bodyCacheFields(),
       });
     })
@@ -108,7 +107,7 @@ test('body-cache storage: complete stored, partial without deadline not, bounds 
   const bounded = makeHandler(
     stubService(async (id) => {
       asked.push(id);
-      return serviceResult({ payload: { id }, complete: true, ...bodyCacheFields() });
+      return serviceResult({ payload: { id }, ...bodyCacheFields() });
     }),
     { bodyCacheMaxEntries: 1 }
   );
@@ -126,7 +125,7 @@ test('body-cache storage: complete stored, partial without deadline not, bounds 
   const fromCache = makeHandler(
     stubService(async () => {
       cachedCalls++;
-      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: true, complete: true, ...bodyCacheFields() });
+      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: true, ...bodyCacheFields() });
     })
   );
   const cachedFirst = stubRes();
@@ -141,7 +140,7 @@ test('body-cache storage: complete stored, partial without deadline not, bounds 
   const shortLived = makeHandler(
     stubService(async () => {
       shortCalls++;
-      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: false, complete: true, ...bodyCacheFields(250) });
+      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: false, ...bodyCacheFields(250) });
     })
   );
   await callHandler(shortLived);
@@ -156,7 +155,7 @@ test('body-cache storage: complete stored, partial without deadline not, bounds 
   const dead = makeHandler(
     stubService(async () => {
       deadCalls++;
-      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: false, complete: true, ...bodyCacheFields(0) });
+      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: false, ...bodyCacheFields(0) });
     })
   );
   await callHandler(dead);
@@ -202,7 +201,7 @@ test('client disconnect aborts the signal handed to the service', async () => {
   assert.equal(settled, 'settled');
 });
 
-test('Accept-Encoding: explicit beats star, last duplicate wins; a q with no numeric reading does not accept', async () => {
+test('Accept-Encoding: explicit beats star, last duplicate wins; a q outside the RFC qvalue form does not accept', async () => {
   const handle = makeHandler(bigPayloadService());
   const cases = [
     ['gzip;q=0, gzip', true], // last duplicate wins
@@ -211,22 +210,29 @@ test('Accept-Encoding: explicit beats star, last duplicate wins; a q with no num
     ['gzip; q = 0', false], // spaces around the parameter are read
     ['*;q=0, gzip;q=0.5', true], // explicit gzip beats the star refusal
     ['gzip;q=0, *', false], // ... and an explicit refusal beats the star
-    // A q that is not a number in 0..1 states no weight:
-    // that entry does not accept.
+    // A q outside the RFC qvalue form states no weight this
+    // reader accepts: that entry does not accept.
     ['gzip;q=abc', false],
     ['gzip;q=0, gzip;q=abc', false],
     ['gzip, gzip;q=abc', false],
     ['gzip;q', false],
     ['gzip;q=', false],
-    ['gzip;q=2', true], // a positive weight as stated, spelling aside
-    ['gzip;q=1.001', true],
-    ['gzip;q=0.0001', true],
-    ['gzip;q=.5', true],
+    ['gzip;q=2', false], // outside the qvalue form
+    ['gzip;q=1.001', false], // fraction after 1 must be zeros
+    ['gzip;q=0.0001', false], // at most three fraction digits
+    ['gzip;q=0.001', true],
+    ['gzip;q=0.000', false],
+    ['gzip;q=.5', false],
     ['gzip;q=-1', false],
     ['gzip;q=1.000', true],
     ['gzip;q=0.5;q=0', false], // repeated q: the last one decides
     ['gzip;q=0;q=abc', false],
     ['gzip;q=1.2.3', false],
+    ['gzip;q=0x1', false], // hex is not a decimal weight
+    ['gzip;q=1e-3', false], // exponent spelling likewise
+    ['gzip;q=+0.5', false],
+    ['gzip;q=1.', true], // the dot may carry no digits
+    ['gzip;q=0.', false],
     ['gzip;q=0;q=.', false],
     ['gzip;foo=bar', true], // non-q parameters are ignored
     // A quoted string is not judged: commas/semicolons inside
@@ -397,7 +403,6 @@ test('concurrent stored-body hits share one lazy gzip', async () => {
       stubService(async () =>
         serviceResult({
           payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-          complete: true,
           ...bodyCacheFields(),
         })
       )

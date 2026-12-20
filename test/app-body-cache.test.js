@@ -9,7 +9,7 @@ const zlib = require('node:zlib');
 const { httpError } = require('../src/errors');
 const { createStreamService } = require('../src/service');
 const { createTtlCache } = require('../src/cache');
-const { sleep, listen, waitFor } = require('../test-helpers/common');
+const { sleep, listen, waitFor, testConfig } = require('../test-helpers/common');
 const {
   stubRes,
   serviceResult,
@@ -21,18 +21,13 @@ const {
   callHandler,
 } = require('../test-helpers/app');
 const { refused, sessionOf, okBothData } = require('../test-helpers/service');
-const config = require('../src/config');
 
-test('partial payloads are body-cached only inside their window and token', async () => {
+test('partial payloads are body-cached only inside their window', async () => {
   let calls = 0;
-  let current = true;
-  const service = stubService(
-    async () => {
-      calls++;
-      return serviceResult({ ...bodyCacheFields(), bodyToken: 7 });
-    },
-    (token) => current && token === 7
-  );
+  const service = stubService(async () => {
+    calls++;
+    return serviceResult({ ...bodyCacheFields() });
+  });
   const handle = makeHandler(service);
   const first = stubRes();
   await callHandler(handle, { res: first });
@@ -41,13 +36,10 @@ test('partial payloads are body-cached only inside their window and token', asyn
   await callHandler(handle, { res: second });
   assert.equal(second.headers['X-Cache'], 'HIT');
   assert.equal(calls, 1, 'partial body serves inside its window');
-  // A landed session replacement invalidates the token: the stored
-  // partial body is dropped and the service is asked again.
-  current = false;
   const third = stubRes();
   await callHandler(handle, { res: third });
-  assert.equal(third.headers['X-Cache'], 'MISS');
-  assert.equal(calls, 2);
+  assert.equal(third.headers['X-Cache'], 'HIT');
+  assert.equal(calls, 1, 'the deadline alone bounds the stored partial body');
 
   // The partial window itself bounds the stored body.
   let shortCalls = 0;
@@ -57,7 +49,6 @@ test('partial payloads are body-cached only inside their window and token', asyn
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK' },
         ...bodyCacheFields(200),
-        bodyToken: 1,
       });
     })
   );
@@ -79,7 +70,6 @@ test('body-cache deadline is the service absolute moment: gzip time does not ext
         calls++;
         return serviceResult({
           payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-          complete: true,
           ...bodyCacheFields(300),
         });
       })
@@ -111,7 +101,6 @@ test('a gzip landing after its body expired does not evict a live body', async (
     const handle = makeHandler(
       stubService(async (id) => serviceResult({
         payload: { id, data },
-        complete: true,
         ...bodyCacheFields(spans[id]),
       })),
       { bodyCacheMaxCharge: 5_000 }
@@ -162,7 +151,6 @@ test('a failed lazy gzip answers plain and the next hit retries it', async () =>
       calls++;
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-        complete: true,
         ...bodyCacheFields(),
         roundSeq: calls,
       });
@@ -209,13 +197,12 @@ test('a failed lazy gzip answers plain and the next hit retries it', async () =>
   assert.equal(recovered.headers['Content-Encoding'], 'gzip');
 });
 
-test('integration: a complete set with a failed route leaves the body cache after the background replacement lands', async () => {
+test('integration: a complete set with a failed route stays body-cached until its deadline', async () => {
   // VISIONOS refuses (403) while IOS + ANDROID_VR answer whole: the set
-  // is complete and its body is cached. The background session
-  // replacement then lands and deletes the VISIONOS failure
-  // entry — the body token stops matching, so the next request
-  // re-runs the round instead of serving the body past the
-  // moment its failed source would be re-asked.
+  // is complete and its body is cached until the failure
+  // window's end. The background session replacement landing
+  // and deleting the VISIONOS failure entry does not drop
+  // the body early; the deadline is the bound.
   const fetches = [];
   let releaseReplacement;
   const replacementGate = new Promise((r) => (releaseReplacement = r));
@@ -228,7 +215,7 @@ test('integration: a complete set with a failed route leaves the body cache afte
       if (name === 'VISIONOS') return refused();
       return okBothData(name);
     },
-    cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxCharge: config.cacheMaxCharge }),
+    cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxCharge: testConfig.cacheMaxCharge }),
     session: {
       get: async () => sessionOf('v1'),
       refresh: async () => {
@@ -239,11 +226,10 @@ test('integration: a complete set with a failed route leaves the body cache afte
     },
     retryDelaysMs: [0, 0],
     refusalCooldownMs: 0,
-    failureCacheMs: config.failureCacheMs,
-    longFailureCacheMs: config.longFailureCacheMs,
-    failureCacheMaxEntries: config.failureCacheMaxEntries,
-    failureCacheMaxCharge: config.failureCacheMaxCharge,
-    bodyCacheMaxEntries: config.bodyCacheMaxEntries,
+    failureCacheMs: testConfig.failureCacheMs,
+    longFailureCacheMs: testConfig.longFailureCacheMs,
+    failureCacheMaxEntries: testConfig.failureCacheMaxEntries,
+    failureCacheMaxCharge: testConfig.failureCacheMaxCharge,
   });
   const handle = makeHandler(service);
   const first = stubRes();
@@ -261,8 +247,8 @@ test('integration: a complete set with a failed route leaves the body cache afte
   const second = stubRes();
   await callHandler(handle, { res: second });
   assert.equal(second.code, 200);
-  assert.equal(second.headers['X-Cache'], 'MISS', 'complete body with a failed route is dropped');
-  assert.ok(fetches.length > fetchesBefore, 'the round re-ran');
+  assert.equal(second.headers['X-Cache'], 'HIT', 'body stands until its deadline');
+  assert.equal(fetches.length, fetchesBefore, 'the round did not re-run');
   assert.equal(second.body.toString(), first.body.toString());
 });
 
@@ -365,7 +351,6 @@ test('body cache counted-size budget evicts oldest bodies under the count cap', 
     calls++;
     return serviceResult({
       payload: { id, data: 'x'.repeat(2_000) },
-      complete: true,
       ...bodyCacheFields(),
     });
   });
@@ -406,7 +391,6 @@ test('a gzip form over the whole counted-size budget drops the form, not other b
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return serviceResult({
         payload: { id, data: id === 'BBBBBBBBBBB' ? 'x'.repeat(100) : data },
-        complete: true,
         ...bodyCacheFields(),
       });
     }),
@@ -453,7 +437,6 @@ test('a body larger than the whole counted-size budget is served but not stored'
     calls++;
     return serviceResult({
       payload: { id, data: 'x'.repeat(10_000) },
-      complete: true,
       ...bodyCacheFields(),
     });
   });
@@ -492,7 +475,6 @@ test('storing a body sweeps expired bodies instead of evicting live ones', async
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return serviceResult({
         payload: { id, data: 'x'.repeat(100) },
-        complete: true,
         ...bodyCacheFields(spans[id]),
       });
     }),
@@ -525,7 +507,6 @@ test('a gzip recharge sweeps expired bodies instead of evicting live ones', asyn
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return serviceResult({
         payload: { id, data: 'x'.repeat(2_000) },
-        complete: true,
         ...bodyCacheFields(spans[id]),
       });
     }),
@@ -559,7 +540,6 @@ test('a failed adopted gzip clears the stored promise so the next hit retries', 
       calls++;
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-        complete: true,
         ...bodyCacheFields(),
       });
     })

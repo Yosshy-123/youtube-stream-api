@@ -2,7 +2,7 @@
 // Shared harness for the app tests.
 
 const { createHandler } = require('../src/app');
-const config = require('../src/config');
+const { testConfig } = require('./common');
 
 // A minimal response stub: it records the status, headers
 // and body the handler sends. Its on() records nothing, so
@@ -31,29 +31,27 @@ function stubRes() {
   };
 }
 
-// Handler with the production body-cache bounds from config,
-// as server.js passes them; a test exercising a bound
-// overrides just that bound.
+// Handler with the fixed body-cache bounds (common.js's
+// testConfig), as server.js passes the production ones; a
+// test exercising a bound overrides just that bound.
 const makeHandler = (service, bounds = {}) =>
   createHandler(service, {
-    bodyCacheMaxEntries: config.bodyCacheMaxEntries,
-    bodyCacheMaxCharge: config.bodyCacheMaxCharge,
+    bodyCacheMaxEntries: testConfig.bodyCacheMaxEntries,
+    bodyCacheMaxCharge: testConfig.bodyCacheMaxCharge,
     ...bounds,
   });
 
 // One service result in the complete shape service.js
 // returns: every field present, a fresh round sequence per
 // call (as each real round carries its own), no body-cache
-// deadline and no body token unless the test states them.
+// deadline unless the test states one.
 // A stated roundSeq in fields is kept as stated.
 let nextStubRoundSeq = 0;
 const serviceResult = (fields = {}) => ({
   payload: { id: 'ABCDEFGHIJK', streams: { video: [], audio: [] } },
   cached: false,
-  complete: false,
   bodyCacheUntilAt: null,
   roundSeq: ++nextStubRoundSeq,
-  bodyToken: null,
   ...fields,
 });
 
@@ -65,17 +63,11 @@ const bodyCacheFields = (spanMs = 60_000) => ({
   bodyCacheUntilAt: Date.now() + spanMs,
 });
 
-// A service stub in the complete shape app.js consumes. The
-// body token is current by default, as a token the real
-// service just issued is; a test exercising invalidation
-// states its own judgment.
-const stubService = (getStreams, isBodyCacheCurrent = () => true) => ({
-  getStreams,
-  isBodyCacheCurrent,
-});
+// A service stub in the shape app.js consumes.
+const stubService = (getStreams) => ({ getStreams });
 
 const payloadService = stubService(async () =>
-  serviceResult({ complete: true, ...bodyCacheFields() })
+  serviceResult({ ...bodyCacheFields() })
 );
 
 // A payload large enough to gzip, and a service returning it

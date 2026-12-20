@@ -298,4 +298,6 @@ function createAgent(proxyUrl, maxSockets) {
   return agent;
 }
 
+// parseProxyUrl is exported for its unit tests; production
+// reaches it only through createAgent.
 module.exports = { createAgent, parseProxyUrl };

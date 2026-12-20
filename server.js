@@ -77,7 +77,6 @@ const service = createStreamService({
   longFailureCacheMs: config.longFailureCacheMs,
   failureCacheMaxEntries: config.failureCacheMaxEntries,
   failureCacheMaxCharge: config.failureCacheMaxCharge,
-  generationMaxEntries: config.bodyCacheMaxEntries,
 });
 
 const handler = createHandler(service, {

@@ -210,7 +210,7 @@ test('disconnect tombstone: reconnect waits out the grace, then fetches fresh', 
   assert.equal(fetches, 4, 'exactly one fresh round after the grace');
 });
 
-test('fallbacks and retries are marked priority for the concurrency limiter', async () => {
+test('fallbacks and retries take the limiter priority lane', async () => {
   const fallback = recordingPlayer(async (id, client) => {
     const name = client.context.clientName;
     if (name === 'VISIONOS') return refused();
@@ -218,9 +218,9 @@ test('fallbacks and retries are marked priority for the concurrency limiter', as
   });
   await makeService(fallback.fetchPlayer).getStreams('ABCDEFGHIJK');
   assert.deepEqual(
-    Object.fromEntries(fallback.calls.map((c) => [c.name, c.priority])),
+    Object.fromEntries(fallback.calls.map((c) => [c.name, c.priorityLane])),
     { VISIONOS: false, ANDROID_VR: false, IOS: true },
-    'main routes normal, IOS fallback priority'
+    'main routes normal lane, IOS fallback priority lane'
   );
 
   const retry = recordingPlayer(async (id, client, session) => {
@@ -230,8 +230,8 @@ test('fallbacks and retries are marked priority for the concurrency limiter', as
   await makeService(retry.fetchPlayer).getStreams('ABCDEFGHIJK');
   const retryCalls = retry.calls.filter((c) => c.session?.visitorId === 'v2');
   assert.ok(
-    retryCalls.length > 0 && retryCalls.every((c) => c.priority === true),
-    `retry attempts are priority: ${JSON.stringify(retry.calls)}`
+    retryCalls.length > 0 && retryCalls.every((c) => c.priorityLane === true),
+    `retry attempts are priority-lane: ${JSON.stringify(retry.calls)}`
   );
 
   const producer = recordingPlayer(async (id, client) => {
@@ -241,7 +241,7 @@ test('fallbacks and retries are marked priority for the concurrency limiter', as
   });
   await makeService(producer.fetchPlayer).getStreams('ABCDEFGHIJK');
   assert.equal(
-    producer.calls.find((c) => c.name === 'IOS_PRODUCER').priority,
+    producer.calls.find((c) => c.name === 'IOS_PRODUCER').priorityLane,
     true
   );
 });
@@ -315,7 +315,6 @@ test('a cache-only success does not clear the refusal cooldown', async () => {
   // exempt), the retry finds no better session, and the payload
   // is the cached IOS copy alone: no fresh success anywhere.
   const result = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(result.complete, false);
   assert.equal(state.iosFetches, iosFetchesBefore, 'IOS answered from cache');
   // The window stands: a probe round spends no session-replacement
   // retry inside it.
@@ -437,4 +436,56 @@ test('a refusal-dominated round that disconnects still arms the cooldown', async
   const before = foregroundRefreshes;
   await assert.rejects(svc.getStreams('ZZZZZZZZZZZ'), { code: 403 });
   assert.equal(foregroundRefreshes, before, 'cooldown from the disconnected round suppresses retries');
+});
+
+test('a fresh adaptive success in a round that then aborts clears the cooldown', async () => {
+  // Arm the window, then disconnect a round whose VISIONOS
+  // fetch already succeeded fresh while ANDROID_VR hangs: the
+  // clearing judgment runs on the abort path too. An expired
+  // success in the same shape clears nothing.
+  const run = async (expiresInSeconds) => {
+    let visionosDone = false;
+    const session = sessionStub({
+      refreshVisitorId: (old, options) => (options?.background ? null : 'v2'),
+    });
+    const svc = makeService(
+      async (id, client, session, options) => {
+        const name = client.context.clientName;
+        if (id === 'ABCDEFGHIJK') return refused(); // arms the cooldown
+        if (id === 'LMNOPQRSTUV') {
+          if (name === 'VISIONOS') {
+            visionosDone = true;
+            return okBothData(name, expiresInSeconds);
+          }
+          await new Promise((_, reject) => {
+            options.signal.addEventListener(
+              'abort',
+              () => reject(Object.assign(new Error('x'), { name: 'AbortError' })),
+              { once: true }
+            );
+          });
+        }
+        // The probe video: only a session-replacement retry rescues it.
+        if (name === 'IOS' || name === 'IOS_PRODUCER') return refused();
+        return session?.visitorId === 'v2' ? okBothData(name) : refused();
+      },
+      { session, refusalCooldownMs: 60_000, failureCacheMs: 10_000, longFailureCacheMs: 10_000 }
+    );
+    await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
+    const controller = new AbortController();
+    const round = svc.getStreams('LMNOPQRSTUV', { signal: controller.signal });
+    round.catch(() => {});
+    await waitFor(() => visionosDone, 'the fresh VISIONOS success to land');
+    if (expiresInSeconds < 1) await sleep(90); // let that success expire
+    controller.abort();
+    await assert.rejects(round, (e) => e.name === 'AbortError');
+    return svc.getStreams('MNOPQRSTUVW');
+  };
+  const { payload } = await run(3600);
+  assert.equal(payload.streams.video[0].itag, 137, 'cooldown cleared: the probe retry ran');
+  await assert.rejects(
+    () => run(0.05),
+    (e) => e.code === 403,
+    'an expired success does not clear the cooldown'
+  );
 });

@@ -98,11 +98,9 @@ module.exports = {
   // or LRU eviction can end it early.
   failureCacheMs: 15_000,
   // Long failure window (design choice): restricted answers,
-  // and — when both main routes answer 404 — the main routes' and
-  // IOS's failure entries, expiries aligned to the latest of
-  // them. IOS_PRODUCER's entry is excluded. Alignment can
-  // extend an entry past this span from its own failure moment;
-  // LRU eviction can still drop one early.
+  // and — when both main routes answer 404 — the adaptive
+  // routes that answered 404. IOS_PRODUCER's entry is
+  // excluded. LRU eviction can still drop one early.
   longFailureCacheMs: 60_000,
   // Session pool (design choice). Both slots can carry the same
   // visitor id; a flag on that id then poisons both.
@@ -111,8 +109,7 @@ module.exports = {
   // pool does not expire at once. An expired session keeps being
   // served during background re-mint, and if that fails.
   sessionMaxAgeMs: 6 * 3_600_000,
-  // Backoff between session-replacement retries; service.js adds
-  // jitter. Design choice.
+  // Backoff between session-replacement retries. Design choice.
   retryDelaysMs: [250, 750],
   // Refusal cooldown (service.js): pauses session-replacement retry
   // amplification after a refusal-dominated round. Design choice.

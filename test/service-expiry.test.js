@@ -60,7 +60,6 @@ test('a round queued in the limiter resolves its session at job start, not at qu
     longFailureCacheMs: 60_000,
     failureCacheMaxEntries: 1_000,
     failureCacheMaxCharge: 8 * 1024 * 1024,
-    generationMaxEntries: 1_000,
   }));
   const roundA = svc.getStreams('ABCDEFGHIJK');
   await waitFor(() => seen.length === 1, 'round A first job to start');
@@ -170,7 +169,8 @@ test('the response cache keeps only the cacheable player response', async () => 
       stored.push(value);
       return inner.set(key, value, options);
     },
-    delete: (key) => inner.delete(key),
+    delete: (key, storedAt) => inner.delete(key, storedAt),
+    liveStoredAt: (key) => inner.liveStoredAt(key),
   };
   const svc = makeService(
     async (id, client) => {
@@ -223,14 +223,12 @@ test('a source expired by payload time is dropped from the merge, with no replac
     'only the live ANDROID_VR source is merged'
   );
   assert.equal(result.payload.expiresInSeconds, 3_600, 'expiry judged on live sources');
-  assert.equal(result.complete, false, 'a dropped source cannot make the set complete');
   assert.equal(result.bodyCacheUntilAt, null, 'partial set with a dropped source is not body-cached');
   assert.equal(cache.getEntry('visionos:ABCDEFGHIJK'), undefined, 'dead cache entry deleted');
   // The drop leaves no record: the next request re-fetches
   // the dropped source at once and completes the set.
   const second = await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(called, ['ANDROID_VR', 'VISIONOS']);
-  assert.equal(second.complete, true);
 });
 
 test('every answered source expired by payload time fails 502, and the next request re-fetches', async () => {
@@ -251,7 +249,6 @@ test('every answered source expired by payload time fails 502, and the next requ
   // sources fresh, with no window to wait out.
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(called.sort(), ['ANDROID_VR', 'VISIONOS']);
-  assert.equal(result.complete, true);
 });
 
 test('an expired IOS source is dropped without firing IOS_PRODUCER', async () => {

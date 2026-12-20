@@ -7,11 +7,12 @@
 // The shared disposition in every cache: expired entries sweep at
 // insertion (gated by the earliest stored expiry, so a full
 // cache of live entries is not re-scanned per insert); an
-// entry charged over the whole budget is not stored and
-// evicts no live entry, not even a standing entry for its
-// own key; otherwise coldest live entries go until both
-// bounds hold. Nothing sweeps on a timer. set() still
-// reports an unstored entry's would-be expiry.
+// entry already expired at insertion, or charged over the
+// whole budget, is not stored and evicts no live entry, not
+// even a standing entry for its own key; otherwise coldest
+// live entries go until both bounds hold. Nothing sweeps on
+// a timer. set() still reports an unstored entry's would-be
+// expiry.
 //
 // A per-entry TTL can only shorten the cache-wide TTL. Bounds
 // and per-entry values are the caller's validated numbers.
@@ -86,7 +87,8 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
         : undefined;
     },
     // Reports the would-be expiry even when the entry is not
-    // retained (over the whole budget, above).
+    // retained (already expired, or over the whole budget,
+    // above).
     set(key, value, { ttlMs: entryTtlMs, storedAt }) {
       const effectiveTtlMs = Math.min(ttlMs, entryTtlMs);
       const now = Date.now();
@@ -99,12 +101,20 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
           }
         }
       }
+      // Already expired at insertion (the body cache's
+      // disposition): not stored, and no live entry is evicted
+      // for it.
+      if (storedAt + effectiveTtlMs <= now) {
+        return { expiresAt: storedAt + effectiveTtlMs };
+      }
       // A late-landing older round (its coalescing tombstone
       // evicted under a disconnect flood) must not overwrite a
-      // newer standing entry; like an over-budget entry, it is
-      // not stored and its would-be expiry is reported.
+      // newer standing entry; an equal store time does not
+      // replace either (the body cache's disposition). Like an
+      // over-budget entry, it is not stored and its would-be
+      // expiry is reported.
       const standing = entries.get(key);
-      if (standing && standing.storedAt > storedAt) {
+      if (standing && standing.storedAt >= storedAt) {
         return { expiresAt: storedAt + effectiveTtlMs };
       }
       const charge = entryCharge(key, value);
@@ -122,10 +132,22 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
       }
       return { expiresAt: storedAt + effectiveTtlMs };
     },
-    delete(key) {
+    // With a store time stated, only that exact entry goes: a
+    // late-landing round dropping its own expired source must
+    // not delete a newer standing entry for the key.
+    delete(key, storedAt) {
+      if (storedAt !== undefined && entries.get(key)?.storedAt !== storedAt) return;
       remove(key);
+    },
+    // The live standing entry's store time, without refreshing
+    // recency (service.js's failure insertion judges against
+    // it). An expired entry reads as absent and is left for
+    // the next sweep or lookup to remove.
+    liveStoredAt(key) {
+      const hit = entries.get(key);
+      return hit && Date.now() - hit.storedAt < hit.ttlMs ? hit.storedAt : undefined;
     },
   };
 }
 
-module.exports = { createTtlCache, estimateCharge, entryCharge };
+module.exports = { createTtlCache, entryCharge };
