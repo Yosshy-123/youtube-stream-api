@@ -182,9 +182,9 @@ limit.
 
 | Scenario | Result |
 |---|---|
-| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **200.1 ms** (range 181.3–233.2 ms) |
-| Cached: the same video requested 10 times | median **0.5 ms** |
-| Burst: 10 previously unfetched videos requested simultaneously | all complete in **892.4 ms** |
+| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **193.8 ms** (range 181.1–443.0 ms) |
+| Cached: the same video requested 10 times | median **1.7 ms** |
+| Burst: 10 previously unfetched videos requested simultaneously | all complete in **893.9 ms** |
 
 These are measurements from one environment, not a guarantee and not a
 reproducible benchmark suite: the hardware, Node.js patch version, network
