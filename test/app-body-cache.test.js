@@ -9,7 +9,7 @@ const zlib = require('node:zlib');
 const { httpError } = require('../src/errors');
 const { createStreamService } = require('../src/service');
 const { createTtlCache } = require('../src/cache');
-const { sleep, listen, waitFor } = require('../test-helpers/common');
+const { sleep, listen, waitFor, testConfig } = require('../test-helpers/common');
 const {
   stubRes,
   serviceResult,
@@ -22,16 +22,12 @@ const {
 } = require('../test-helpers/app');
 const { refused, sessionOf, okBothData } = require('../test-helpers/service');
 
-test('partial payloads are body-cached only inside their window and token', async () => {
+test('partial payloads are body-cached only inside their window', async () => {
   let calls = 0;
-  let current = true;
-  const service = stubService(
-    async () => {
-      calls++;
-      return serviceResult({ ...bodyCacheFields(), partialToken: 7 });
-    },
-    (token) => current && token === 7
-  );
+  const service = stubService(async () => {
+    calls++;
+    return serviceResult({ ...bodyCacheFields() });
+  });
   const handle = makeHandler(service);
   const first = stubRes();
   await callHandler(handle, { res: first });
@@ -40,13 +36,10 @@ test('partial payloads are body-cached only inside their window and token', asyn
   await callHandler(handle, { res: second });
   assert.equal(second.headers['X-Cache'], 'HIT');
   assert.equal(calls, 1, 'partial body serves inside its window');
-  // A landed session replacement invalidates the token: the stored
-  // partial body is dropped and the service is asked again.
-  current = false;
   const third = stubRes();
   await callHandler(handle, { res: third });
-  assert.equal(third.headers['X-Cache'], 'MISS');
-  assert.equal(calls, 2);
+  assert.equal(third.headers['X-Cache'], 'HIT');
+  assert.equal(calls, 1, 'the deadline alone bounds the stored partial body');
 
   // The partial window itself bounds the stored body.
   let shortCalls = 0;
@@ -56,7 +49,6 @@ test('partial payloads are body-cached only inside their window and token', asyn
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK' },
         ...bodyCacheFields(200),
-        partialToken: 1,
       });
     })
   );
@@ -78,7 +70,6 @@ test('body-cache deadline is the service absolute moment: gzip time does not ext
         calls++;
         return serviceResult({
           payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-          complete: true,
           ...bodyCacheFields(300),
         });
       })
@@ -110,10 +101,9 @@ test('a gzip landing after its body expired does not evict a live body', async (
     const handle = makeHandler(
       stubService(async (id) => serviceResult({
         payload: { id, data },
-        complete: true,
         ...bodyCacheFields(spans[id]),
       })),
-      { bodyCacheMaxBytes: 5_000 }
+      { bodyCacheMaxCharge: 5_000 }
     );
     const live = await callHandler(handle, { url: '/api/stream?id=CCCCCCCCCCC' });
     assert.equal(live.headers['X-Cache'], 'MISS');
@@ -156,18 +146,16 @@ test('real HTTP HEAD gets 405 headers and no body', async (t) => {
 test('a failed lazy gzip answers plain and the next hit retries it', async () => {
   let calls = 0;
   let gzipCalls = 0;
-  const handle = makeHandler({
-    getStreams: async () => {
+  const handle = makeHandler(
+    stubService(async () => {
       calls++;
-      return {
+      return serviceResult({
         payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-        cached: false,
-        complete: true,
-        bodyCacheUntilAt: Date.now() + 60_000,
+        ...bodyCacheFields(),
         roundSeq: calls,
-      };
-    },
-  });
+      });
+    })
+  );
   const originalGzip = zlib.gzip;
   zlib.gzip = (buf, options, cb) => {
     gzipCalls++;
@@ -209,12 +197,12 @@ test('a failed lazy gzip answers plain and the next hit retries it', async () =>
   assert.equal(recovered.headers['Content-Encoding'], 'gzip');
 });
 
-test('integration: a complete set stays body-cached after the background replacement lands', async () => {
+test('integration: a complete set with a failed route stays body-cached until its deadline', async () => {
   // VISIONOS refuses (403) while IOS + ANDROID_VR answer whole: the set
-  // is complete and its body is cached. The background session
-  // replacement then lands and deletes the VISIONOS failure
-  // entry — but a complete body is not dropped for that, so the
-  // next request is a body-cache HIT and nothing is re-fetched.
+  // is complete and its body is cached until the failure
+  // window's end. The background session replacement landing
+  // and deleting the VISIONOS failure entry does not drop
+  // the body early; the deadline is the bound.
   const fetches = [];
   let releaseReplacement;
   const replacementGate = new Promise((r) => (releaseReplacement = r));
@@ -227,7 +215,7 @@ test('integration: a complete set stays body-cached after the background replace
       if (name === 'VISIONOS') return refused();
       return okBothData(name);
     },
-    cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1024 * 1024 }),
+    cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxCharge: testConfig.cacheMaxCharge }),
     session: {
       get: async () => sessionOf('v1'),
       refresh: async () => {
@@ -238,8 +226,10 @@ test('integration: a complete set stays body-cached after the background replace
     },
     retryDelaysMs: [0, 0],
     refusalCooldownMs: 0,
-    failureCacheMs: 15_000,
-    goneCacheMs: 60_000,
+    failureCacheMs: testConfig.failureCacheMs,
+    longFailureCacheMs: testConfig.longFailureCacheMs,
+    failureCacheMaxEntries: testConfig.failureCacheMaxEntries,
+    failureCacheMaxCharge: testConfig.failureCacheMaxCharge,
   });
   const handle = makeHandler(service);
   const first = stubRes();
@@ -257,8 +247,8 @@ test('integration: a complete set stays body-cached after the background replace
   const second = stubRes();
   await callHandler(handle, { res: second });
   assert.equal(second.code, 200);
-  assert.equal(second.headers['X-Cache'], 'HIT', 'complete body survives the replacement');
-  assert.equal(fetches.length, fetchesBefore, 'no route was re-fetched');
+  assert.equal(second.headers['X-Cache'], 'HIT', 'body stands until its deadline');
+  assert.equal(fetches.length, fetchesBefore, 'the round did not re-run');
   assert.equal(second.body.toString(), first.body.toString());
 });
 
@@ -310,7 +300,8 @@ test('a GET carrying an unread body closes the connection after the response', a
   // therefore carries Connection: close and the socket is not
   // kept alive — on the success path and on errors alike. A
   // body is declared by any Transfer-Encoding header at all,
-  // or by a Content-Length that reads as a positive number.
+  // or by a Content-Length that is not absent, empty or all
+  // zeros. No spelling is read as a number.
   const closing = [
     { 'content-length': '5' },
     { 'content-length': '005' },
@@ -321,6 +312,8 @@ test('a GET carrying an unread body closes the connection after the response', a
     { 'content-length': '0x5' },
     { 'content-length': ['5'] },
     { 'content-length': '9'.repeat(30) },
+    { 'content-length': '-5' },
+    { 'content-length': 'abc' },
     { 'transfer-encoding': 'chunked' },
     { 'transfer-encoding': 'identity' },
     { 'transfer-encoding': '' },
@@ -352,18 +345,17 @@ test('a GET carrying an unread body closes the connection after the response', a
   assert.equal(errRes.shouldKeepAlive, false);
 });
 
-test('body cache byte budget evicts oldest bodies under the count cap', async () => {
+test('body cache counted-size budget evicts oldest bodies under the count cap', async () => {
   let calls = 0;
   const service = stubService(async (id) => {
     calls++;
     return serviceResult({
       payload: { id, data: 'x'.repeat(2_000) },
-      complete: true,
       ...bodyCacheFields(),
     });
   });
-  // Each body charges its actual length (~2KB); the budget fits two, not three.
-  const handle = makeHandler(service, { bodyCacheMaxBytes: 5_000 });
+  // Each body charges entryCharge(id, [plain]) (~2.3K counted units); the budget fits two, not three.
+  const handle = makeHandler(service, { bodyCacheMaxCharge: 5_000 });
   const get = async (id) => {
     const res = stubRes();
     await callHandler(handle, { url: `/api/stream?id=${id}`, res });
@@ -376,20 +368,79 @@ test('body cache byte budget evicts oldest bodies under the count cap', async ()
   assert.equal(calls, 3);
   assert.equal(await get('BBBBBBBBBBB'), 'HIT');
   assert.equal(await get('CCCCCCCCCCC'), 'HIT');
-  assert.equal(await get('AAAAAAAAAAA'), 'MISS', 'the oldest body was evicted by the byte budget');
+  assert.equal(await get('AAAAAAAAAAA'), 'MISS', 'the oldest body was evicted by the counted-size budget');
 });
 
-test('a body larger than the whole byte budget is served but not stored', async () => {
+test('a gzip form over the whole counted-size budget drops the form, not other bodies, and is not retried', async () => {
+  // The budget holds both plain bodies, and the target's
+  // plain body alone, but not the target's plain plus
+  // gzipped forms together (deterministic pseudo-random
+  // data, so the gzipped form stays large). The lazy gzip
+  // must drop its own form and keep the plain body —
+  // enforcing the budget instead would evict the bystander
+  // body and then the target itself.
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let state = 123_456_789;
+  const data = Array.from({ length: 2_000 }, () => {
+    state = (Math.imul(state, 1_103_515_245) + 12_345) | 0;
+    return alphabet[(state >>> 16) % alphabet.length];
+  }).join('');
+  const calls = new Map();
+  const handle = makeHandler(
+    stubService(async (id) => {
+      calls.set(id, (calls.get(id) ?? 0) + 1);
+      return serviceResult({
+        payload: { id, data: id === 'BBBBBBBBBBB' ? 'x'.repeat(100) : data },
+        ...bodyCacheFields(),
+      });
+    }),
+    { bodyCacheMaxCharge: 3_000 }
+  );
+  const ask = (id, headers) => callHandler(handle, { url: `/api/stream?id=${id}`, headers });
+  assert.equal((await ask('BBBBBBBBBBB')).headers['X-Cache'], 'MISS');
+  assert.equal((await ask('AAAAAAAAAAA')).headers['X-Cache'], 'MISS');
+  // The gzip hit serves the gzipped body in hand, but the
+  // stored form is dropped for the budget.
+  const gzipped = await ask('AAAAAAAAAAA', { 'accept-encoding': 'gzip' });
+  assert.equal(gzipped.headers['X-Cache'], 'HIT');
+  assert.equal(gzipped.headers['Content-Encoding'], 'gzip');
+  const bystander = await ask('BBBBBBBBBBB');
+  assert.equal(bystander.headers['X-Cache'], 'HIT', 'the bystander body was not evicted');
+  const plain = await ask('AAAAAAAAAAA');
+  assert.equal(plain.headers['X-Cache'], 'HIT', 'the plain body was retained');
+  assert.equal(calls.get('AAAAAAAAAAA'), 1);
+  assert.equal(calls.get('BBBBBBBBBBB'), 1);
+  // The entry remembers the gzipped form does not fit, so a
+  // later gzip hit serves the plain body instead of
+  // re-compressing only to drop the form again.
+  const again = await ask('AAAAAAAAAAA', { 'accept-encoding': 'gzip' });
+  assert.equal(again.headers['X-Cache'], 'HIT');
+  assert.equal(again.headers['Content-Encoding'], undefined, 'no recompression on a later gzip hit');
+  assert.equal(JSON.parse(again.body.toString()).id, 'AAAAAAAAAAA');
+  assert.equal(calls.get('AAAAAAAAAAA'), 1);
+  // Same when the compression was adopted at store time
+  // rather than made lazily on a hit: the first gzip caller
+  // gets the gzipped body in hand, later gzip hits plain.
+  const adopted = await ask('CCCCCCCCCCC', { 'accept-encoding': 'gzip' });
+  assert.equal(adopted.headers['X-Cache'], 'MISS');
+  assert.equal(adopted.headers['Content-Encoding'], 'gzip');
+  const adoptedAgain = await ask('CCCCCCCCCCC', { 'accept-encoding': 'gzip' });
+  assert.equal(adoptedAgain.headers['X-Cache'], 'HIT');
+  assert.equal(adoptedAgain.headers['Content-Encoding'], undefined, 'adopted form is not re-compressed either');
+  assert.equal(JSON.parse(adoptedAgain.body.toString()).id, 'CCCCCCCCCCC');
+  assert.equal(calls.get('CCCCCCCCCCC'), 1);
+});
+
+test('a body larger than the whole counted-size budget is served but not stored', async () => {
   let calls = 0;
   const service = stubService(async (id) => {
     calls++;
     return serviceResult({
       payload: { id, data: 'x'.repeat(10_000) },
-      complete: true,
       ...bodyCacheFields(),
     });
   });
-  const handle = makeHandler(service, { bodyCacheMaxBytes: 5_000 });
+  const handle = makeHandler(service, { bodyCacheMaxCharge: 5_000 });
   for (let i = 0; i < 2; i++) {
     const res = stubRes();
     await callHandler(handle, { url: '/api/stream?id=AAAAAAAAAAA', res });
@@ -412,9 +463,9 @@ test('a long Accept-Encoding is parsed; an over-long query is 400', async () => 
   assert.equal(resLong.code, 400, 'the query is not the plain id form');
 });
 
-test('storing a body prunes expired bodies instead of evicting live ones', async () => {
-  // The byte budget fits two bodies. C (long deadline) and A
-  // (short) are stored; after A expires, storing B must prune
+test('storing a body sweeps expired bodies instead of evicting live ones', async () => {
+  // The counted-size budget fits two bodies. C (long deadline) and A
+  // (short) are stored; after A expires, storing B must sweep
   // A -- if it merely evicted oldest-first for budget, C would
   // go instead and its next request would miss.
   const calls = new Map();
@@ -424,31 +475,30 @@ test('storing a body prunes expired bodies instead of evicting live ones', async
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return serviceResult({
         payload: { id, data: 'x'.repeat(100) },
-        complete: true,
         ...bodyCacheFields(spans[id]),
       });
     }),
-    { bodyCacheMaxBytes: 300 }
+    { bodyCacheMaxCharge: 800 }
   );
   const ask = (id) => callHandler(handle, { url: `/api/stream?id=${id}` });
   await ask('CCCCCCCCCCC');
   await ask('AAAAAAAAAAA');
   await sleep(60); // A's deadline passes; nobody asks for A
-  await ask('BBBBBBBBBBB'); // the store prunes A
+  await ask('BBBBBBBBBBB'); // the store sweeps A
   const cAgain = await ask('CCCCCCCCCCC');
-  assert.equal(cAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the prune');
+  assert.equal(cAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the sweep');
   assert.equal(calls.get('CCCCCCCCCCC'), 1);
   const aAgain = await ask('AAAAAAAAAAA');
-  assert.equal(aAgain.headers['X-Cache'], 'MISS', 'the expired body was pruned');
+  assert.equal(aAgain.headers['X-Cache'], 'MISS', 'the expired body was swept');
   assert.equal(calls.get('AAAAAAAAAAA'), 2);
 });
 
-test('a gzip recharge prunes expired bodies instead of evicting live ones', async () => {
-  // The byte budget fits three plain bodies but not a fourth
+test('a gzip recharge sweeps expired bodies instead of evicting live ones', async () => {
+  // The counted-size budget fits three plain bodies but not a fourth
   // charge for a gzipped form. A (live, oldest), B (short
   // deadline) and C (live) are stored plain; after B expires,
   // a gzip hit on C recharges the budget. The expired B must
-  // be pruned for that charge -- evicting oldest-first without
+  // be swept for that charge -- evicting oldest-first without
   // pruning would drop the live A instead.
   const calls = new Map();
   const spans = { AAAAAAAAAAA: 60_000, BBBBBBBBBBB: 30, CCCCCCCCCCC: 60_000 };
@@ -457,11 +507,10 @@ test('a gzip recharge prunes expired bodies instead of evicting live ones', asyn
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return serviceResult({
         payload: { id, data: 'x'.repeat(2_000) },
-        complete: true,
         ...bodyCacheFields(spans[id]),
       });
     }),
-    { bodyCacheMaxBytes: 6_100 }
+    { bodyCacheMaxCharge: 6_900 }
   );
   const ask = (id, headers) => callHandler(handle, { url: `/api/stream?id=${id}`, headers });
   await ask('AAAAAAAAAAA');
@@ -475,7 +524,7 @@ test('a gzip recharge prunes expired bodies instead of evicting live ones', asyn
   assert.equal(aAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the recharge');
   assert.equal(calls.get('AAAAAAAAAAA'), 1);
   const bAgain = await ask('BBBBBBBBBBB');
-  assert.equal(bAgain.headers['X-Cache'], 'MISS', 'the expired body was pruned');
+  assert.equal(bAgain.headers['X-Cache'], 'MISS', 'the expired body was swept');
   assert.equal(calls.get('BBBBBBBBBBB'), 2);
 });
 
@@ -491,7 +540,6 @@ test('a failed adopted gzip clears the stored promise so the next hit retries', 
       calls++;
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(5_000) },
-        complete: true,
         ...bodyCacheFields(),
       });
     })

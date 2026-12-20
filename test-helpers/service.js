@@ -4,6 +4,7 @@
 
 const { createStreamService } = require('../src/service');
 const { createTtlCache } = require('../src/cache');
+const { testConfig } = require('./common');
 
 // The stated URL lifetime every stub answer carries unless a
 // test states its own: an ordinary hour, nothing load-bearing
@@ -22,7 +23,7 @@ const audioFormat = () => ({
   bitrate: 140_000, audioSampleRate: '48000',
   audioTrack: { id: 'en.4', displayName: 'English original', audioIsDefault: true },
 });
-const okAnswer = (adaptiveFormats, expiresInSeconds = 3600) => ({
+const okAnswer = (adaptiveFormats, expiresInSeconds = '3600') => ({
   playabilityStatus: { status: 'OK' },
   videoDetails: { title: 'T', lengthSeconds: '60' },
   streamingData: { expiresInSeconds, adaptiveFormats },
@@ -59,13 +60,16 @@ const sessionOf = (visitorId, generation) => {
 // or the old session itself when that returns null — a
 // refresh that landed nowhere). onRefresh runs first, so a
 // counting test can derive the next visitor id from its count.
+// Both callbacks receive the refresh options, so a test can
+// tell a foreground retry replacement from a background one
+// (options.background) and throttle either separately.
 const sessionStub = ({ refreshVisitorId = () => 'v2', onRefresh } = {}) => {
   let generation = 1;
   return {
     get: async () => sessionOf('v1', 1),
-    refresh: async (old) => {
-      if (onRefresh) onRefresh(old);
-      const visitorId = refreshVisitorId(old);
+    refresh: async (old, options) => {
+      if (onRefresh) onRefresh(old, options);
+      const visitorId = refreshVisitorId(old, options);
       if (visitorId === null) return old;
       return { visitorId, generation: ++generation };
     },
@@ -77,7 +81,7 @@ const makeSession = () => {
 };
 
 // Wrap a fetchPlayer handler so every call is recorded as
-// { id, name, session, signal, priority } before the handler
+// { id, name, session, signal, priorityLane } before the handler
 // runs; the handler keeps the makeService stub signature.
 const recordingPlayer = (handler) => {
   const calls = [];
@@ -87,7 +91,7 @@ const recordingPlayer = (handler) => {
       name: client.context.clientName,
       session,
       signal: options?.signal,
-      priority: options?.priority,
+      priorityLane: options?.priorityLane,
     });
     return handler(id, client, session, options);
   };
@@ -103,25 +107,31 @@ const withDefaultSignal = (service) => ({
     service.getStreams(id, { signal }),
 });
 
-// Harness defaults: the failure windows match production
-// (15s/60s), but the source cache span is 60s
-// (production: the 2h cache TTL) with 100 entries (production:
-// 1,000), and the retry backoff and cooldown are zeroed; tests
-// that exercise those pass their own values.
+// Harness defaults: the failure windows and budgets and the
+// fetch-result cache budget are the fixed testConfig values
+// (common.js), but the fetch-result cache span and entry cap
+// are test-scale (60s, 100 entries), and the retry backoff
+// and cooldown are zeroed; tests that exercise those pass
+// their own values. A fetch-result cache at test scale with
+// the fixed charge budget, for tests that only vary the span.
+const makeCache = (ttlMs) =>
+  createTtlCache({ ttlMs, maxEntries: 100, maxCharge: testConfig.cacheMaxCharge });
 const makeService = (fetchPlayer, extra = {}) =>
   withDefaultSignal(createStreamService({
     // Like the production player client: the session resolver is
     // called when the fetch starts, and the stub receives the
     // resolved session and the production options object
-    // ({ signal, priority }) as its fourth argument.
+    // ({ signal, priorityLane }) as its fourth argument.
     fetchPlayer: async (id, client, resolveSession, options) =>
       fetchPlayer(id, client, await resolveSession(), options),
-    cache: createTtlCache({ ttlMs: 60_000, maxEntries: 100, maxBytes: 192 * 1_024 * 1_024 }),
+    cache: makeCache(60_000),
     session: makeSession(),
     retryDelaysMs: [0, 0], // no real backoff in tests
     refusalCooldownMs: 0,
-    failureCacheMs: 15_000,
-    goneCacheMs: 60_000,
+    failureCacheMs: testConfig.failureCacheMs,
+    longFailureCacheMs: testConfig.longFailureCacheMs,
+    failureCacheMaxEntries: testConfig.failureCacheMaxEntries,
+    failureCacheMaxCharge: testConfig.failureCacheMaxCharge,
     ...extra,
   }));
 
@@ -148,5 +158,6 @@ module.exports = {
   sessionStub,
   recordingPlayer,
   makeService,
+  makeCache,
   withDefaultSignal,
 };

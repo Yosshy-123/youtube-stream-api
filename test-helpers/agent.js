@@ -5,7 +5,24 @@
 const http = require('node:http');
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
-const { listen, realSetTimeout, realClearTimeout } = require('./common');
+const { listen, testConfig } = require('./common');
+const { createAgent } = require('../src/agent');
+
+// The harness bound below runs on the real timers, captured
+// before any test mocks setTimeout.
+const realSetTimeout = setTimeout;
+const realClearTimeout = clearTimeout;
+
+// Bound as server.js binds it: the socket pool is sized from
+// the player concurrency cap and the session pool, with two
+// spare, stated once here instead of at every call site (the
+// fixed testConfig values, common.js). A test exercising the
+// bound itself states its own size.
+const makeAgent = (proxyUrl, maxSockets) =>
+  createAgent(
+    proxyUrl,
+    maxSockets ?? testConfig.upstreamConcurrency + testConfig.sessionPoolSize + 2
+  );
 
 function rawProxy(t, respond) {
   const state = { connections: 0, requests: 0 };
@@ -95,4 +112,4 @@ const stubTlsSocket = () => {
   return socket;
 };
 
-module.exports = { rawProxy, refusingProxy, connectOnce, stubTlsSocket };
+module.exports = { makeAgent, rawProxy, refusingProxy, connectOnce, stubTlsSocket };

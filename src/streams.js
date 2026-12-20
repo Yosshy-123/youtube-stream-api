@@ -6,29 +6,49 @@
 
 const { isWellFormedHostname } = require('./hostname');
 
-// Numeric parsing: a finite JSON number is taken as stated,
-// fraction and sign included. A string is read with Number()
-// (contentLength and friends arrive as strings), except an
-// empty or whitespace-only string, which states no number
-// rather than 0; a non-finite result is null. Anything else
-// is null. expiresInSeconds uses the same reading
-// (expiresInSecondsOf), so service.js can tell an expired
-// fetch (a stated value under its floor) from an invalid
-// statement (null there, NaN from that helper).
-const num = (v) => {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v !== 'string' || v.trim() === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+// Numeric parsing follows the arriving type, one rule per
+// arrival form: a finite JSON number is already a value and
+// is taken as stated, fraction and sign included (num). A
+// string is notation, read only where the field arrives as
+// an integer string -- size, sampleRate, duration and
+// expiresInSeconds -- and only in the integer spelling
+// stated there (numText). No other notation is interpreted,
+// and a non-finite result is null. expiresInSeconds uses
+// numText (expiresInSecondsOf), so service.js can tell an
+// expired fetch (a stated value under its floor) from an
+// invalid statement (null there, NaN from that helper).
+const INTEGER_TEXT_RE = /^-?\d+$/;
+const num = (v) =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+const numText = (v) => {
+  const n = num(v);
+  if (n !== null) return n;
+  if (typeof v !== 'string' || !INTEGER_TEXT_RE.test(v)) return null;
+  const parsed = Number(v);
+  return Number.isFinite(parsed) ? parsed : null;
 };
 
-// String fields as stated, whitespace-only included; a
-// non-string or empty string is missing (null).
-const str = (v) => (typeof v === 'string' && v !== '' ? v : null);
+// String fields as stated, empty and whitespace-only
+// included; only a non-string is missing (null).
+const str = (v) => (typeof v === 'string' ? v : null);
 
-const MIME_SUBTYPE_RE = /^[^/;\s]+\/([^/;\s]+)/;
-const CODECS_PARAM_RE = /;\s*codecs\s*=\s*(?:"([^"]*)"|([^;\s]+))/i;
-const MIME_KIND_RE = /^(video|audio)\/[^/;\s]+/i;
+// Only the parts this API returns are judged: the kind, the
+// subtype token immediately after it, and the codecs
+// parameter. Other parameters and any other trailing text
+// are not read, so a malformed unrelated parameter does not
+// drop a format whose kind, container and codecs are stated.
+// The subtype token excludes "*", so a wildcard is not a
+// subtype. Parameters are judged whole, segment by segment
+// (split on ";" outside double quotes, no escaping), so a
+// ";" inside another parameter's quoted value cannot forge
+// a codecs parameter, and an unreadable segment -- a bare
+// value with a comma, an unterminated quote -- states no
+// codecs rather than a truncated one.
+const MIME_TOKEN = "[!#$%&'+.^_`|~0-9A-Za-z-]+";
+const MIME_HEAD_RE = new RegExp(`^(video|audio)/(${MIME_TOKEN})`, 'i');
+const MIME_PARAM_RE = new RegExp(
+  `^[ \t]*(${MIME_TOKEN})[ \t]*=[ \t]*(?:(${MIME_TOKEN})|"([^"]*)")[ \t]*$`
+);
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 
@@ -38,43 +58,63 @@ const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 // an allowlist would be an invented restriction. There is no
 // format-count cap either: the response byte cap (player.js)
 // bounds what one source can state.
-// A stated lifetime below this is an expired (failed) fetch
-// in service.js, like a non-positive one (design choice).
-const MIN_EXPIRES_IN_SECONDS = 1;
-
-// Only called with an accepted MIME type, so no guards of its
-// own. The container is lower-cased; codecs is as stated. The
-// first codecs parameter the pattern can read wins — a quoted
-// value may be empty, an unquoted one cannot — and an empty
-// value is null, like missing. A whitespace-only value is as
-// stated.
+// Null when the kind/subtype head is absent. The container
+// is lower-cased. codecs is the first readable non-empty
+// codecs parameter's value as stated; an empty readable
+// value does not settle it (empty states nothing, as with
+// title and track identity) and is returned only when no
+// non-empty readable codecs parameter is present. With no
+// readable codecs parameter at all, codecs is null.
 function parseMime(mimeType) {
-  const container = mimeType.match(MIME_SUBTYPE_RE)[1].toLowerCase();
-  const c = mimeType.match(CODECS_PARAM_RE);
-  const codecs = c ? (c[1] ?? c[2]) : null;
-  return { container, codecs: str(codecs) };
+  const m = mimeType.match(MIME_HEAD_RE);
+  if (!m) return null;
+  let codecs = null;
+  let segment = '';
+  let quoted = false;
+  const rest = mimeType.slice(m[0].length);
+  const segments = [];
+  for (const ch of rest) {
+    if (ch === '"') quoted = !quoted;
+    if (ch === ';' && !quoted) {
+      segments.push(segment);
+      segment = '';
+    } else {
+      segment += ch;
+    }
+  }
+  segments.push(segment);
+  for (const part of segments.slice(1)) {
+    const param = part.match(MIME_PARAM_RE);
+    if (!param || param[1].toLowerCase() !== 'codecs') continue;
+    const value = param[2] ?? param[3];
+    if (value !== '') {
+      codecs = value;
+      break;
+    }
+    codecs ??= '';
+  }
+  return {
+    kind: m[1].toLowerCase(),
+    mime: { container: m[2].toLowerCase(), codecs },
+  };
 }
 
-const trackOf = (f) =>
-  f.audioTrack && typeof f.audioTrack === 'object' && !Array.isArray(f.audioTrack)
-    ? f.audioTrack
-    : null;
-
-// A track id as stated; a finite numeric id is stringified so
-// it keeps its identity (and the string type) instead of
-// merging with every other id-less track. Anything else
-// non-string, and the empty string, is a missing id.
-const trackIdOf = (track) => {
-  const id = track?.id;
-  if (typeof id === 'number' && Number.isFinite(id)) return String(id);
-  return str(id);
-};
+// One shape judgment: a record is a non-null, non-array
+// object; anything else is missing.
+const recordOf = (v) =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
+const trackOf = (f) => recordOf(f.audioTrack);
 
 // Every entry field is always present; unprovided is null,
 // never a missing key, and never drops the format. Only an
 // unusable URL or MIME type drops it (classifyFormat). Entry
 // builders reuse the sort keys already computed, so no numeric
-// field is parsed twice.
+// field is parsed twice. The upstream fields read here, in
+// shapeVideo/shapeAudio and in buildPayload are the ones
+// FORMAT_FIELDS/TRACK_FIELDS and cacheablePlayerResponse
+// below retain: a field read on a fresh answer but not
+// retained there would silently read as missing on a cached
+// answer, so the two lists change together.
 function videoEntry({ f, mime, itag, height, fps, bitrate }) {
   return {
     itag,
@@ -84,7 +124,7 @@ function videoEntry({ f, mime, itag, height, fps, bitrate }) {
     height,
     fps,
     bitrate,
-    size: num(f.contentLength),
+    size: numText(f.contentLength),
     url: f.url,
   };
 }
@@ -94,8 +134,8 @@ function audioEntry({ f, mime, itag, bitrateValue, track, trackId }) {
     itag,
     ...mime,
     bitrate: bitrateValue,
-    sampleRate: num(f.audioSampleRate),
-    size: num(f.contentLength),
+    sampleRate: numText(f.audioSampleRate),
+    size: numText(f.contentLength),
     track: track
       ? {
           id: trackId,
@@ -110,11 +150,12 @@ function audioEntry({ f, mime, itag, bitrateValue, track, trackId }) {
 
 // DRC copy: dropped only when the plain copy of the same
 // identity is present (shapeAudio); a DRC-only identity is
-// kept. Only the plain spelling counts: a query parameter
-// named exactly "xtags" with a colon-separated segment exactly
-// "drc=1". The fragment is not query, and "xtags=" inside
-// another parameter's value is part of that value, so
-// parameters are judged whole, not searched for.
+// kept. A query parameter named exactly "xtags" whose value,
+// percent-decoded once and split on ":", has a segment exactly
+// "drc=1" (the spelling upstream states). The fragment is not
+// query, and "xtags=" inside another parameter's value is part
+// of that value, so parameters are judged whole, not searched
+// for. An undecodable value is not DRC.
 function isDrc(url) {
   const hash = url.indexOf('#');
   const beforeFragment = hash === -1 ? url : url.slice(0, hash);
@@ -123,7 +164,13 @@ function isDrc(url) {
   for (const parameter of beforeFragment.slice(question + 1).split('&')) {
     const eq = parameter.indexOf('=');
     if (eq === -1 || parameter.slice(0, eq) !== 'xtags') continue;
-    if (parameter.slice(eq + 1).split(':').includes('drc=1')) return true;
+    let value;
+    try {
+      value = decodeURIComponent(parameter.slice(eq + 1));
+    } catch {
+      continue;
+    }
+    if (value.split(':').includes('drc=1')) return true;
   }
   return false;
 }
@@ -153,9 +200,13 @@ function shapeVideo(formats) {
   return kept.map(videoEntry);
 }
 
-// Audio identity is (itag, track): with an id, the id alone;
-// id-less, the label as stated, so distinct id-less tracks do
-// not merge; untracked is its own identity. Order: default
+// Audio identity is (itag, track): with a non-empty id, the
+// id alone; otherwise with a non-empty label, the label as
+// stated, so distinct tracks do not merge on an empty string;
+// with neither, no identity is claimed and the entry is
+// always kept, as is an entry without an itag; untracked is
+// its own identity. Empty id/label values are still returned
+// as stated. Order: default
 // track first (bitrate desc, so audio[0] is its best entry
 // when one exists), then untracked entries such as surround
 // (bitrate desc), then other tracks grouped by their best
@@ -166,12 +217,13 @@ function shapeAudio(formats) {
   // One representative per identity, first-seen order; a plain
   // copy always wins over DRC. Without an itag, always kept.
   // The group key doubles as the track half of the identity:
-  // it distinguishes no track object, a track with a missing
-  // id (by label), and id "null", JSON-encoded so no id or
+  // it distinguishes no track object, a non-empty id, and a
+  // non-empty label; a track with neither shares the
+  // no-identity ordering group. JSON-encoded so no id or
   // label can forge a collision.
   const describe = ({ f, mime }) => {
     const track = trackOf(f);
-    const trackId = trackIdOf(track);
+    const trackId = str(track?.id);
     const bitrateValue = num(f.bitrate);
     const isDefault = track?.audioIsDefault === true;
     return {
@@ -185,9 +237,11 @@ function shapeAudio(formats) {
       // 0 default track, 1 untracked, 2 other tracked.
       rank: isDefault ? 0 : track === null ? 1 : 2,
       groupKey:
-        trackId !== null
+        trackId
           ? JSON.stringify(['id', trackId])
-          : JSON.stringify(['label', track !== null, str(track?.displayName)]),
+          : str(track?.displayName)
+            ? JSON.stringify(['label', str(track.displayName)])
+            : JSON.stringify(['label', track !== null, null]),
     };
   };
   const byIdentity = new Map();
@@ -195,7 +249,10 @@ function shapeAudio(formats) {
   for (const wrapper of formats) {
     const f = wrapper.f;
     const entry = describe(wrapper);
-    if (entry.itag == null) {
+    if (
+      entry.itag == null ||
+      (entry.track !== null && !entry.trackId && !str(entry.track.displayName))
+    ) {
       kept.push(entry);
       continue;
     }
@@ -269,9 +326,10 @@ const isNonPublicHost = (hostname) => {
   // parser brackets IPv6 and normalizes IPv4, so these two
   // shapes are every literal.
   if (host.startsWith('[') || IPV4_RE.test(host)) return true;
-  // Judge without trailing dots, or "localhost." walks past
-  // every suffix rule.
-  host = host.replace(/\.+$/, '');
+  // Judge without one trailing dot, or "localhost." walks
+  // past every suffix rule. More dots fail the hostname
+  // judgment in isUsableUrl.
+  host = host.replace(/\.$/, '');
   // Dotting makes the bare suffix and a subdomain one test.
   const dotted = `.${host}`;
   return NON_PUBLIC_SUFFIXES.some((suffix) => dotted.endsWith(`.${suffix}`));
@@ -279,9 +337,13 @@ const isNonPublicHost = (hostname) => {
 
 const isUsableUrl = (url) => {
   if (typeof url !== 'string') return false;
-  if (/[\x00-\x20\x7f\\]/.test(url)) return false;
+  // Raw control, space or backslash characters matter only
+  // in the authority, where parser stripping or delimiter
+  // reading changes the destination; in the path/query/
+  // fragment they do not, and are accepted as stated.
   const authority = url.match(HTTPS_AUTHORITY_RE)?.[1];
   if (!authority || authority.includes('@')) return false;
+  if (/[\x00-\x20\x7f]/.test(authority)) return false;
   let parsed;
   try {
     parsed = new URL(url);
@@ -299,7 +361,7 @@ const isUsableUrl = (url) => {
   }
   // Well-formed and dotted (hostname.js): a single label could
   // be expanded by search domains into an internal name.
-  return isWellFormedHostname(parsed.hostname, { requireDot: true });
+  return isWellFormedHostname(parsed.hostname, { requireDot: true, allowUnderscore: false });
 };
 
 // Classify once per format object, memoized: URL validation is
@@ -316,9 +378,7 @@ const classifyFormat = (f) => {
   }
   let result = null;
   if (isUsableUrl(f?.url) && typeof f.mimeType === 'string') {
-    // A non-empty subtype is required.
-    const kind = f.mimeType.match(MIME_KIND_RE)?.[1].toLowerCase();
-    if (kind) result = { kind, mime: parseMime(f.mimeType) };
+    result = parseMime(f.mimeType);
   }
   if (memoizable) classificationMemo.set(f, result);
   return result;
@@ -327,7 +387,7 @@ const classifyFormat = (f) => {
 const isUsableFormat = (f) => classifyFormat(f) !== null;
 
 const adaptiveFormats = (data) =>
-  Array.isArray(data?.streamingData?.adaptiveFormats)
+  Array.isArray(data.streamingData?.adaptiveFormats)
     ? data.streamingData.adaptiveFormats
     : [];
 
@@ -360,7 +420,7 @@ const hasVideoAndAudio = (data) => {
 // else is NaN (invalid statement, failed fetch) — never
 // collapsed into a usable or merely-expired value.
 const expiresInSecondsOf = (data) => {
-  const v = num(data?.streamingData?.expiresInSeconds);
+  const v = numText(data.streamingData?.expiresInSeconds);
   return v === null ? NaN : v;
 };
 
@@ -391,13 +451,20 @@ function buildPayload(id, adaptiveSources) {
   };
   return {
     id,
-    // First stated title; empty/non-string falls through.
-    title: first(
-      (d) => str(d.videoDetails?.title),
-      (v) => v !== null
-    ),
+    // First non-empty stated title. An empty title is still
+    // returned when no source states a non-empty one; it does
+    // not stop the fallback to a later source's title.
+    title:
+      first(
+        (d) => str(d.videoDetails?.title),
+        (v) => v !== null && v !== ''
+      ) ??
+      first(
+        (d) => str(d.videoDetails?.title),
+        (v) => v !== null
+      ),
     duration: first(
-      (d) => num(d.videoDetails?.lengthSeconds),
+      (d) => numText(d.videoDetails?.lengthSeconds),
       (v) => v !== null
     ),
     // Shortest-lived source bounds the merged set. Every source
@@ -407,14 +474,20 @@ function buildPayload(id, adaptiveSources) {
   };
 }
 
-// The cacheable copy of a player response. Retained exactly:
-// title/lengthSeconds, expiresInSeconds, and adaptiveFormats
-// (FORMAT_FIELDS plus audioTrack id/displayName/audioIsDefault
-// per format) — enough for the checks that run on a cached
-// answer, not every judgment the original supported. Fields
-// are kept as stated, except a nested object in a scalar slot
-// (already read as missing) is not retained. An unusable
-// entry reduces to {}.
+// The cacheable copy of a player response: the retained
+// counterpart of the fields the entry builders, shaping and
+// buildPayload read (see the note at videoEntry). Retained
+// exactly:
+// title/lengthSeconds, expiresInSeconds, and the usable
+// adaptiveFormats (FORMAT_FIELDS plus audioTrack
+// id/displayName/audioIsDefault per format) — enough for the
+// checks that run on a cached answer, not every judgment the
+// original supported. Unusable formats are dropped, not
+// retained: every check and shaping step on a cached answer
+// ignores them, so keeping them would only retain objects
+// the response byte cap does not bound by count. Fields are
+// kept as stated, except a nested object in a scalar slot
+// (already read as missing) is not retained.
 const FORMAT_FIELDS = [
   'itag', 'qualityLabel', 'mimeType', 'width', 'height', 'fps',
   'bitrate', 'contentLength', 'audioSampleRate', 'url',
@@ -429,7 +502,7 @@ const copyScalarFields = (out, source, fields) => {
   return out;
 };
 const cacheableFormat = (f) => {
-  if (!f || typeof f !== 'object' || Array.isArray(f)) return {};
+  if (!recordOf(f)) return {};
   const out = copyScalarFields({}, f, FORMAT_FIELDS);
   const track = trackOf(f);
   if (track) out.audioTrack = copyScalarFields({}, track, TRACK_FIELDS);
@@ -437,17 +510,13 @@ const cacheableFormat = (f) => {
 };
 
 function cacheablePlayerResponse(data) {
-  const details =
-    data?.videoDetails && typeof data.videoDetails === 'object' && !Array.isArray(data.videoDetails)
-      ? data.videoDetails
-      : null;
-  const streaming =
-    data?.streamingData && typeof data.streamingData === 'object' && !Array.isArray(data.streamingData)
-      ? data.streamingData
-      : null;
+  const details = recordOf(data.videoDetails);
+  const streaming = recordOf(data.streamingData);
   const out = {
     videoDetails: details ? copyScalarFields({}, details, ['title', 'lengthSeconds']) : {},
-    streamingData: { adaptiveFormats: adaptiveFormats(data).map(cacheableFormat) },
+    streamingData: {
+      adaptiveFormats: adaptiveFormats(data).filter(isUsableFormat).map(cacheableFormat),
+    },
   };
   if (streaming) copyScalarFields(out.streamingData, streaming, ['expiresInSeconds']);
   return out;
@@ -460,5 +529,4 @@ module.exports = {
   streamGroups,
   expiresInSecondsOf,
   cacheablePlayerResponse,
-  MIN_EXPIRES_IN_SECONDS,
 };

@@ -1,277 +1,318 @@
-# アーキテクチャ
+# Architecture
 
-取得の仕組みと、ボット判定への対策、キャッシュの詳細をまとめます。利用側から見える契約は[APIリファレンス](api.md)、内部の状態・上限・期限の数値は[状態と上限](state-and-limits.md)を参照してください。
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/architecture.md)
 
-処理の流れは、本文キャッシュの判定、同じ動画への合流、主経路の並列取得、拒否時のリトライ・予備経路への交代・片グループ補完・最終予備、期限切れ経路の除外、形式の統合と整形、本文キャッシュへの保存、gzip圧縮の順です。本文キャッシュに命中した場合はラウンドとセッション解決を丸ごと迂回します。統合の優先順はVISIONOS、IOS、ANDROID_VR、IOS_PRODUCERで、タイトルと長さはその順で最初の有効値を取り、`expiresInSeconds` は有効だった経路の最小値を取ります。
+This document covers how fetching works, the countermeasures against bot detection, and the details of the caches. For the contract visible to callers, see the [API reference](api.md); for the numbers for internal state, limits, and expiries, see [State and limits](state-and-limits.md).
 
-## 用語
+A request is processed in this order:
 
-- **ラウンド**: 同じ動画への同時リクエストが共有する1回の取得。
-- **拒否**: 上流が取得を拒んだ回答。具体的には、年齢制限・地域制限と判定されない `LOGIN_REQUIRED`（外向き403）と、上流HTTP 403/429（外向き502）を指します。セッション差し替え・クールダウン集計の対象ですが、HTTP 429だけは短間隔リトライの対象ではありません（[拒否時のリトライ](#拒否時のリトライ)）。未知の再生可否ステータス（欠けたステータスを含む）は拒否ではなく、外向き502の通常の取得失敗で、消失判定にもなりません。
-- **制限**: 年齢制限と地域制限の総称です。拒否ではなく、原則としてセッション差し替え・予備経路・クールダウン集計に入りません（[取得経路](#取得経路)）。
-- **適応経路**: VISIONOS・IOS・ANDROID_VRを指します。IOS_PRODUCERは適応経路ではありません。
-- **主経路**: VISIONOSとANDROID_VRです。**予備経路**はIOS、**最終予備**はIOS_PRODUCERです。
-- **トラック完全経路**: 言語トラックを含む形式集合を返す経路で、VISIONOS、その失敗時または片グループ補完時のIOSです。完全セット判定では、VISIONOSが応答していればそちらが担当し、補完のIOSは担当になりません。成功しても全言語トラックが揃うとは限りません。
-- **先頭群**: 音声の並びの先頭に置く群です。既定トラックの音声が先で、その後にトラック情報のない音声が続きます（[streams の2グループ](api.md#streams-の2グループ)）。
-- **完全セット／部分セット**: 本文キャッシュの保持期間を分ける判定です（[本文キャッシュの保持期間](#本文キャッシュの保持期間)）。
-- **取得結果キャッシュ／失敗キャッシュ／本文キャッシュ**: 経路ごとの取得結果、経路ごとの失敗、整形済みレスポンス本文を保持する3つのキャッシュです。
-- **クールダウン免除**: クールダウンの窓を開始したラウンドが、その窓の間もリトライを続けられる扱いです（[拒否時のクールダウン](#拒否時のクールダウン)）。
+1. Body-cache lookup. A body-cache hit bypasses the round and session resolution entirely.
+2. Joining any in-progress round for the same video.
+3. Parallel fetching on the main routes; on refusal, a retry, takeover by the fallback route, single-group completion, and the final fallback.
+4. Exclusion of expired routes, then merging and shaping of formats.
+5. Starting gzip compression when it is accepted and the body is eligible, and storing the uncompressed body in the body cache. The stored body adopts the gzipped form when it lands, unless the counted size of the plain and gzipped forms together exceeds the whole body-cache budget; in that case, later gzip-accepted hits are served the uncompressed body without recompressing it.
 
-## 上流への接続と状態
+The merge priority is VISIONOS, IOS, ANDROID_VR, IOS_PRODUCER ([Terminology](#terminology) is the source of truth for this route priority order); the title and duration take the first valid value in that order, and `expiresInSeconds` takes the smallest value among the routes that were valid.
 
-上流への接続先は、player取得とセッション取得（YouTubeホームページ）の2種類で、どちらもHTTPS上のHTTP/1.1です（HTTP/2は使いません）。リダイレクトは追いません。player取得の3xxはその経路の取得失敗、セッション取得の3xxはセッション取得の失敗です。101への切り替えも失敗です。
-`HTTPS_PROXY` が設定されている場合は、YouTubeへの接続（player取得とセッション取得）はプロキシへのCONNECTトンネル経由になります。
-CONNECTとその先のTLSハンドシェイクを合わせた期限は最大10秒で、より短いリクエスト側の期限（player取得は3秒）があればそちらで打ち切られます。
-CONNECTへの最終応答が非2xxの場合と101の場合は、そのソケットは再利用せず接続は失敗します（101以外の1xxは中間応答で、それだけでは失敗しません）。CONNECT応答のヘッダーは中間応答分を含めた累計に上限があり、ステータス行の形式が不正な応答も接続の失敗になります。
-上流応答のヘッダー（player取得・セッション取得とも）にも上限があり、超えた応答はplayer取得ではその経路の取得失敗、セッション取得ではセッション取得の失敗です。
-上流応答のコンテンツ符号化（`Content-Encoding`）の復号は単独のgzipのみです。ヘッダーなし・`identity` はそのまま読み、`br`・`deflate`・`x-gzip`・多段・未知の符号化と空値（空白のみを含む）は不支持です（符号化名の大文字・小文字や前後の空白は問いません）。不支持の場合、player取得ではその経路の取得失敗になり、セッション取得ではセッション取得の失敗として扱われます（代替セッション、またはセッションなしでplayer取得を試みるため、それ自体は経路の取得失敗にはなりません）。符号化の判定は200応答の場合で、非200応答では符号化を判定せず、ステータスによる扱いが優先されます。
-応答本文の上限は、player応答が生・復号後とも上限までで、取得中の復号済みバイトの総量にも上限があります（総量を超えた取得が失敗します）。ホームページは生・復号後とも走査上限までです（[セッション付き取得](#セッション付き取得)）。数値の正は[状態と上限](state-and-limits.md)です。
-player取得・セッション取得の非200応答（101を除く）の本文は、ソケット再利用のため背景で読み捨てます。読み捨てに上限があり、超えた接続は破棄され、再利用されません。読み捨てを待たずに、その取得の失敗は確定します。上流応答のヘッダーで読むのは `Content-Encoding` だけです。HTTP 429の `Retry-After` も読みません。
-ストリームURL自体はサーバーでは取得せず、検証して利用側へ返すだけです。
+## Contents
 
-player取得とセッション取得は1つのkeep-alive HTTPS agentを共有します。ソケット数に上限があり、アイドルソケットの保持時間とTCP keep-aliveのプローブ開始までの時間は[状態と上限](state-and-limits.md)のとおりです。
+- [Terminology](#terminology)
+- [Upstream connections and state](#upstream-connections-and-state)
+  - [Upstream requests](#upstream-requests)
+- [Fetch routes](#fetch-routes)
+- [Bot-detection countermeasures](#bot-detection-countermeasures)
+  - [Fetching with a session](#fetching-with-a-session)
+  - [Retry on refusal](#retry-on-refusal)
+  - [Cooldown on refusal](#cooldown-on-refusal)
+  - [Background replacement](#background-replacement)
+- [Failure cache](#failure-cache)
+- [Concurrency limit](#concurrency-limit)
+- [Caches](#caches)
+  - [Counts and counted-size budgets](#counts-and-counted-size-budgets)
+  - [Body cache retention](#body-cache-retention)
+- [Module layout](#module-layout)
 
-状態はすべて単一プロセス内メモリに保持されます。主要な状態とその上限・破棄方式は[状態と上限](state-and-limits.md)が正です（同文書の一覧は主要な状態であり、内部の全状態の網羅ではありません）。
-DB・ファイル永続化・リクエストログ・メトリクス・ヘルスチェック用エンドポイントはありません。運用への影響は[状態とスケーリング](deployment.md#状態とスケーリング)、ログと監視は[監視](deployment.md#監視)を参照してください。
+## Terminology
 
-## 取得経路
+- **Round**: one fetch shared by simultaneous requests for the same video.
+- **Refusal**: an upstream answer refusing the fetch. Specifically, a `LOGIN_REQUIRED` not classified as an age restriction or a region restriction (returned as 403) and upstream HTTP 403/429 (returned as 502). These are subject to session replacement and cooldown counting, but HTTP 429 alone is not subject to the short-interval retry ([Retry on refusal](#retry-on-refusal)). An unknown playability status (including a missing status) is not a refusal; unless its reason matches restriction wording (age wording makes it a 403 restriction, region wording a 404 restriction), it is an ordinary fetch failure returned as 502, and it does not count toward confirming that the video is gone.
+- **Restriction**: the collective term for age restrictions and region restrictions. These are not refusals and, as a rule, do not trigger session replacement or the fallback route and are excluded from cooldown counting ([Fetch routes](#fetch-routes)).
+- **Adaptive routes**: VISIONOS, IOS, and ANDROID_VR. IOS_PRODUCER is not an adaptive route.
+- **Main routes**: VISIONOS and ANDROID_VR. The **fallback route** is IOS, and the **final fallback** is IOS_PRODUCER.
+- **Route priority order**: VISIONOS, IOS, ANDROID_VR, IOS_PRODUCER. This document is the source of truth for the order; other documents link here or restate it where the caller-facing contract needs it.
+- **Track-complete route**: a route that returns a format set including language tracks: VISIONOS, and IOS when VISIONOS fails or for single-group completion. Even on success, not all language tracks are guaranteed to be present.
+- **Track source**: for complete-set purposes, VISIONOS if it is still valid at assembly time, otherwise IOS if it is still valid then. A VISIONOS excluded as expired at assembly does not take that role, and an IOS used only for completion can take it in that case, but not while VISIONOS remains valid.
+- **Leading group**: the group placed at the head of the audio ordering. Entries marked `isDefault: true` come first, followed by audio with no track information ([Response](api.md#the-two-streams-groups)).
+- **Partial result**: a 200 response assembled from only some of the routes, so formats or tracks that only a failed or expired route would have returned are missing. It is not the same distinction as a partial set.
+- **Complete set / partial set**: the distinction that determines body-cache retention periods ([Body cache retention](#body-cache-retention)).
+- **Confirmed gone**: both main routes and IOS all returned 404. The final fallback is not tried, and apart from a region restriction, this is the one case where the video itself gets a 404; a mix of failures with no usable response is a 502, apart from an internal error beside only 404s, which surfaces as a 500 ([Decision priority](api.md#decision-priority)).
+- **Foreground / background**: foreground work happens before the response and the request waits for it (the retry on refusal and its session replacement); background work does not hold the response (background replacement, session refresh).
+- **Fetch-result cache / failure cache / body cache**: the three caches holding per-route fetch results, per-route failures, and shaped response bodies, respectively.
+- **Cooldown exemption**: the rule under which the round that started a cooldown window may keep retrying during that window ([Cooldown on refusal](#cooldown-on-refusal)).
+- **Judgment boundaries**: the same disposition applies within one boundary, not across boundaries. Payload values are returned as stated; blank classification or message text contributes nothing; operator-supplied numeric environment values are digits only and the proxy URL follows its own grammar ([Configuration](configuration.md)); HTTP field values follow their field grammar; and safety judgments (a declared request body, a header-bound identifier, a non-public stream destination) fail closed. A difference between these boundaries is not an exception to unify away. The exceptions to the general disposition within a boundary are enumerated where they apply: the type exceptions in [Response](api.md#response), the restriction exceptions in [Fetch routes](#fetch-routes), and the failure-window exceptions in [Failure cache](#failure-cache).
 
-適応ストリームは、複数の取得経路（Innertubeクライアント）を組み合わせて取得します。取得時のロケールは[APIリファレンス](api.md#リクエストの判定)のとおり固定です。
+## Upstream connections and state
 
-Innertubeクライアント定義（版数を含む）の正は `src/clients.js` です。各経路は次の役割として使います（上流が返す形式集合自体は上流次第で、コードでは保証されません）。
+There are two kinds of upstream connection: player fetches and session fetches (the YouTube homepage), both HTTP/1.1 over HTTPS. Redirects are not followed. A 3xx on a player fetch is a fetch failure for that route, and a 3xx on a session fetch is a session-fetch failure. A 101 response is also a failure.
+When `HTTPS_PROXY` is set, connections to YouTube (player fetches and session fetches) go through a CONNECT tunnel to the proxy.
+The combined CONNECT/TLS deadline, and the shorter request-side deadline that can cut it off, are listed in [State and limits](state-and-limits.md).
+If the final response to CONNECT is non-2xx, or is 101, that socket is not reused and the connection fails (a 1xx other than 101 is an interim response and does not by itself cause failure). The CONNECT response headers have a cumulative limit including interim responses, and a response with a malformed status line also fails the connection.
+Upstream response headers (for both player fetches and session fetches) also have a limit; a response exceeding it is a fetch failure for that route in a player fetch, and a session-fetch failure in a session fetch.
+Decoding of the upstream `Content-Encoding` supports a single gzip only. No header, an empty value (including whitespace only), and `identity` are read as-is; `br`, `deflate`, `x-gzip`, multi-stage encodings, and unknown encodings are unsupported (the case of the encoding name and surrounding whitespace do not matter). An unsupported encoding makes a player fetch a fetch failure for that route, and a session fetch a session-fetch failure (because the player fetch then proceeds with whatever session resolution returns — a substitute session, an existing session returned past its expiry while a refresh is attempted, and kept in use if that refresh fails, or no session — it does not by itself become a route fetch failure). The encoding is checked only for a 200 response; for a non-200 response it is not checked, and handling by status takes priority.
+Response body limits are as follows: a player response is capped at the limit both raw and after decoding, with a further limit on the total decoded bytes during fetching (a fetch exceeding the total fails); the homepage is capped at the scan limit both raw and after decoding ([Fetching with a session](#fetching-with-a-session)). See [State and limits](state-and-limits.md) for the numbers.
+The bodies of non-200 upstream responses (excluding 101) for player fetches and session fetches are drained in the background for socket reuse. Draining has a limit; a connection exceeding it is discarded and not reused. The fetch's failure is settled without waiting for the drain. The only upstream response header read is `Content-Encoding`.
+Stream URLs themselves are not fetched by the server; they are only validated and returned to the caller.
 
-| 経路 | 役割 |
+Player fetches and session fetches share one keep-alive HTTPS agent. There is a limit on the number of sockets; see [State and limits](state-and-limits.md) for the idle-socket retention time and the delay before TCP keep-alive probing starts.
+
+All state is held in memory in a single process. [State and limits](state-and-limits.md) is the source of truth for the main state and its limits and eviction methods (its inventory covers the main state, not every piece of internal state).
+For the operational impact, see [State and scaling](deployment.md#state-and-scaling); for logs and monitoring, see [Monitoring](deployment.md#monitoring).
+
+### Upstream requests
+
+Player fetches are `POST` requests to the fixed upstream hostname
+`www.youtube.com`, path `/youtubei/v1/player`, with `prettyPrint=false` and
+the public Innertube client key held in code (see
+[Connecting upstream](security.md#connecting-upstream)). The JSON body
+contains the client context from `src/clients.js`, the requested `videoId`,
+and the fixed fields `racyCheckOk: true` and `contentCheckOk: true`; this
+code does not evaluate the effect of those two flags. The headers this code sets carry `Content-Type: application/json`, `Content-Length`, the
+client user agent, the numeric client ID in `X-Youtube-Client-Name`, the
+client version in `X-Youtube-Client-Version`, `Accept-Encoding: gzip`, and,
+when a session is present, `X-Goog-Visitor-Id`.
+
+Session fetches are `GET /` on the same fixed hostname, with headers this code sets: a fixed browser
+user agent, `Accept-Language: en-US,en;q=0.9`, and
+`Accept-Encoding: gzip`. The visitor identifier is not sent on the homepage
+fetch. Stream URLs returned to callers are not fetched by this server.
+
+## Fetch routes
+
+Adaptive streams are fetched by combining several fetch routes (Innertube clients). The locale at fetch time is fixed as described in the [API reference](api.md#request-validation).
+
+`src/clients.js` is the source of truth for the Innertube client definitions (including versions). Each route plays the following role (the format set upstream returns is up to upstream and is not guaranteed by the code).
+
+| Route | Role |
 |---|---|
-| VISIONOS | 主経路。トラック完全経路（言語トラックを含む形式集合を返す経路。成功しても全言語トラックが揃うとは限らず、上流が返さないものや検証・重複排除・DRC除外で落ちるものは含まれない） |
-| ANDROID_VR | 主経路。VISIONOSと並列に取得して統合する。サラウンド音声の取得元。音声は既定トラックのみ |
-| IOS | 予備経路。VISIONOSが失敗した場合に、その役割を引き継ぐ。統合した適応経路の集合に映像・音声の片グループが欠ける場合の補完にも使う。トラック完全経路（VISIONOSと同じ限定が付く） |
-| IOS_PRODUCER | 最終予備。適応経路のどれも応答しない場合、またはIOSの後も統合した適応経路の集合に片グループが欠ける場合に、消失が確定しておらず制限の回答もないときに使う。最も狭い形式集合（通常はH.264/mp4・1080pまで・既定トラックのみで、主経路の部分集合とは限らない） |
+| VISIONOS | Main route. Track-complete route (a route returning a format set including language tracks; even on success not all language tracks are guaranteed to be present, and formats the upstream does not return or that are dropped by validation, deduplication, or DRC exclusion are not included) |
+| ANDROID_VR | Main route. Fetched in parallel with VISIONOS and merged. In current upstream responses it is the source of surround audio, and its audio is the default track only; neither property is enforced by code |
+| IOS | Fallback route. Takes over VISIONOS's role when VISIONOS fails. Also used for completion when the merged adaptive-route set is missing one of the video/audio groups. Track-complete route (with the same qualification as VISIONOS) |
+| IOS_PRODUCER | Final fallback. Used when no adaptive route responds, or when the merged adaptive-route set is still missing one group after IOS, provided the video is not confirmed gone and there is no restriction answer. The narrowest format set in current upstream responses (usually H.264/mp4, up to 1080p, default track only, and not necessarily a subset of the main routes) |
 
-- 通常時はVISIONOSとANDROID_VRを並列に取得して統合します。片方にしかない形式（サラウンド音声など）も拾うためで、動画によってはどちらか一方だけでは全形式は揃いません。
-- サラウンド音声や非既定言語トラックが含まれるには、それらを返す経路の取得が成功することが必要ですが、それだけでは十分ではありません（上流が返さないものや、検証・重複排除・DRC除外で落ちるものは含まれません）。
-- 予備経路IOSが交代するのは、主経路のうちVISIONOS側が失敗した場合です。ANDROID_VRだけが失敗した場合は交代しません。年齢制限・地域制限の回答がある場合は交代しません（両主経路404の場合の例外は下記）。
-- 統合した適応経路の集合に映像・音声の片グループだけが欠ける場合は、補完のために追加で取得します。IOSがまだ走っていなければIOSを試し、それでも片グループが欠ける場合は最終予備IOS_PRODUCERを試します。IOSが交代で走った場合も補完で走った場合も、判定は統合した集合だけで決まります。消失が確定している場合と、年齢制限・地域制限の回答がある場合は補完しません。組み立て時点で期限切れ除外される経路は、補完の発動理由にはなりません（[期限切れ経路の除外](#期限切れ経路の除外)）。
-- 年齢制限・地域制限は、動画自体の性質として扱います。その回答自体を理由とするセッション差し替え（前景・背景とも）・予備経路IOSへの交代・片グループ補完・最終予備IOS_PRODUCERの発動は行わず、クールダウン集計では拒否として数えず分母からも除きます。ただし同じラウンドの他経路に新規の拒否があれば、その拒否を理由とする背景差し替えとクールダウン集計は通常どおり行われます。唯一の例外は、地域制限が404になるため、両主経路とも404の場合に予備経路IOSを1回だけ試すことです（下記）。最終予備自身が制限を返した場合は、その失敗記録は制限として扱われます（[失敗キャッシュ](#失敗キャッシュ)）。
-  - 年齢制限は403です。再生可否ステータスが `AGE_VERIFICATION_REQUIRED`・`CONTENT_CHECK_REQUIRED` の場合（理由は問いません）と、`LOGIN_REQUIRED` の理由（空でない文字列のreasonとsubreasonを半角スペースで連結した文字列、大文字・小文字を区別しない部分一致）に `confirm your age`・`age-restricted`・`inappropriate` のいずれかが含まれる場合です。
-  - 地域制限は404です。`OK` 以外の再生可否ステータスで、理由（空でない文字列のreasonとsubreasonを半角スペースで連結した文字列、大文字・小文字を区別しない部分一致）に `in your country`・`in your region`・`region-restricted` のいずれかが含まれる場合です。年齢制限の判定が先で、年齢制限の条件を満たす場合は年齢制限として扱います。`LOGIN_REQUIRED` 以外のステータス（年齢制限ステータスを除く）で年齢と地域の両方の語句を含む場合は、年齢制限の条件を満たさないため地域制限になります。
-  - 分類判定は理由の全文で行います。外向きのエラーメッセージと失敗キャッシュに記録されるメッセージにも、理由の全文が入ります（連結は[エラー](api.md#エラー)が正です）。
-  - 年齢制限・地域制限の回答の失敗記録は、通常より長く保持されます（[失敗キャッシュ](#失敗キャッシュ)）。年齢の語句だけを含む `LOGIN_REQUIRED` 以外のステータス（年齢制限ステータスを除く）は年齢制限ではなく、地域の語句もなければ通常の判定（既知の再生不可なら404、未知なら通常の502）です。
-- 両主経路とも404の場合でも、消失を確定する前に予備経路IOSを1回試します。IOSも404の場合に消失が確定し、最終予備IOS_PRODUCERは叩きません。長い失敗キャッシュは消失確定時だけではなく、両主経路が404ならIOSの成否（成功・拒否・制限のいずれでも）によらず適用されます（[失敗キャッシュ](#失敗キャッシュ)）。
-- 主経路は並列に取得するため、通常は遅い方の主経路が待ち時間を決めます。順番待ち・セッション解決が支配的になる場合もあります。予備経路・最終予備・リトライが走る場合は、その分が直列に加わります。
+- Normally VISIONOS and ANDROID_VR are fetched in parallel and merged, so that formats present on only one side (such as surround audio) are picked up too; for some videos, neither one alone provides all formats.
+- For surround audio or non-default language tracks to be included, the fetch on the route that returns them must succeed, but that alone is not sufficient (formats upstream does not return, or that are dropped by validation, deduplication, or DRC exclusion, are not included).
+- The fallback route IOS takes over when the VISIONOS side of the main routes fails. It does not take over when only ANDROID_VR fails. It does not take over when there is an age-restriction or region-restriction answer (for the exception when both main routes return 404, see below).
+- When the merged adaptive-route set is missing one of the video/audio groups, a completion fetch is made. If IOS has not run yet, IOS is tried; if one group is still missing, the final fallback IOS_PRODUCER is tried. Whether IOS ran as a takeover or for completion, this is decided solely from the merged set. No completion is done when the video is confirmed gone or when there is an age-restriction or region-restriction answer. A route excluded as expired at assembly time does not trigger completion ([Excluding expired routes](#excluding-expired-routes)).
+- Age restrictions and region restrictions are treated as properties of the video itself. That answer alone never triggers session replacement (foreground or background), takeover by the fallback route IOS, single-group completion, or the final fallback IOS_PRODUCER, and in cooldown counting it is not counted as a refusal and is also removed from the denominator. However, if the other main route in the same round has a new refusal, the restriction also suppresses the foreground session-replacement retry of that sibling refusal and IOS takeover for it; background replacement is still attempted for that sibling refusal ([Background replacement](#background-replacement)), and the single refusal does not start the cooldown. The sole exception is that, because a region restriction becomes a 404, when both main routes return 404 the fallback route IOS is tried exactly once (see below). If the final fallback itself returns a restriction, that failure record is treated as a restriction ([Failure cache](#failure-cache)).
+  - Restriction wording has one activation rule for both kinds: on any playability status other than `OK`, each part of the reason text is matched case-insensitively as a substring, and age is judged first. An age restriction is a 403: it applies when the status is `AGE_VERIFICATION_REQUIRED` or `CONTENT_CHECK_REQUIRED` (regardless of the reason), or when either part contains any of `confirm your age`, `age-restricted`, or `inappropriate`. A region restriction is a 404: it applies when either part contains any of `in your country`, `in your region`, or `region-restricted` and the answer is not an age restriction.
+  - Classification is per part: `reason` and `subreason` are judged separately, so a phrase split across the boundary between them does not match. The two parts are joined — with empty, whitespace-only, and non-string parts dropped — only for the message: that joined text goes into the error message returned to the caller and the message recorded in the failure cache.
+  - Failure records for age-restriction and region-restriction answers are retained longer than usual ([Failure cache](#failure-cache)).
+- Even when both main routes return 404, the fallback route IOS is tried once before the video is confirmed gone. If IOS also returns 404, the video is confirmed gone and the final fallback IOS_PRODUCER is not called. The long failure window applies not only when the video is confirmed gone, but whenever both main routes return 404 — and then only to adaptive routes that returned 404, so an IOS success, refusal, or restriction does not join it on that ground ([Failure cache](#failure-cache)).
+- Because the main routes are fetched in parallel, normally the slower main route determines the wait. Queueing or session resolution can also dominate. When the fallback route, the final fallback, or a retry runs, that time is added serially.
 
-## ボット判定への対策
+## Bot-detection countermeasures
 
-データセンター系IPからの取得は「ボット判定」で拒否されることがあります。次の多層防御で拒否（[用語](#用語)）に対処します。
+Fetches from datacenter IPs can be refused by "bot detection". The following layered defenses deal with refusals ([Terminology](#terminology)).
 
-### セッション付き取得
+### Fetching with a session
 
-訪問者セッションは訪問者識別子のみです。識別子はplayer取得のリクエストヘッダー `X-Goog-Visitor-Id` にだけ付与されます。ホームページ取得・playerリクエスト本文・ストリームURLには付きません。セッションがない場合はヘッダー自体を送りません。セッションなしでは拒否された動画でも、付きでは取得できる場合があります。識別子はYouTubeホームページ中の平文表記 `"VISITOR_DATA":"..."`（コロンの前後に空白のない形）の最初の1件だけから読み、その値が使えない場合は後続を探さずセッション取得の失敗として扱います。使えるのは、リクエストヘッダーの値として送れる文字だけからなる空でない識別子です。制御文字・DEL・Latin-1の範囲を超える文字を含む識別子は送らず、セッション取得の失敗として扱い、代替セッションまたはセッションなしでplayer取得を試みます。識別子専用の長さ上限はありませんが、ホームページ走査上限で実質的に有界です。平文表記のみを読むため、トークン内のエスケープ表記は復号されず、引用符で打ち切られるかリテラルとして扱われます。
+A visitor session is just a visitor identifier. The identifier is attached only to the player fetch request header `X-Goog-Visitor-Id`. It is not attached to the homepage fetch, the player request body, or stream URLs. When there is no session, the header itself is not sent. A video refused without a session may be fetched successfully with one. The identifier is read only from the first occurrence of the literal text `"VISITOR_DATA":"..."` (with no whitespace around the colon) in the YouTube homepage; if that value is unusable, later occurrences are not searched and it counts as a session-fetch failure. Usable means a non-empty identifier with no backslash and no character that cannot be sent in a request header value. Tab, spaces including leading and trailing spaces, printable ASCII, and U+0080–U+00FF are accepted as read; a backslash, a C0 control character other than tab, DEL, or a character above U+00FF makes the identifier unusable. An unusable identifier is not sent; it counts as a session-fetch failure, and the player fetch proceeds with whatever session resolution returns: a substitute session, an existing session returned past its expiry while a refresh is attempted, and kept in use if that refresh fails, or no session. There is no length limit specific to the identifier, but it is effectively bounded by the homepage scan limit. Because only the literal text is read, escape sequences inside the token are not decoded; the value is either cut off at a quote or taken literally.
 
-#### プールと差し替え
+#### Pool and replacement
 
-- セッションは2件のプールから、セッション解決が必要になったラウンドごとに巡回で次のスロットを選びます（キャッシュのみで応答するラウンドでは解決しません）。選んだスロットが空で代替が返る場合は、実際に使われるセッションは代替スロットのものです（下記）。そのラウンド内の取得では、セッション差し替えが起きるまで同じセッションを共有します。
-- 待ち受け開始に成功した後、両スロット分を先に取得しようと試みます（起動時ウォームアップ。失敗した場合は空のままです）。
-- 両スロットが同じ識別子を持つ場合の差し替えは、取得が実際に走る場合は前景・背景ともホームページ取得1回で両スロット分を行います。取得が走る条件は前景と背景で分かれます。
-  - 前景（拒否時のリトライ）にスロットルはありません。拒否になった世代がまだプールに残っていて、進行中の取得に合流できるか、取得失敗のクールダウン外のスロットがある場合に取得します。全スロットがクールダウン中で合流先もない場合は取得0回で再試行も行われず、既に差し替え済みの場合は取得0回で、差し替え先が履歴に残り、現在もプールに残っていればそのセッションを使って再試行し、そうでなければ再試行しません。
-  - 背景（部分拒否時）はスロットルの対象です（[部分拒否時の背景差し替え](#部分拒否時の背景差し替え)）。スロットル中でも進行中の取得があれば合流でき、その着地で差し替えが完了します。合流先がなくスロットル中の場合、既に差し替え済みの場合、全スロットがクールダウン中で合流先もない場合は取得0回です。
+- Sessions are chosen from a pool, taking the next slot in rotation for each round that needs session resolution (rounds answered from cache alone do not resolve a session). If the chosen slot is empty and a substitute is returned, the session actually used is the substitute slot's (see below). Within that round's fetches, the same session is shared until a session replacement occurs.
+- Once the server is listening, it tries to fetch both slots' sessions in advance (startup warm-up; on failure they remain empty).
+- When both slots hold the same identifier, a single homepage fetch replaces each of those slots that still holds the same generation it held when the replacement began, in the foreground and the background alike, if a fetch actually runs. A slot that has moved on to a different generation in the meantime keeps what it holds, even if the identifier is the same. The conditions for a fetch to run differ between foreground and background.
+  - The foreground (retry on refusal) has no throttle. A fetch is made if the refused generation is still in the pool and either an in-progress fetch can be joined or there is a slot outside its fetch-failure cooldown. If all slots are in cooldown and there is nothing to join, no fetch is made and there is no retry; if replacement has already happened, no fetch is made, and the retry uses the replacement session if it is still in the history and still in the pool, and otherwise there is no retry.
+  - Background replacement is subject to throttling ([Background replacement](#background-replacement)). Even while throttled, an in-progress fetch can be joined, and its completion completes the replacement. If there is nothing to join and it is throttled, if replacement has already happened, or if all slots are in cooldown and there is nothing to join, no fetch is made.
 
-#### 期限切れと空スロット
+#### Expiry and empty slots
 
-- セッションの期限はスロットごとにずらしてあり、2スロットで期限が異なります（プール全体が同時に期限切れにならないようにするためです。長さは[状態と上限](state-and-limits.md)）。
-  - 期限切れは古いセッションを返しつつ背景で更新し、再取得に失敗した場合は古いセッションを使い続けます。
-  - 取得失敗したスロットは、取得失敗クールダウンの間は再取得しません（[状態と上限](state-and-limits.md)）。
-- もう一方のスロットのセッションで代替されるのは、そのスロットが空の場合のみです。
-  - 代替がある場合は空スロットの取得を待たずに即座に代替を返し、空スロットは背景で埋めます。
-  - 期限切れでもセッションが残っているスロットは、古いセッションを返しつつ背景で更新します。
-  - 両スロットとも空の場合に限り、取得を待ちます。空スロットのうち取得失敗のクールダウン中でないものをすべて並列に取得し、最初に得られたセッションを使います。すべて失敗した場合・全スロットがクールダウン中の場合は、セッションなし（訪問者識別子の付与なし）で取得を試みます。ホームページ取得の失敗自体は経路の取得失敗にはなりません。
-- セッション取得1回には総上限とソケットの無通信上限があります（[状態と上限](state-and-limits.md)）。両スロットとも空の場合と前景の差し替え時は、その分リクエストが待ちます（背景の差し替えでは応答は待ちません。全スロットが空の場合も並列取得のため、待ちは最大で1回分です）。
-- ホームページの走査上限（[状態と上限](state-and-limits.md)）までに完結したトークンは、そのトークンを含むチャンクが上限を跨いだ場合も受理されます。上限を跨ぐ・上限より先にあるトークンは受理されません。
-- 差し替えで同じ識別子が再び返った場合も、新しい世代として差し替え成功に扱われます。
-- 差し替え先を覚える履歴には件数上限があり、古いものから破棄されます（[状態と上限](state-and-limits.md)）。履歴にない差し替え済みセッションについては、無関係なスロットのセッションでは代用しません。
+- Session expiries are staggered per slot, so the slots expire at different times and the whole pool does not expire at once (for the pool size and the lengths, see [State and limits](state-and-limits.md)).
+  - On expiry, the old session is returned while it is refreshed in the background, and if re-fetching fails, the old session continues to be used.
+  - A slot whose fetch failed is not re-fetched during its fetch-failure cooldown ([State and limits](state-and-limits.md)).
+- The other slot's session is substituted only when the chosen slot is empty. A substituted session is returned even if it has expired, and that does not start a background refresh of the substitute's slot; it is refreshed when that slot is next chosen.
+  - If a substitute is available, it is returned immediately without waiting for the empty slot's fetch, and the empty slot is filled in the background.
+  - A slot that still holds a session, even an expired one, returns the old session while refreshing in the background.
+  - Only when both slots are empty does the request wait for a fetch. All empty slots not in fetch-failure cooldown are fetched in parallel, and the first session obtained is used. If all fail, or all slots are in cooldown, the fetch is attempted with no session (no visitor identifier attached). A homepage fetch failure itself does not become a route fetch failure.
+- One session fetch has an overall limit and a socket inactivity limit ([State and limits](state-and-limits.md)). When both slots are empty, and during foreground replacement, the request waits up to that long (during background replacement the response does not wait; even when both slots are empty, fetching is parallel, so the wait is at most one fetch's worth).
+- A token that completes within the homepage scan limit, which caps both the raw and the decoded bytes ([State and limits](state-and-limits.md)), is accepted even if the chunk containing it straddles the limit. A token that straddles the limit itself, or lies beyond it, is not accepted.
+- Even if replacement returns the same identifier again, it counts as a successful replacement, as a new generation.
+- The history of replacement destinations has a count limit, and entries are discarded least-recently-referenced first ([State and limits](state-and-limits.md)). For a replaced session not in the history, an unrelated slot's session is not substituted.
 
-### 拒否時のリトライ
+### Retry on refusal
 
-適応経路のどの経路も応答しなかった場合にだけ、新規に拒否になった主経路のセッションを差し替えて再試行します。ただしHTTP 429は再試行しません（`Retry-After` は読みません）。差し替えで復帰するケースがあります。失敗キャッシュに命中しただけの拒否ではリトライしません（その記録から応答します）。
+Only when no adaptive route responded is the session of a main route that newly refused replaced and the fetch retried. HTTP 429, however, is not retried. Replacement sometimes restores fetching. A refusal that is only a failure-cache hit is not retried (the response comes from that record).
 
-- 既に別のリクエストが差し替え済みの場合は、その差し替え先のセッションで再試行し、無関係なスロットのセッションは使いません。差し替え先が履歴にない、またはプールから消えている場合は再試行しません。
-- 最大2回で、間隔はバックオフ＋ジッターです（数値は[状態と上限](state-and-limits.md)。拒否中の上流への圧力を増やさないため間隔を空けます）。
-- 順序は主経路の再試行が先で、予備経路IOSの初回試行はその後、最終予備はさらにその後です。予備経路と最終予備は再試行しません。
-- 再試行は、その経路の失敗キャッシュを迂回します。バックオフ中に別ラウンドが取得結果キャッシュを入れた場合は、上流取得なしにその結果で成功することがあります。成功すれば失敗記録は削除されます。
-- 片方の主経路が応答している場合は再試行しません。VISIONOS側の失敗なら予備経路へ交代し（年齢制限・地域制限では交代しません。[取得経路](#取得経路)）、VISIONOSが応答してANDROID_VRが失敗した場合は、統合集合に片グループが欠ければ補完取得を行い、欠けなければそのまま応答します（完全／部分の判定は[本文キャッシュの保持期間](#本文キャッシュの保持期間)）。
-- HTTPレベルの403でも同じ差し替えが発動します。HTTP 429は拒否としてクールダウン集計と背景差し替えの対象ですが、短間隔の再試行はしません。片方の主経路が403・他方が429の場合は403の経路だけを再試行します。
-- 年齢制限・地域制限の扱いと例外は[取得経路](#取得経路)を参照してください。
-- 未知の再生可否ステータス（欠けたステータスを含む）は拒否ではなく、通常の取得失敗です。再試行・セッション差し替えの対象にはならず、クールダウン集計では拒否として数えられません（分母には入ります）。予備経路IOSへの交代・片グループ補完・最終予備の発動条件は通常の失敗と同じです。失敗はキャッシュされます（[失敗キャッシュ](#失敗キャッシュ)）。消失判定にはならず、外向きステータスは502相当です。
-- セッションなしで取得した経路が再試行対象の拒否になっても、差し替えるセッションがないため前景のセッション差し替えは起きず、再試行の取得も行われません（1回目のバックオフの待ちだけが入ります）。背景差し替えも走りません。HTTP 429だけの場合はバックオフの待ちも入りません。
-- 拒否以外の失敗（既知の再生不可404、未知の再生可否ステータス、接続エラー、不正なJSON、別動画、使用可能な形式なし、`expiresInSeconds` 不正・1秒未満、不支持なコンテンツ符号化、上流HTTP 403/429以外の非200等）は、セッション差し替えリトライの対象ではありません。片方の主経路が再試行対象の拒否で他方がこれらの失敗の場合は、拒否の経路だけを再試行します。
-- 全経路失敗時の外向きステータスは[判定の優先順位](api.md#判定の優先順位)に従います。
+- If another request has already replaced the session, the retry uses that replacement session, and an unrelated slot's session is not used. If the replacement destination is not in the history or has disappeared from the pool, there is no retry.
+- Retries are spaced by backoff (for the numbers, see [State and limits](state-and-limits.md); the spacing avoids adding pressure on upstream during a refusal).
+- The order is: main-route retries first, then the first attempt of the fallback route IOS, then the final fallback. The fallback route and the final fallback are not retried.
+- A retry bypasses that route's failure cache. If another round put a fetch result into the cache during the backoff, the retry may succeed from that result without an upstream fetch. On success, the failure record is deleted.
+- If one main route responded, there is no retry. If the VISIONOS side failed, the fallback route takes over (it does not take over for an age restriction or region restriction; [Fetch routes](#fetch-routes)); if VISIONOS responded and ANDROID_VR failed, a completion fetch is made if the merged set is missing one group, and if not, the response is returned as is (for the complete/partial distinction, see [Body cache retention](#body-cache-retention)).
+- The same replacement also triggers on an HTTP-level 403. HTTP 429 counts as a refusal for cooldown counting and background replacement, but is not retried at a short interval. If one main route returns 403 and the other 429, only the 403 route is retried.
+- If one main route returns a restriction and the other a new refusal, there is no foreground session-replacement retry of the sibling refusal and no IOS takeover; background replacement is still attempted for that sibling refusal ([Background replacement](#background-replacement)), and the single refusal does not start the cooldown. For how age restrictions and region restrictions are handled, and the exception, see [Fetch routes](#fetch-routes).
+- An unknown playability status (including a missing status) is not a refusal but an ordinary fetch failure. It is not subject to retry or session replacement, and in cooldown counting it does not count as a refusal (it is included in the denominator). The trigger conditions for takeover by the fallback route IOS, single-group completion, and the final fallback are the same as for an ordinary failure. The failure is cached ([Failure cache](#failure-cache)). It does not count toward confirming that the video is gone, and the status returned is the equivalent of 502.
+- Even if a route fetched without a session gets a refusal that would otherwise be retried, there is no session to replace, so no foreground session replacement occurs, no retry fetch is made, and no backoff wait is inserted either. Background replacement does not run either.
+- Failures other than refusal (a known-unplayable 404, an unknown playability status, a connection error, invalid JSON, a different video, no usable formats, an invalid `expiresInSeconds` or one non-positive, an unsupported content encoding, a non-200 upstream HTTP status other than 403/429, and so on) are not subject to session-replacement retry. If one main route has a refusal subject to retry and the other has one of these failures, only the refusing route is retried.
+- The status returned when no route that was tried produced a usable response follows [Decision priority](api.md#decision-priority).
 
-### 拒否時のクールダウン
+### Cooldown on refusal
 
-クールダウンは、拒否が続く間セッション差し替えリトライを止める窓です（長さは[状態と上限](state-and-limits.md)）。拒否中のIPへリクエストを増幅させないためのものです。窓の中で開始した、クールダウン免除のないラウンドでは、リトライ判定時点で窓が残っていれば再試行しません。各経路の初回試行（主経路・予備経路・最終予備）とセッション取得、部分拒否時の背景差し替えは止まりません。窓の開始前に既にリトライ済みの分は戻りません。窓がそのラウンドのリトライ判定前に失効・解除された場合は、免除がなくてもリトライします。
+The cooldown is a window that stops session-replacement retries while refusals continue (for the length, see [State and limits](state-and-limits.md)). It exists so as not to amplify requests to a refusing IP. A round started inside the window without a cooldown exemption does not retry if the window is still in effect when the retry decision is made. Each route's first attempt (main routes, fallback route, final fallback), session fetches, and background replacement do not stop. Retries already done before the window started are not undone. If the window expired or was cleared before that round's retry decision, it retries even without an exemption.
 
-#### 開始と集計
+#### Starting and counting
 
-経路ごとの最終結果のうち、新規の拒否が2件以上かつ分母の半数以上の直後に始まります（応答した経路がすべて組み立て時点で期限切れ除外されたラウンドでも開始判定は行います。解除判定と新規成功の記録は行いません）。全経路が失敗した場合だけでなく、最終予備だけが成功して応答した場合や、適応経路の成功が取得結果キャッシュ命中だけの場合も、適応経路の新規成功がなければ同じ判定で始まります。
+It starts as soon as the per-route final results include 2 or more new refusals amounting to at least half of the denominator (the start check is made even in a round where every responding route was excluded as expired at assembly time; in such a round no fresh success is left to clear it or record, because the excluded successes are expired). The same check can start it not only when no route that was tried produced a usable response, but also when only the final fallback succeeded and responded, when the adaptive routes' success was only a fetch-result cache hit, and when a new adaptive-route success — IOS beside both main routes refusing, say — still leaves the round dominated by fresh refusals.
 
-- 分母は、経路ごとの最終結果（リトライ回数ではありません）のうち、失敗キャッシュ命中と年齢制限・地域制限を除いた全件です。最終予備IOS_PRODUCERの最終結果も含みます。取得結果キャッシュ命中・拒否以外の新規失敗（未知の再生可否ステータスを含む）も分母に入ります。適応経路の新規成功があるラウンドでは集計自体を行わないため、新規成功が分母に入るのは最終予備の成功・期限切れ除外された成功の場合です。分子は新規の拒否だけです（HTTP 429と、最終予備の新規の拒否を含みます）。拒否が1件だけでは始まりません。
-- 両主経路が新規に拒否になった時点でも暫定的に始まります（HTTP 429同士の場合も含みます）。その後の経路で応答が得られても、適応経路の新規成功による解除条件を満たすまでは窓が残ります（最終予備だけの成功では解除されません）。
-- 適応経路の新規成功より前に開始したラウンドの集計では、窓は開始も延長もされません。最終予備だけの成功はこの成功に数えません。
+- The denominator is the round's fresh per-route final results (not the number of retries): fresh successes and fresh failures other than restrictions, including the final fallback IOS_PRODUCER's result and unknown playability statuses. Failure-cache hits, age restrictions, region restrictions, local-resource failures (a fetch failing on the in-flight decoded-byte budget), and successes served from the fetch-result cache are excluded, so a cached success cannot dilute fresh refusals. The numerator is new refusals only (including HTTP 429 and a new refusal of the final fallback). A single refusal does not start it.
+- It also starts provisionally as soon as both main routes newly refuse (including when both are HTTP 429). Even if a later route produces a response, the window remains: a new adaptive-route success in that same round, where fresh refusals still dominate, does not clear it, and neither does a success of only the final fallback.
+- In the counting for a round that started before a new adaptive-route success, the window is not started. A success of only the final fallback does not count as such a success.
 
-#### 免除と解除
+#### Exemptions and clearing
 
-- クールダウン免除になるのは、窓が動いていない状態から窓を開始したラウンドのみで、そのリトライは最後まで続けられます。新しい窓が始まると、旧窓の開始者は新窓では免除されません。
-- 窓が既に動いている間に条件を満たして窓を延長しただけのラウンドは免除されません。延長は、延ばした先の終了時刻が現在の窓の終了時刻より後になる場合にのみ行われます。短い窓で長い窓が上書きされることはありません。
-- 窓は、免除の有無を問わず、いずれかのラウンドが適応経路（VISIONOS・IOS・ANDROID_VR）の新規取得に成功し、その経路が組み立て時点で期限切れ除外されなければ解除されます。最終予備だけの成功では解除されません。
-  - ただし鮮度条件があり、キャッシュのみで成功した場合と、窓が最後に開始・延長される前に取得された適応経路の成功では解除しません。
-  - 適応経路の新規成功がなければ窓が残り、暫定的に始まった窓も、そのラウンドの最終判定が条件を満たさなかったというだけでは解除されません。
-- 免除のないラウンドは、リトライのバックオフ中やセッション差し替え中に窓が始まった場合も、再試行の取得を始める前にリトライを打ち切ります。
-- 再び条件を満たせば窓はその時点から延長されますが、そのラウンドに免除は付きません。
+- Only the round that started the window when no window was running gets a cooldown exemption, and its retries can continue to the end. When a new window starts, the starter of the old window is not exempt in the new window.
+- A window is fixed once started and is never extended. Meeting the conditions again while it is running changes nothing and grants no exemption, so steady refusal traffic cannot postpone session replacement past the window's end.
+- The window is cleared, regardless of exemption, when some round succeeds at a new fetch on an adaptive route (VISIONOS, IOS, ANDROID_VR) and that success is not expired — including a round that then ends in disconnection or an internal error, not only one that returns a response. A success of only the final fallback does not clear it, and neither does a new adaptive-route success in a round dominated by fresh refusals — two or more fresh refusals amounting to at least half of the denominator, as in the starting tally above. Such a round arms or keeps the window instead, and does not record a new success for the starting check.
+  - There is, however, a freshness condition: it is not cleared by a success from cache alone, nor by an adaptive-route success fetched before the window started.
+  - If there is no new adaptive-route success, the window remains, and a provisionally started window is not cleared merely because that round's final count did not meet the conditions.
+- A round without an exemption abandons its retry before starting the retry fetch even if the window started during the retry backoff or during session replacement.
 
-### 部分拒否時の背景差し替え
+### Background replacement
 
-応答できたラウンド（最終予備だけの成功を含みます）と、応答した経路がすべて期限切れ除外されて502になるラウンドでは、新規の拒否（HTTP 429を含みます）があれば拒否になったセッションを背景で差し替えます。未知の再生可否ステータスでは背景差し替えは走りません。対象は主経路・予備経路・最終予備のいずれの拒否でも同じです。全経路が失敗してエラーになるラウンドでは背景差し替えは走りません（前景リトライが担当します）。次回リクエストで全形式が揃う可能性を上げます。
+Whenever a route's final result in a round is a new refusal (including HTTP 429) — a refusal a foreground retry then replaced with a success is not one — replacement of the refused session is attempted in the background, however the round ends: a response (including a success of only the final fallback), an error with no usable response from any route that was tried, a 502 because every responding route was excluded as expired, disconnection, or an internal error. It applies the same way whether the refusal is on a main route, the fallback route, or the final fallback. A restriction answer itself and an unknown playability status do not trigger it, but a new refusal alongside a restriction answer still does. This raises the chance that all formats are present on the next request.
 
-走るのは、新規の拒否で、セッションを使って取得し、差し替え対象がまだ差し替え済みでなく、スロットル条件を満たす場合に限ります。失敗キャッシュ命中・セッションなし・制限の場合は走らず、スロットル中は進行中の取得への合流だけが起こります（組み合わせの詳細は下記）。
+It runs only when the refusal is new, the fetch used a session, the replacement target has not already been replaced, and the throttle conditions are met. It does not run for a failure-cache hit, no session, or a restriction, and while throttled it only joins an in-progress fetch (for details of the combinations, see below).
 
-#### スロットルと完了
+#### Throttling and completion
 
-- 背景差し替えの開始間隔はスロットごとに制限されます（間隔は[状態と上限](state-and-limits.md)）。両スロットが同じ識別子を持つ共有差し替えでは、両スロット分として数えます。
-- 応答は差し替えの完了を待ちません。進行中の取得への合流も応答を待たせるものではなく、着地後の失敗キャッシュ削除だけがその完了を待ちます。スロットル中でも進行中の取得に合流した場合は、その着地で差し替えが完了したものとして扱われます（合流自体は新たなホームページ取得を起こしません）。
-- 取得が実際に走らずに終わった場合（合流先の取得が失敗した場合、取得失敗のクールダウン中で取得が走らなかった場合）はスロットルの記録が戻され、次の背景差し替えはその分だけ早く行えます。自ら開始した取得が失敗した場合は記録は戻りません。
-- 差し替えが実際に完了し、拒否になった経路の失敗記録がそのラウンドの記録したまま残っている場合に限り、その失敗キャッシュは削除されます。
-  - 次回リクエストではその経路が再取得されますが（完全セットの本文がキャッシュされている間は、その本文から応答され、再取得されません。破棄条件は[完全セット](#完全セット)）、使われるセッションはプールの巡回次第で、差し替え先のセッションとは限りません。
+- Background replacement starts are rate-limited per slot (for the interval, see [State and limits](state-and-limits.md)). A shared replacement, where both slots hold the same identifier, counts for both slots.
+- The response does not wait for replacement to complete. Joining an in-progress fetch does not make the response wait either; only the failure-cache deletion after completion waits for it. If an in-progress fetch is joined while throttled, replacement counts as completed when that fetch completes (joining itself does not cause a new homepage fetch).
+- If it ends without a fetch actually running (the joined fetch failed, or no fetch ran because of fetch-failure cooldown), the throttle record is rolled back, so the next background replacement can happen that much sooner. If a fetch it started itself failed, the record is not rolled back.
+- The failure-cache entry is deleted only if replacement actually completed and the refusing route's failure record is still the one recorded by that round.
+  - On the next round that route is re-fetched, but a body already stored is answered from until its deadline (see [Body cache retention](#body-cache-retention)); which session is used depends on the pool rotation and is not necessarily the replacement session.
 
-#### 走らない場合
+#### When it does not run
 
-- 次の場合は背景差し替えは走りません。
-  - 失敗キャッシュ命中による拒否
-  - セッションなしで取得した経路の拒否
-  - 年齢制限・地域制限（[取得経路](#取得経路)）
-  - 未知の再生可否ステータス
-  - 差し替え対象が既に差し替え済みの場合（スロットルも消費しません）
-- スロットル中でも差し替えが進行中なら、その取得に合流し、応答とは別に着地を待って、実際に差し替わった場合に限り失敗キャッシュの削除に使います。進行中の取得がなければ、スロットル中は差し替えも失敗キャッシュの削除も行われません。クールダウンの窓は背景差し替えを止めません。
+- Background replacement does not run in the following cases.
+  - A refusal due to a failure-cache hit
+  - A refusal on a route fetched without a session
+  - An age restriction or region restriction ([Fetch routes](#fetch-routes))
+  - An unknown playability status
+  - When the replacement target has already been replaced (the throttle is not consumed either)
+- Even while throttled, if a replacement is in progress, that fetch is joined and its completion is awaited separately from the response, and it is used for failure-cache deletion only if replacement actually happened. If there is no in-progress fetch, then while throttled neither replacement nor failure-cache deletion is performed. The cooldown window does not stop background replacement.
 
-## 失敗キャッシュ
+## Failure cache
 
-失敗した経路の取得は、失敗した時点から動画ごとに原則15秒間キャッシュされ、その間は同じ経路を再取得しません。ただし課金額が失敗キャッシュのバイト予算全体より大きい失敗は記録されず、繰り返し再取得されます（[失敗キャッシュの予算](#失敗キャッシュの予算)）。制限の回答でも同じです。外向きステータスを持たない内部エラーは失敗キャッシュに記録されません。外向きに表面化するかは判定の優先順位によります。未知の再生可否ステータスとHTTP 429も、例外に当たらなければ15秒です。同じ動画への繰り返しリクエストでは、窓の間は失敗経路への上流取得が0回になります。失敗キャッシュに命中しただけの拒否では、セッション差し替えリトライも背景差し替えも行われません。
+A failed route fetch is generally cached per video for the usual period in [Caching and state](api.md#caching-and-state) from the time of failure, and during that time the same route is not re-fetched. A failure whose counted size exceeds the entire failure-cache counted-size budget, however, is not recorded ([Failure cache budget](#failure-cache-budget)): with no entry recorded for that route and video, the route is re-fetched on the next request, while an entry already recorded is left in place by the over-budget attempt and can still be replayed until it expires, is evicted, or is deleted. The same applies to restriction answers. Internal errors with no status of their own are not recorded in the failure cache; whether they surface to the caller follows [Decision priority](api.md#decision-priority): below every known status, as a 500 only when no known status other than 404 is present, and hidden when another route produces a usable response. A local-resource failure (a fetch failing on the in-flight decoded-byte budget) is not recorded either: it says nothing about the route, and the route is re-fetched on the next request. A failure also does not land over a fetch result for the same route fetched at or after the failure moment. An unknown playability status and HTTP 429 also use the usual period unless an exception applies. For repeated requests for the same video, there are no upstream fetches to the failed route during the window. A refusal that is only a failure-cache hit triggers neither session-replacement retry nor background replacement.
 
-60秒になる例外は次の2つです。
+The long failure window in [Caching and state](api.md#caching-and-state) applies in two cases.
 
-- 両主経路が404の場合（下記の期限の整列を含みます）。最終予備IOS_PRODUCERの失敗記録は整列に入りません。
-- 年齢制限・地域制限の回答の場合。その回答の失敗記録が60秒保持されます。最終予備自身が制限を返した場合も60秒です。同じラウンドの他の経路の失敗記録は、両主経路404の整列に当たる場合を除き、通常の15秒です。
+- To an adaptive route that returned 404 when both main routes returned 404. An adaptive route whose failure in that round was not a 404, and the final fallback IOS_PRODUCER's failure record, do not take the long window on that ground.
+- For an age-restriction or region-restriction answer. That answer's failure record is retained for the long window. The same applies when the final fallback itself returned a restriction. Other routes' failure records in the same round use the usual period, except where the 404 case above applies.
 
-- 期限は失敗した時点から数え、ラウンドの終了時刻で後ろ倒しされません（両主経路404の整列を除きます）。
-- 部分的に成功して200を返した場合も、失敗した経路分は記録されます。
-- 経路の取得が成功すると、その経路の失敗記録は削除されます。取得結果キャッシュ命中で成功した場合も同じです。組み立て時点で期限切れ除外された経路も、成功した時点で失敗記録は削除済みで、新たな失敗記録は残りません。
-- 例外は次の場合です。
-  - 新規の拒否に対するセッション差し替えリトライは、自ら記録した失敗キャッシュを迂回して再取得します（失敗キャッシュ命中だけではリトライ自体が始まりません）。
-  - 失敗キャッシュが件数・バイト予算のLRU破棄で期限前に消えた場合は再取得されます（上限は[状態と上限](state-and-limits.md)）。
-  - 部分的な拒否時の背景セッション差し替えが実際に完了し、その経路の失敗記録がそのラウンドの記録したまま残っている場合に限り、その失敗記録は削除され、次回リクエストで再取得されます（ただし完全セットの本文がキャッシュされている間は、その本文から応答され、再取得されません。完全セット本文の破棄条件は[完全セット](#完全セット)を参照してください）。
-  - 進行中の差し替えもなくスロットル中で着地しなかった場合、差し替えが失敗した場合、差し替え対象のセッションが既に別のリクエストで差し替え済みだった場合は記録が残ります。
-- 両主経路が404の場合は、IOSの成否によらず主経路の失敗記録が60秒間キャッシュされます。IOSが拒否・制限等で失敗した場合はその記録も60秒です。最終予備の失敗記録は、制限の回答でない限り15秒です。期限は主経路とIOSのうち最も遅いものに揃えられるため、早く失敗した方は自身の失敗時点から60秒を超えて保持されることがあります。
-  - 片方が失敗キャッシュ命中・もう片方が新規404だった場合は、命中側の期限も新規側に揃えられます（交互に再取得しません。揃えられた側は、自身の失敗時点から数えると60秒を超えて保持されることがあります）。命中側の記録が新規取得の間に期限切れで消えていた場合は、揃えた期限で作り直されます。
-  - 命中だけが続く場合は期限は延び続けません（IOS記録の期限が後ろにある場合の整列で、一度だけ延びることがあります）。
+- The expiry is counted from the time of failure and is not pushed back to the round's end time or to another route's expiry.
+- Even a partially successful round returning 200 records its failed routes.
+- When a route fetch succeeds, that route's failure record from before the success is deleted; a newer or same-moment record standing for the route is not deleted by that success. The same applies when it succeeds via a fetch-result cache hit. A route excluded as expired at assembly time has likewise had its earlier failure record deleted at the point of success, and no new failure record is left for the exclusion itself.
+- The exceptions are as follows.
+  - A session-replacement retry for a new refusal bypasses that route's failure cache and re-fetches (a failure-cache hit alone never starts a retry in the first place).
+  - If the failure-cache entry is evicted before expiry under the count or counted-size budget, the route is re-fetched (for the limits, see [State and limits](state-and-limits.md)).
+  - Only if background session replacement actually completed and that route's failure record is still the one recorded by that round is the record deleted, so the route is re-fetched on the next round (a body already stored stands until its deadline; see [Body cache retention](#body-cache-retention)).
+  - The record remains if background replacement was throttled and did not run and no replacement was in progress to join, if the replacement fetch failed, or if the replacement-target session had already been replaced by another request.
+- When both main routes return 404, the main routes' failure records use the long window regardless of IOS's outcome, and IOS's record does too only if IOS itself returned 404. An IOS failure that is not a 404 keeps its own period, as does the final fallback's failure record, unless either is a restriction answer. Each record expires after its own window from its own time of failure.
+  - If one side is a failure-cache hit and the other is a new 404, the hit side keeps its original expiry and may lapse first, so a later request can re-fetch that side alone while the other routes replay. If the hit side's record expired and was swept, or was deleted while live, during the fetch, it is not recreated or revived.
+  - Repeated hits alone do not extend the expiry.
 
-## 同時実行の制限
+## Concurrency limit
 
-- player取得の同時実行数には上限があります（[状態と上限](state-and-limits.md)）。超過分は上限のないキューで順番待ちになり、拒否はしません。
-  - 予備経路・最終予備・セッション差し替えリトライの取得は、新規ラウンドの主経路より優先されます。
-  - ただし待機中の主経路がある状態で優先実行が続いたら、次は待機中の主経路が実行されるため、主経路が飢餓することはありません（連続数の上限は[状態と上限](state-and-limits.md)。待機中の主経路がない間の優先実行はこの連続数に数えません）。
-  - 呼び出し元ごとのレート制限ではありません。
-  - キューで待つ間に合流リクエストが全て切断したジョブは、実行されずに破棄されます。
-- セッション取得は別途カウントされません。初回セッション解決は取得ラウンドの中で行われ、その間はジョブごとに枠を占有します（両主経路が新規取得なら最大2枠です）。
-- player取得1回あたりの総期限は、順番待ちとセッション解決の時間を含みません（セッション解決には別途上限があります。数値は[状態と上限](state-and-limits.md)）。
-- 同じ動画への同時リクエストは1回の取得ラウンドを共有します。
-  - 切断で中断されたラウンドの後は、後始末の完了と切断からの猶予時間の経過までは同じ動画の新規取得を開始せず、到着したリクエストは合流して待機します（猶予は[状態と上限](state-and-limits.md)）。
-  - 待機が終われば通常通り判定され、キャッシュ命中で応答されることも、新規取得が始まることもあります（待機自体が失敗キャッシュの再生になることはありません）。
-  - この切断後の待機記録には件数上限があり、超えた場合は古いものから破棄されます（破棄が効くのは後から到着したリクエストだけで、既に待機中のラウンドの待機は解けません。破棄後に到着したリクエストは待機なしに新規取得が始まります）。
+- There is a limit on the number of concurrent player fetches (for the number, see [Concurrency and wait time](api.md#concurrency-and-wait-time)). The excess queues in an unbounded queue and is not refused.
+  - Fetches for the fallback route, the final fallback, and session-replacement retries take priority over the main routes of a new round.
+  - However, if priority jobs keep running while a main route is waiting, the waiting main route runs next, so main routes do not starve (for the limit on consecutive priority runs, see [State and limits](state-and-limits.md); priority runs while no main route is waiting do not count toward it).
+  - It is not a per-caller rate limit.
+  - A job whose joined requests all disconnected while it was waiting in the queue is discarded without being executed.
+- Session fetches are not counted separately. Initial session resolution happens inside the fetch round, and a concurrency slot is held per job during it (at most one per main route, so two when both main routes are new fetches).
+- The overall deadline per player fetch does not include queueing time or session resolution time (session resolution has a separate limit; for the numbers, see [State and limits](state-and-limits.md)).
+- Simultaneous requests for the same video share one fetch round.
+  - After a round interrupted by disconnection, no new fetch for the same video is started until cleanup completes and a grace period from the disconnection has elapsed; arriving requests that enter a fetch round join and wait, while a body-cache hit is answered without entering a round (for the grace period, see [State and limits](state-and-limits.md)).
+  - When the wait ends, handling proceeds as usual; the request may be answered by a cache hit, a new fetch may start, or the usual failure-cache judgment may replay a recorded failure (the wait itself is not that replay).
+  - These post-disconnection wait records have a count limit, and when it is exceeded they are discarded oldest first (discarding affects only requests arriving later; a round already waiting is not released. A request arriving after its record was discarded starts a new fetch with no wait, unless a round already waiting on that record is still in flight, which it joins and waits with).
 
-## キャッシュ
+## Caches
 
-状態の保持場所とスケーリングへの影響は[状態とスケーリング](deployment.md#状態とスケーリング)を参照してください。ここでは課金と保持期間を説明します。件数・予算の数値は[状態と上限](state-and-limits.md)が正です。
+For where state is held and the impact on scaling, see [State and scaling](deployment.md#state-and-scaling). This section explains how entries are counted against the budgets and how long they are retained. See [State and limits](state-and-limits.md) for the count and budget numbers.
 
-### 件数とバイト予算
+### Counts and counted-size budgets
 
-取得結果キャッシュ・失敗キャッシュ・本文キャッシュはいずれもLRUで破棄され、いずれも件数上限とは別にバイト予算を持ちます。予算はキャッシュごとに別々で、互いに流用されません。
+The fetch-result cache, failure cache, and body cache are all evicted by LRU, and all have a counted-size budget separate from the count limit. The budgets are separate per cache and are not shared between them. One counted-size definition applies to all three: the entry charge (`entryCharge`) is the key's length plus the retained value charged per node occurrence — a fixed charge of 128 for each container, scalar, string, and Buffer node, plus string lengths in UTF-16 code units and a Buffer's actual byte length; object keys are charged by length only, with no node charge. The subsections below state only what each cache retains; the charge, the budgets' separation, and the disposition are the shared ones in this section. One disposition also applies to all three: expired entries are cleaned up at insertion, an entry already expired at insertion or charged over the whole budget is not retained and evicts no live entry (a standing entry for the same key stays), and otherwise entries are evicted oldest first until both bounds hold. Two exceptions apply. The body cache's gzipped form: when the entry holding only the uncompressed form fits but the counted size of the two forms together exceeds the whole budget, only the gzipped form is dropped. And a late-landing older round never overwrites a newer standing entry in any of the three caches: the fetch-result cache judges by fetch time, the failure cache by failure time, and the body cache by round sequence (taken at round start, so a round that started earlier is the older one however late it builds). An equal time or sequence does not replace either, and deletions are likewise conditioned: dropping an expired source deletes only that exact fetch-result entry, and a success deletes only a failure record from before it.
 
-#### 取得結果キャッシュの予算
+#### Fetch-result cache budget
 
-- 件数上限とは別にバイト予算があり、課金額の合計が予算内に収まるよう古いものから破棄されます。
-- 課金は、保持する値の中の文字列（オブジェクトのキーを含む）の長さの合計です。長さはUTF-16コードユニット数（`String.length`）で、バイト数ではありません。予算の数値も同じ単位で数えます。実際の保持メモリが予算と一致することは保証されません。コンテナと数値・真偽値・`null` は課金されず、共有参照は出現ごとに課金されます。
-- 課金額が予算全体より大きい1件は保持されず、その挿入で他のエントリが破棄されることも、同じキーの既存エントリが消えることもありません。保持されなかった場合も、本文キャッシュの期限計算にはその取得結果の期限が使われます。
-- 保持するのは整形と検証に使うフィールドのみです（タイトル・長さ、`expiresInSeconds`、形式の対象フィールドと音声トラックの対象フィールド）。上流応答の残りの部分は保持しません。
+- The retained value is an object graph, charged per node occurrence as above, plus the lengths of the strings in the value. String length is the number of UTF-16 code units (`String.length`), not bytes, and the budget figure is counted in the same unit. The estimate is not a guarantee that actual retained memory (heap use) matches the budget. Shared references are charged per occurrence.
+- Even when an entry is not retained under the shared disposition above, that fetch result's expiry is used in computing the body-cache expiry.
+- Only the fields used for shaping and validation are retained (the title and duration, `expiresInSeconds`, the relevant fields of formats, and the relevant fields of audio tracks). The rest of the upstream response is not retained.
 
-#### 失敗キャッシュの予算
+#### Failure cache budget
 
-- 件数上限とは別にバイト予算があり、課金額の合計が予算内に収まるよう古いものから破棄されます。
-- 課金は、キー（経路名と動画ID）・エラーメッセージ（理由の全文を含みます）・制限種別の文字列長の合計です。長さは取得結果キャッシュと同じくUTF-16コードユニット数で、実際の保持メモリが予算と一致することは保証されません。理由は切り詰められません。
-- 課金額が予算全体より大きい1件は保持されず、その挿入で他のエントリが破棄されることも、同じキーの既存エントリが消えることもありません。
-- 予算8MiB相当と、予算全体より大きい1件を保存しない処分は設計選択です。
+- The retained entry holds the error itself (its status, message including the full reason, and, when present, the upstream status and restriction kind) with its failure and expiry times. It is charged as the key's length plus the shared definition applied to an array holding the message and, when present, the restriction kind: the fixed node charges for that array and each string, and the strings' lengths in UTF-16 code units. There is no guarantee that actual retained memory matches the budget.
 
-#### 本文キャッシュの予算
+#### Body cache budget
 
-- 件数上限とは別にバイト予算があり、課金額の合計が予算内に収まるよう古いものから破棄されます。
-- 課金は平文とgzip形式の実バイト長です。gzip形式は必要になった時点で作られて課金に加わり、その時点で破棄が起こることがあります。gzip形式が平文と併存するエントリはその分も課金されるため、保持できる件数は減ります。
-- 平文だけで予算全体より大きい本文は保持されず、その保存の試みで期限切れでない他のエントリが破棄されることはありません（保存時と予算執行時（gzip着地の再課金を含みます）に期限切れエントリは掃除されます）。保存に失敗した場合（予算超過・期限切れ・古いラウンド・世代不一致）も既存の本文エントリは消えません。平文が予算内でも平文とgzipの合計が予算を超える場合は、再課金で最古のエントリ（自分自身の場合を含みます）が破棄されることがあります。
+- The retained value is an array holding the uncompressed body and, when retained, the gzipped form. It is charged under the shared definition above: the key's length, the fixed node charges for the array and each form, and each form's actual byte length. The gzipped form is created when needed (except on later hits in the over-budget case below, which are served uncompressed without recompressing); when it is retained, it is added to the counted size, and eviction may occur at that point. An entry holding both forms is counted for both, so fewer entries can be retained.
+- A body whose counted size holding only the uncompressed form is larger than the entire budget is not retained, and that storage attempt does not evict other unexpired entries (expired entries are cleaned up at storage time and at budget enforcement time, including when the counted size is recalculated as the gzipped form arrives). Even if storage fails (over budget, expired, an old round, generation mismatch), an unexpired existing body entry is not displaced; an expired existing entry may be removed by the expired-entry cleanup above. If the counted size holding only the uncompressed form is within budget but the counted size of the two forms together exceeds the entire budget, the gzipped form is not retained: the uncompressed form stays cached, later gzip-accepted hits are served the uncompressed form without recompressing it, and no other unexpired entries are evicted for that gzipped form (expired entries may still be cleaned up as above). If the counted size of the two forms together fits within the entire budget, recalculating the counted size when the gzipped form is retained may still evict the oldest entry (including itself) to bring the total within budget.
 
-取得中の上流レスポンス・整形や圧縮の作業中データ・順番待ちのリクエストなど、キャッシュ予算の外にある状態のメモリは上記の予算に含まれません（[状態と上限](state-and-limits.md)）。
+Memory for state outside the cache budgets, such as upstream responses being fetched, working data for shaping and compression, and queued requests, is not included in the above budgets ([State and limits](state-and-limits.md)).
 
-### 本文キャッシュの保持期間
+### Body cache retention
 
-本文キャッシュの対象と保持期間は、セットの完全性で分かれます。期限の決め方の表は[キャッシュ期限の決め方](state-and-limits.md#キャッシュ期限の決め方)です。
+What the body cache holds, and for how long, depends on set completeness. For the table of how expiries are decided, see [How cache expiries are decided](state-and-limits.md#how-cache-expiries-are-decided).
 
-#### 完全セット
+#### Complete set
 
-トラック完全経路（VISIONOS、失敗時または片グループ補完時のIOS）とANDROID_VRのそれぞれが映像・音声の両グループを持って応答したセットが対象です（取得結果キャッシュから組み立てられたものを含みます）。
-片方が映像・音声の両グループを持ち、もう片方が404の場合も完全セットとして扱いますが、ANDROID_VR側が完全な場合はVISIONOSとIOSの両方が404の場合のみです。IOSが完全でANDROID_VRが404の場合は、VISIONOSが拒否等で失敗していても完全セットになります。VISIONOSが404でもIOSが応答して両グループを持たない場合や、IOSが404以外で失敗した場合は部分セットです。最終予備だけの応答は、両グループを持っていても部分セットです。
+A complete set is one where each of the track source and ANDROID_VR is still valid at assembly time with both the video and audio groups (including sets assembled from the fetch-result cache). The track source is VISIONOS if it is still valid at assembly, even if it has only one of the two groups; otherwise it is IOS if IOS is still valid then. Thus a VISIONOS excluded as expired at assembly does not take that role, and an IOS response that filled in the missing group can take its place; while VISIONOS remains valid, such an IOS response does not.
+A case where one side is still valid at assembly with both video and audio groups and the other side is a 404 is also treated as a complete set, but when the ANDROID_VR side is complete, only when both VISIONOS and IOS are 404. When IOS is still valid at assembly with both groups and ANDROID_VR is 404, it is a complete set even if VISIONOS failed by refusal or the like. When VISIONOS is 404 but IOS is still valid at assembly without both groups, was excluded as expired at assembly, or failed with something other than 404, it is a partial set. A response from only the final fallback is a partial set even if it has both groups.
 
-- 保持期間は、生存した全経路（最終予備を含みます）の取得結果キャッシュの残り期間（URLの残り有効期間で頭打ち）のうち最も早いものを超えません。失敗した経路を伴う場合は、最終予備を含め失敗記録の期限のうち最も早いものも上限になります。失敗した経路を伴う完全セット（片方が404、または完全な交代経路の横で拒否等により失敗した場合）は、部分セットと同じく、その失敗記録の残り期間までしか保持されません。失敗記録のない失敗を伴う完全セットは本文キャッシュされません。
-  - 取得元がバイト予算やLRU破棄で保持されなかった場合も、期限の計算は同じ上限で行われ、本文だけがその期限まで残ることがあります。
-- 完全セットの本文がキャッシュされている間は、背景差し替えの完了で失敗記録が削除されても本文は破棄されず、次回リクエストも再取得にはならずキャッシュから応答されます。完全セットの本文が破棄されるのは、期限切れ、LRU・バイト予算による破棄、より新しい本文への置き換えに限られます。拒否になった経路の再取得は、そのいずれかで本文がなくなるまで行われません。
+- Retention does not exceed the earliest of the remaining fetch-result cache periods (capped by the remaining URL validity period) of all surviving routes (including the final fallback). When a failed route is also present, the earliest expiry among the failure records, including the final fallback's, is also an upper bound. A complete set accompanied by a failed route (one side is 404, or a failure by refusal or the like alongside a complete takeover route) is retained, like a partial set, only for that failure record's remaining period. A complete set accompanied by a failure with no failure record is not body-cached.
+  - Even if the source was not retained due to the counted-size budget or LRU eviction, the expiry calculation uses the same upper bounds, and the body alone may remain until that expiry.
+- A stored body is discarded only on expiry, eviction by LRU or counted-size budget, or replacement by a newer body. Deletion of a failure record (including on completion of background replacement) does not drop it before its deadline.
 
-#### 部分セット
+#### Partial set
 
-部分セットも短期間だけ本文キャッシュされます。
+A partial set is also body-cached, but only for a short period.
 
-- 保持期間は、組み立て時点の失敗キャッシュの残り期間までです（期間の数値は[状態と上限](state-and-limits.md)が正です）。
-  - 失敗記録がLRU破棄で先に消えても本文はその期限まで残ります。
-  - 失敗した経路がない部分セットも、失敗キャッシュの通常期間までです。
-  - いずれも取得結果キャッシュの残り期間を超えません。
-- その動画の失敗キャッシュが背景セッション差し替えの完了で削除されると、保持中の部分セット本文は次回命中時に破棄されて再取得されます（それまでは本文エントリが予算を占有し続けます。期限切れ・世代記録の破棄でも同様に遅延削除です）（保存済みの本文は他の動画の削除では破棄されません。ただし保存前は、世代記録が無かった場合に他動画の削除でも本文が保存されないことがあります）。
-  - 本文の期限切れや、破棄判定に使う世代記録自体が件数上限で破棄された場合も、部分セット本文は破棄されます。
-- 次の部分セットは本文キャッシュされません。
-  - 失敗した経路のうち失敗キャッシュに記録されていないものを含むもの（記録された失敗と記録のない失敗が混ざる場合も同様です）。記録がないのは、期限切れ除外、組み立て前のLRU破棄や背景削除の着地、期限切れ掃除等の場合です。
-  - 応答を組み立てる時点でURL有効期間が経過して除外された経路を含むもの
-- 完全セット・部分セットに共通して、次の本文は保存されません。
-  - 計算した期限が保存時点で既に過ぎているもの
-  - 平文が本文キャッシュのバイト予算全体より大きいもの
-  - 既に保存されている本文の方が新しいラウンドのものの場合（古いラウンドの本文で置き換えません）
-  - 部分セットで、保存時点で世代記録が組み立て時点と一致しないもの（背景削除が着地した場合等）
+- It is retained for the failure cache's remaining period at assembly time (see [Caching and state](api.md#caching-and-state) for the period lengths).
+  - A partial set with no failed route is likewise kept for the failure cache's usual period.
+  - In all cases it does not exceed the remaining fetch-result cache period.
+- Deletion of that video's failure-cache entry, including on completion of background session replacement, does not discard a stored body; the body stands until its deadline, eviction, or replacement by a newer body.
+- The following partial sets are not body-cached.
+  - Those whose failed routes include one not recorded in the failure cache (the same applies when recorded and unrecorded failures are mixed). There is no record in cases such as expiry exclusion with no standing failure record for that route, LRU eviction or a background deletion completing before assembly, expiry cleanup, and so on.
+  - Those including a route excluded because its URL validity period had elapsed by the time the response was assembled, when no failure record for that excluded route is standing
+- The following bodies are not stored, whether complete or partial.
+  - Those whose computed expiry has already passed at storage time
+  - Those whose counted size holding only the uncompressed form is larger than the entire body-cache counted-size budget
+  - When the already-stored body is from a round that started later, or the same round (it is not replaced by an earlier-started round's body)
 
-#### 期限切れ経路の除外
+#### Excluding expired routes
 
-応答を組み立てる時点でURL有効期間が経過して除外された経路は失敗キャッシュには入らず、記録も残らないため、次回リクエストで通常通り再取得されます。そのラウンドでは予備経路（IOS／IOS_PRODUCER）の交代・片グループ補完・最終予備の発動条件は、除外された経路が応答していたものとして判定され、除外を理由に発動することはありません。除外を含む部分セットは本文キャッシュされません。
-応答した経路がすべて除外され、残りの経路も応答できなかった場合は502になります。他の経路が403（拒否または年齢制限）を返していても、この502が優先されます。新規の拒否があればクールダウンの開始判定と背景差し替えは行われますが、解除判定と新規成功の記録は行われません（暫定的に始まった窓は、開始判定で延長されない限り残ります）。
+A route excluded because its URL validity period had elapsed by the time the response was assembled does not enter the failure cache, and the exclusion itself leaves no record. When no failure record for that route is standing, it is re-fetched as usual on the next request, and a partial set including the exclusion is not body-cached. When a failure record for that route is standing, that record governs the next request as usual, and the partial set is body-cached on the same terms as any other partial set whose failed routes are all recorded. In that round, the trigger conditions for takeover by a fallback route (IOS / IOS_PRODUCER), single-group completion, and the final fallback are evaluated as if the excluded route had responded, and they never trigger because of the exclusion.
+If every responding route is excluded and the remaining routes also could not respond, the result is a 502. Even if another route returned 403 (a refusal or an age restriction), this 502 takes priority. If there is a new refusal, the cooldown start check and background replacement are performed; the excluded successes are expired, so they neither clear the window nor record a new success (a provisionally started window remains).
 
-## モジュール構成
+## Module layout
 
-表の範囲は本体（`server.js` と `src/` 配下）のみです。開発・CI用スクリプトは本体には含まれず、[開発](development.md#スクリプト一覧)を参照してください。
+The table covers the server code only (`server.js` and everything under `src/`). Development and CI scripts are not part of it; see [Development](development.md#scripts).
 
-| ファイル | 役割 |
+| File | Role |
 |---|---|
-| `server.js` | 配線、HTTPサーバー起動、ウォームアップ、段階的終了、CONNECTへの405応答、ソケット・応答数の追跡 |
-| `src/app.js` | ルーティング、入力検証、JSON応答、gzip、本文キャッシュ、切断検知 |
-| `src/service.js` | 経路選択、並列取得、合流、リトライ、クールダウン、失敗キャッシュ、完全／部分判定、本文期限と世代記録、切断後待機、背景差し替えの発動 |
-| `src/streams.js` | 適応形式の統合、重複排除、DRC除外、並び替え、URL／MIME検証、数値の読み取り、ペイロード組み立て、保持用コピーの切り詰め |
-| `src/player.js` | Innertube playerリクエスト、応答上限（[上流への接続と状態](#上流への接続と状態)） |
-| `src/session.js` | 訪問者セッションの2スロットプール、ホームページ取得とトークン走査・検証、背景差し替えのスロットルと履歴 |
-| `src/agent.js` | 共有keep-alive HTTPS agent、HTTP CONNECTプロキシトンネル、`HTTPS_PROXY` の検証 |
-| `src/limit.js` | 上流取得ジョブの同時実行制限と優先レーン |
-| `src/cache.js` | 汎用のTTL／LRU／バイト予算キャッシュ（取得結果キャッシュに使う。失敗・本文キャッシュはここにはない） |
-| `src/config.js` | 環境変数と設定用定数（本体の環境変数はここでのみ読む） |
-| `src/clients.js` | Innertubeクライアント定義 |
-| `src/decode.js` | 上流応答のContent-Encoding復号（単独のgzipのみ復号し、ヘッダーなし・`identity` は素通し、それ以外は不支持。生・復号後ともバイト上限つき） |
-| `src/drain.js` | 非200上流応答の背景ドレイン（keep-aliveソケット再利用） |
-| `src/errors.js` | HTTPステータス付きエラーと切断abortの判定 |
-| `src/hostname.js` | 解析済みURLホスト名の形式検証 |
-| `src/numeric.js` | 環境変数の数値テキストの形式検証 |
+| `server.js` | Wiring, HTTP server startup, warm-up, graceful shutdown, 405 response to CONNECT, tracking of sockets and response count |
+| `src/app.js` | Routing, input validation, JSON responses, gzip, body cache, disconnection detection |
+| `src/service.js` | Route selection, parallel fetching, joining, retries, cooldown, failure cache, complete/partial classification, body expiry, post-disconnection wait, triggering background replacement |
+| `src/streams.js` | Merging adaptive formats, deduplication, DRC exclusion, sorting, URL/MIME validation, reading numbers, payload assembly, trimming the retained copy |
+| `src/player.js` | Innertube player requests, response limits ([Upstream connections and state](#upstream-connections-and-state)) |
+| `src/session.js` | The visitor session pool, homepage fetching and token scanning/validation, background replacement throttling and history |
+| `src/agent.js` | Shared keep-alive HTTPS agent, HTTP CONNECT proxy tunnel, validation of `HTTPS_PROXY` |
+| `src/limit.js` | Concurrency limit and priority lane for upstream fetch jobs |
+| `src/cache.js` | Generic TTL/LRU/counted-size-budget cache (used for the fetch-result cache) and the counted-size accounting shared by all three caches |
+| `src/config.js` | Environment variables and configuration constants (the server code reads environment variables only here) |
+| `src/clients.js` | Innertube client definitions |
+| `src/decode.js` | Content-Encoding decoding of upstream responses (decodes a single gzip only, passes through no header, an empty value, and `identity`, anything else unsupported; byte limits both raw and after decoding) |
+| `src/drain.js` | Background draining of non-200 upstream responses (keep-alive socket reuse) |
+| `src/errors.js` | Errors with HTTP status, and detecting disconnection aborts |
+| `src/hostname.js` | Format validation of parsed URL hostnames |

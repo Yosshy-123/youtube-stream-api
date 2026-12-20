@@ -5,7 +5,8 @@
 // src/app.js / src/config.js), and the boot's process signal
 // handlers must not be shared with another test. Keep this file
 // to this one test; top-level requires stay free of src/ modules
-// (the shared helpers load no src/ module).
+// (the helpers this file imports, common and agent, load no
+// src/ module).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,10 +15,11 @@ const { request, freePort, waitFor } = require('../test-helpers/common');
 const { refusingProxy } = require('../test-helpers/agent');
 
 test('server.js also boots in-process and logs its listening port', async (t) => {
-  // The spawned boots in server.test.js cannot contribute coverage
-  // for the listen callback, so boot once in-process. The test
-  // points the boot warmup at a stub proxy that refuses CONNECT,
-  // so it fails fast and never touches the real network; it also
+  // Boot once in-process to verify the real boot: the listen
+  // log, the server timeouts, and that a post-listen error is
+  // logged without stopping serving. The test points the boot
+  // warmup at a stub proxy that refuses CONNECT, so it fails
+  // fast and never touches the real network; it also
   // owns the process.env/console/signal-listener changes below,
   // restored after -- including on failure, so a broken boot
   // cannot leak a listening server or handlers into the runner.

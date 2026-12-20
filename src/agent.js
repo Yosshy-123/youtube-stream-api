@@ -20,43 +20,42 @@ const PROXY_CONNECT_TIMEOUT_MS = 10_000;
 // one cumulative cap, so endless interim heads cannot make the
 // parser chew unboundedly before the deadline. A non-2xx final
 // head fails at once; its body is never read. Design choice.
-const MAX_CONNECT_RESPONSE_BYTES = 131_072;
-// Sized for the player concurrency cap plus the session pool,
-// so admitted fetches are not queued behind each other in
-// normal operation. Design choice.
-const MAX_SOCKET_COUNT = 16;
+const MAX_CONNECT_RESPONSE_BYTES = 128 * 1_024;
 // Pooled-socket idle lifetime, and delay before TCP keep-alive
 // probes (createAgent). Design choices.
-const SOCKET_IDLE_TIMEOUT_MS = 120_000;
+const POOLED_SOCKET_IDLE_TIMEOUT_MS = 120_000;
 const KEEP_ALIVE_PROBE_MS = 30_000;
+// Shared empty buffer for the CONNECT head parser's resets
+// and no-rest return; nothing mutates it.
+const EMPTY = Buffer.alloc(0);
 
-// Validate an HTTPS_PROXY value. Only http:// proxies (CONNECT
+// Validate an HTTPS_PROXY value. Only http proxies (CONNECT
 // is plaintext HTTP), with an explicit port: ":80" is stripped
 // by the URL parser, so the port is recovered from the raw
-// authority. The authority is read as written, never as the
-// parser would rewrite it: control characters (which the
-// parser strips), a backslash (which it reads as a delimiter)
-// and percent-encoding in the host (which it decodes into a
-// different spelling) are all startup errors. Percent-encoding
-// in the credentials is the one encoding that means what it
-// says, and is decoded below.
+// authority. Spellings the parser reads one way only are
+// taken as read (missing slashes after the scheme, a
+// percent-encoded host it decodes deterministically, an
+// IPv4 spelling it normalizes). What is refused is a
+// spelling whose written form names a different
+// destination from the parsed one: control characters
+// (which the parser strips) and a backslash (which it
+// reads as a delimiter). Percent-encoding in the
+// credentials is decoded below.
 // Checks: scheme spelling, well-formed host, explicit port,
 // usable credentials. Path/query/hash after the authority is
 // ignored — a proxy connection uses none of it.
 function parseProxyUrl(raw) {
   const invalid = () =>
     new Error('HTTPS_PROXY must be an http:// URL with an explicit port, e.g. http://127.0.0.1:8080');
-  // The parser accepts missing-slash spellings; the documented
-  // form is http://, and a missing slash is an error.
-  if (!/^http:\/\//i.test(raw)) throw invalid();
+  if (!/^http:/i.test(raw)) throw invalid();
   let url;
   try {
     url = new URL(raw);
   } catch {
     throw invalid();
   }
-  if (!isWellFormedHostname(url.hostname, { allowUnderscore: true })) throw invalid();
-  const afterScheme = raw.slice(raw.indexOf('://') + 3);
+  if (!isWellFormedHostname(url.hostname, { requireDot: false, allowUnderscore: true })) throw invalid();
+  const afterScheme = raw.slice(raw.indexOf(':') + 1).replace(/^\/+/, '');
   const authority = afterScheme.split(/[/?#]/, 1)[0];
   if (/[\x00-\x1f\x7f\\]/.test(authority)) throw invalid();
   // ":pass@" and a bare "@" are malformed, not anonymous.
@@ -74,7 +73,6 @@ function parseProxyUrl(raw) {
     if (i !== -1) portText = hostPort.slice(i + 1);
   }
   if (!portText || !/^\d+$/.test(portText)) throw invalid();
-  if (hostPort.includes('%')) throw invalid();
   const port = Number(portText);
   if (port < 1 || port > 65_535) throw invalid();
 
@@ -87,10 +85,10 @@ function parseProxyUrl(raw) {
     throw invalid();
   }
   // A colon in the decoded username (only via percent-encoding)
-  // would split the Basic credentials at the wrong place;
-  // control characters in the username are likewise startup
-  // errors.
-  if (/[:\x00-\x1f\x7f]/.test(username)) throw invalid();
+  // would split the Basic credentials at the wrong place, so
+  // it is a startup error. Other characters, control ones
+  // included, travel base64-encoded and are taken as stated.
+  if (username.includes(':')) throw invalid();
   const hostname = bareHost(url.hostname);
   return { hostname, port, username, password };
 }
@@ -187,7 +185,7 @@ function connectViaProxy(proxy, options, cb) {
   // delimiter the next chunk completes is searched again.
   let headChunks = [];
   let headBytes = 0;
-  let headTail = Buffer.alloc(0);
+  let headTail = EMPTY;
   let responseBytes = 0;
   // Bytes past the final head are never fed to the parser, so
   // they never count toward the cap.
@@ -197,8 +195,6 @@ function connectViaProxy(proxy, options, cb) {
       throw new Error('proxy CONNECT response too large');
     }
   };
-
-  const EMPTY = Buffer.alloc(0);
 
   // Returns bytes past a discarded interim head, else EMPTY.
   const consumeHead = (buf) => {
@@ -221,7 +217,7 @@ function connectViaProxy(proxy, options, cb) {
     const rest = total.subarray(headEnd + 4);
     headChunks = [];
     headBytes = 0;
-    headTail = Buffer.alloc(0);
+    headTail = EMPTY;
     if (statusCode === 101) {
       // Neither interim nor a tunnel: fail now.
       throw new Error('proxy CONNECT failed: malformed response');
@@ -281,17 +277,20 @@ function connectViaProxy(proxy, options, cb) {
   }
 }
 
-function createAgent(proxyUrl) {
-  // lifo reuses the warmest socket. timeout is pooled idle
-  // lifetime, not the in-flight bound (each request carries its
-  // own). keepAliveMsecs delays TCP probes on an idle socket,
-  // inside that lifetime.
+function createAgent(proxyUrl, maxSockets) {
+  // maxSockets is injected by server.js, sized there from
+  // the player concurrency cap and the session pool so
+  // admitted fetches are not queued behind each other in
+  // normal operation. lifo reuses the warmest socket.
+  // timeout is pooled idle lifetime, not the in-flight bound
+  // (each request carries its own). keepAliveMsecs delays TCP
+  // probes on an idle socket, inside that lifetime.
   const agent = new https.Agent({
     keepAlive: true,
-    maxSockets: MAX_SOCKET_COUNT,
+    maxSockets,
     keepAliveMsecs: KEEP_ALIVE_PROBE_MS,
     scheduling: 'lifo',
-    timeout: SOCKET_IDLE_TIMEOUT_MS,
+    timeout: POOLED_SOCKET_IDLE_TIMEOUT_MS,
   });
   if (!proxyUrl) return agent;
   const proxy = parseProxyUrl(proxyUrl);
@@ -299,4 +298,6 @@ function createAgent(proxyUrl) {
   return agent;
 }
 
+// parseProxyUrl is exported for its unit tests; production
+// reaches it only through createAgent.
 module.exports = { createAgent, parseProxyUrl };

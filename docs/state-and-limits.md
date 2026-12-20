@@ -1,61 +1,64 @@
-# 状態と上限
+# State and limits
 
-内部の状態・上限・期限の数値の正はこの文書です。利用側の契約として必要な数値は[APIリファレンス](api.md)、環境変数の既定値は[設定](configuration.md)、公開・運用の数値は[デプロイと運用](deployment.md)が正で、ここでは重複させず参照します。ここに並ぶ数値は設計選択であり、実測で最適化された値ではありません。仕組みの説明は[アーキテクチャ](architecture.md)を参照してください。
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/state-and-limits.md)
 
-## 主要な状態の一覧
+This document is the source of truth for the numbers for internal state, limits, and expiries. Numbers that are part of the caller-facing contract live in the [API reference](api.md), environment variable defaults in [Configuration](configuration.md), and numbers for public exposure and operations in [Deployment and operations](deployment.md); they are referenced here rather than duplicated. The numbers listed here are design choices, not values optimized by measurement. For an explanation of the mechanisms, see [Architecture](architecture.md). Cache budgets below are stated in MiB of counted units under the one definition in [Counts and counted-size budgets](architecture.md#counts-and-counted-size-budgets) (key length plus the retained value at 128 per node occurrence, with string and Buffer lengths as defined there), not as measurements of retained heap; only the body forms inside that charge and the decoded-byte figure are actual byte lengths.
 
-| 状態 | 上限 | 破棄・寿命 |
+One principle decides whether a bound exists: retained state and upstream input are bounded by count, counted size, bytes, concurrency, or time, whichever bounds the resource they hold — with three named exceptions. The number of waiters is unbounded: the concurrency bound and the per-fetch deadline bound the work itself, not how many requests wait for it, and excess requests simply queue. Records that exist only while their connection or round exists are likewise unbounded in count. And values derived from already-bounded input carry no separate bound (the format count and the final JSON, bounded by the player response limit; `CACHE_TTL_MS`, bounded in effect by the stream URLs' stated lifetime). Rows below that state no limit name the adjacent bound.
+
+## Main state inventory
+
+| State | Limit | Eviction / lifetime |
 |---|---|---|
-| 取得結果キャッシュ | 1,000件、192MiB相当（UTF-16コードユニット課金。[取得結果キャッシュの予算](architecture.md#取得結果キャッシュの予算)） | LRU。命中で鮮度が更新されます。挿入で上限を超えた場合に期限切れを掃除し、次に古いものから破棄します。タイマー掃除はありません |
-| 失敗キャッシュ | 1,000件、8MiB相当（UTF-16コードユニット課金。[失敗キャッシュの予算](architecture.md#失敗キャッシュの予算)） | LRU。命中と再記録で鮮度が更新されます。挿入時に期限切れを掃除します。成功と背景差し替え完了で削除されます |
-| 本文キャッシュ | 1,024件、64MiB（平文とgzip形式の実バイト長） | LRU。命中で鮮度が更新されます。保存時と予算執行時に期限切れを掃除します。gzip形式の着地で再課金され、破棄が起こることがあります |
-| 部分本文の世代記録 | 1,000件 | LRU。新規発行・命中・失敗削除・保存時の判定で鮮度が更新されます（既存記録を再利用して保存した場合も更新されます）。破棄された動画の部分本文は、次回命中時に破棄されます |
-| 進行中ラウンド | 上限なし（動画ごとに1件） | 完了、または合流リクエスト全員の切断で削除されます |
-| 切断後待機記録 | 1,000件 | 古いものから破棄します（再記録で最新化されます）。猶予の経過と後始末の完了で削除されます |
-| クールダウン免除記録 | 上限なし（窓を開始したラウンド分） | ラウンド終了で削除されます |
-| クールダウン窓 | 1件 | 失効、適応経路の新規成功による解除、延長で更新されます |
-| セッションプール | 2スロット | 巡回で選択します。期限切れは古いセッションを返しつつ背景で更新します |
-| 差し替え履歴 | 16件 | 古いものから破棄します。参照先は新しいセッションへ付け替えられます |
-| 取得待ちキュー（優先・通常レーン） | 上限なし | FIFO。優先レーンが先行し、待機中の通常ジョブがある状態で優先実行が4回続いたら次は通常ジョブを実行します |
-| 上流ソケットプール | 16件 | アイドル保持120秒、TCP keep-aliveプローブは30秒後からです |
-| 受信接続・処理中応答の記録 | 上限なし | 切断で削除されます |
-| 取得中の復号済みバイト予約（player取得のみ） | 合計32MiB | 取得の終了で解放されます。超えた取得が失敗します |
+| Fetch-result cache | 1,000 entries, 192 MiB of counted size (key length and the retained graph at 128 per node plus string lengths counted in UTF-16 code units, with object keys charged by length only and no node charge; [Fetch-result cache budget](architecture.md#fetch-result-cache-budget)) | LRU. A hit refreshes recency. Expired entries are cleaned up at insertion, then entries are evicted oldest first until both bounds hold. There is no timer cleanup |
+| Failure cache | 1,000 entries, 8 MiB of counted size (key length, the fixed node charges, and the retained strings counted in UTF-16 code units; [Failure cache budget](architecture.md#failure-cache-budget)) | LRU. A hit and re-recording refresh recency, except that re-recording the standing entry unchanged does not refresh recency, and a re-recording whose counted size exceeds the whole budget is not stored and refreshes nothing. Expired entries are cleaned up at insertion; an over-budget re-recording leaves any live standing entry in place. Deleted on success and on completion of background replacement |
+| Body cache | 1,000 entries, 64 MiB of counted size (key length, the fixed node charges, and the uncompressed and gzipped forms at actual byte length) | LRU. A hit refreshes recency. Expired entries are cleaned up at storage time and at budget enforcement time. The counted size is recalculated when a gzipped form is retained, which may cause eviction; if the counted size of the uncompressed and gzipped forms together exceeds the entire budget, the gzipped form is not retained, no other unexpired entries are evicted for it, and later gzip-accepted hits are served the uncompressed form without recompressing it |
+| In-progress rounds | No limit (1 per video) | Deleted on completion, or when all joining requests disconnect |
+| Post-disconnection wait records | 1,000 entries | Evicted oldest first (re-recording makes them newest). Deleted when the grace period has elapsed and cleanup has completed |
+| Cooldown exemption records | No limit (for the rounds that started a window) | Deleted at the end of the round |
+| Cooldown window | 1 | Updated by expiry and by clearing as described below |
+| Session pool | 2 slots | Selected in rotation. On expiry, the old session is returned while it is refreshed in the background |
+| Replacement history | 16 entries | Evicted least-recently-referenced first. References are re-pointed to the new session |
+| Fetch wait queue (priority and normal lanes) | No limit | FIFO. The priority lane goes first, and after 4 consecutive priority runs while a normal job is waiting, the next job executed is a normal job |
+| Upstream socket pool | 16 | Idle retention 120 seconds; TCP keep-alive probing starts after 30 seconds |
+| Records of received connections and in-progress responses | No limit | Deleted on disconnection |
+| Decoded-byte reservations during fetching (player fetches only) | 32 MiB of actual bytes in total | Released at the end of the fetch. A fetch exceeding it fails |
 
-## 取得・接続の上限
+## Fetch and connection limits
 
-| 対象 | 上限 |
+| Target | Limit |
 |---|---|
-| player取得の同時実行 | 数値は[同時実行と待ち時間](api.md#同時実行と待ち時間)が正です。超過分は上限のないキューで順番待ちになります |
-| player取得1回の総期限 | 3秒（順番待ちとセッション解決を含みません） |
-| セッション差し替えリトライ | 最大2回、250ms→750msのバックオフ＋100ms未満のジッター |
-| クールダウンの窓 | 20秒 |
-| 背景セッション差し替えの開始間隔 | スロットごとに60秒 |
-| セッションの期限 | スロットごとに6時間と4.5時間 |
-| セッション取得1回の総期限／ソケット無通信 | 15秒／10秒 |
-| セッション取得失敗後の再取得禁止 | スロットごとに30秒 |
-| ホームページ走査 | 512KiB（生・復号後とも） |
-| player応答本文 | 8MiB（生・復号後とも）。取得中の復号済みチャンクの予約合計は上表のとおりです（連結済み本文・パース済みオブジェクト等は対象外） |
-| 上流応答のヘッダー部分（player・ホームページ） | 16KiB |
-| 受信リクエストラインとヘッダーの合計 | 16KiB（超えると431。[エラー](api.md#エラー)） |
-| CONNECT応答ヘッダー | 中間応答分を含む累計128KiB |
-| CONNECT＋TLSハンドシェイク | 10秒（より短いリクエスト期限があればそちら） |
-| 1経路の形式数 | 上限なし（player応答本文の上限で抑えられます） |
-| 非200応答本文の読み捨て | 64KiB／100msまで。超えた接続は破棄され、再利用されません |
-| `expiresInSeconds` | 下限は[APIリファレンス](api.md#expiresinseconds)が正です |
-| レスポンスgzip | 対象の下限は[Content-Encoding（gzip）](api.md#content-encodinggzip)が正です |
-| 受信接続の時間上限 | 数値は[同時実行と待ち時間](api.md#同時実行と待ち時間)が正です |
-| 終了の猶予 | 数値は[起動と終了](deployment.md#起動と終了)が正です |
-| 失敗キャッシュ | 期間は[キャッシュと状態](api.md#キャッシュと状態)が正です（機構は[失敗キャッシュ](architecture.md#失敗キャッシュ)） |
-| `CACHE_TTL_MS` | 既定値・受理形式は[設定](configuration.md)が正です。上限はありません |
+| Concurrent player fetches | See [Concurrency and wait time](api.md#concurrency-and-wait-time) for the number. The excess queues in an unbounded queue |
+| Overall deadline for one player fetch | 3 seconds (excluding queueing and session resolution) |
+| Session-replacement retry | At most 2 times, backoff of 250 ms → 750 ms |
+| Cooldown window | 20 seconds |
+| Minimum interval between background session replacement starts | 60 seconds per slot. Joining a replacement fetch already in progress starts nothing new and can complete sooner, and when a joined fetch fails or a cooling-down starter fetches nothing, the throttle record is rolled back, so the next background replacement can start sooner than this interval after the joined attempt |
+| Session expiry | 6 hours and 4.5 hours per slot |
+| Overall deadline for one session fetch / socket inactivity | 15 seconds / 10 seconds |
+| No re-fetch after a session fetch failure | 30 seconds per slot |
+| Homepage scan | 512 KiB (both raw and after decoding) |
+| Player response body | 8 MiB (both raw and after decoding). The total reservation for decoded chunks during fetching is as in the table above (the joined body, parsed objects, and so on are outside its scope) |
+| Header portion of upstream responses (player and homepage) | 16 KiB |
+| Total of received request line and headers | The same header-size limit as the upstream row above; see [Errors](api.md#errors) for the number (exceeding it gives 431) |
+| CONNECT response headers | Cumulative 128 KiB including interim responses |
+| CONNECT + TLS handshake | 10 seconds (or a shorter request deadline if there is one) |
+| Formats per route | No limit (bounded by the player response body limit) |
+| Draining of non-200 response bodies | Up to 64 KiB / 100 ms. A connection exceeding it is discarded and not reused |
+| `expiresInSeconds` | See the [API reference](api.md#expiresinseconds) for the lower bound |
+| Response gzip | See [Content-Encoding (gzip)](api.md#content-encoding-gzip) for the lower bound for eligibility |
+| Time limits for received connections | See [Concurrency and wait time](api.md#concurrency-and-wait-time) for the numbers |
+| Shutdown grace period | See [Starting and stopping](deployment.md#starting-and-stopping) for the number |
+| Failure cache | See [Caching and state](api.md#caching-and-state) for the periods (for the mechanism, see [Failure cache](architecture.md#failure-cache)) |
+| `CACHE_TTL_MS` | See [Configuration](configuration.md) for the default and accepted format. There is no upper limit |
 
-## キャッシュ期限の決め方
+## How cache expiries are decided
 
-| 対象 | 期限 |
+| Target | Expiry |
 |---|---|
-| 取得結果キャッシュ | 取得時刻（セッション解決の完了時点）＋ `CACHE_TTL_MS` と `expiresInSeconds` の短い方。命中で期限は延びません（LRUの鮮度のみ更新されます） |
-| 失敗キャッシュ | 失敗した時点から[キャッシュと状態](api.md#キャッシュと状態)の期間まで。整列により自身の失敗時点から通常の長い期間を超えることがあります |
-| 本文キャッシュ（完全セット） | 各経路の取得結果キャッシュ期限（URL期限と `CACHE_TTL_MS` の短い方で頭打ち）のうち最も早いもの。失敗した経路を伴う場合は失敗記録の期限も上限に加わります。失敗記録のない失敗を伴う場合は保存されません |
-| 本文キャッシュ（部分セット） | 完全セットと同じ上限に加え、失敗記録の期限のうち最も早いものまで。失敗した経路がない場合は組み立て時点から失敗キャッシュの通常期間までです。失敗記録のない失敗を含む場合は保存されません |
-| セッション | 設置時点＋スロットの期限。期限切れでも返され、背景で更新されます |
-| クールダウン | 開始・延長の時点から上表の窓の長さまで。適応経路の新規成功で解除されます（[免除と解除](architecture.md#免除と解除)） |
-| 切断後待機 | 切断から1秒の経過と、切断されたラウンドの後始末完了の遅い方まで |
+| Fetch-result cache | Fetch time (the point session resolution completed) plus the shorter of `CACHE_TTL_MS` and `expiresInSeconds`. A hit does not extend the expiry (only LRU recency is refreshed) |
+| Failure cache | From the time of failure, for the period in [Caching and state](api.md#caching-and-state) |
+| Body cache (complete set) | The earliest of each surviving route's fetch-result cache expiry (capped by the shorter of the URL expiry and `CACHE_TTL_MS`). When a failed route is also present, the failure records' expiries are also an upper bound. When accompanied by a failure with no failure record, it is not stored |
+| Body cache (partial set) | The same upper bounds as a complete set, and no later than the earliest of the failure records' expiries. When there is no failed route, the failure cache's usual period from assembly time, still capped by the fetch-result cache expiry above. When it includes a failure with no failure record, it is not stored |
+| Session | Installation time plus the slot's expiry. Returned even when expired, and refreshed in the background |
+| Cooldown | From the time it starts, for the window length in the table above. It is never extended. Cleared by a new adaptive-route success, except a new adaptive-route success in a round dominated by fresh refusals ([Exemptions and clearing](architecture.md#exemptions-and-clearing)) |
+| Post-disconnection wait | Until the later of 1 second after disconnection and completion of cleanup of the disconnected round |

@@ -1,6 +1,6 @@
 'use strict';
 // The Innertube player request.
-// fetchPlayer(videoId, client, resolveSession, { signal })
+// fetchPlayer(videoId, client, resolveSession, { signal, priorityLane })
 // returns the parsed response — the same call shape service.js
 // uses, so the limiter in server.js passes it through.
 // resolveSession is called when this fetch
@@ -21,19 +21,22 @@
 const { httpError, abortError, isAbortError } = require('./errors');
 const { decodeResponse } = require('./decode');
 const { drainErrorBody } = require('./drain');
-const { maxHeaderSizeBytes: MAX_HEADER_SIZE_BYTES } = require('./config');
 
 // Per-fetch cap on raw and decoded bytes alike (decode.js
 // enforces both); design choice.
 const MAX_RESPONSE_BYTES = 8 * 1_024 * 1_024;
-// Budget for the decoded chunks all in-flight fetches retain
-// together: the per-fetch cap does not bound that total, and
-// the fetch whose next chunk would cross this budget fails
-// instead of growing it. Only retained chunks are charged —
-// the concatenated body, its string form, the parsed object
-// and decoder-internal buffers are not — so this bounds one
-// named retention, not total heap. Design choice.
-const MAX_IN_FLIGHT_DECODED_BYTES = 32 * 1_024 * 1_024;
+// The in-flight decoded budget (config.js, injected) bounds
+// the decoded chunks all fetches retain together: the
+// per-fetch cap does not bound that total, and the fetch
+// whose next chunk would cross the budget fails instead of
+// growing it. That failure is local (localResourceFailure,
+// errors.js): it says nothing about the route, so service.js
+// neither records it in the failure cache nor counts it in
+// the cooldown denominator; the outward answer stays 502.
+// Only retained chunks are charged — the
+// concatenated body, its string form, the parsed object and
+// decoder-internal buffers are not — so it bounds one named
+// retention, not total heap.
 
 // Body prefix is static per client; built once.
 const bodyPrefixes = new WeakMap();
@@ -54,6 +57,7 @@ function createPlayerClient({
   timeoutMs,
   requestImpl,
   maxInFlightDecodedBytes,
+  maxHeaderSizeBytes,
 }) {
   let inFlightDecodedBytes = 0;
   return async function fetchPlayer(id, client, resolveSession, { signal }) {
@@ -103,13 +107,20 @@ function createPlayerClient({
       abandon = reject;
     });
     abandoned.catch(() => {});
+    // One signal for disconnect and deadline alike, handed to
+    // the proxy agent as proxyConnectSignal: a fetch abandoned
+    // by either must not start a CONNECT when the agent queue
+    // later reaches it.
+    const connectController = new AbortController();
     const onAbort = () => {
+      connectController.abort();
       destroyUpstream(abortError());
       abandon(abortError());
     };
     signal.addEventListener('abort', onAbort, { once: true });
     const deadlineTimer = setTimeout(() => {
       timedOut = true;
+      connectController.abort();
       destroyUpstream(new Error('upstream timeout'));
       abandon(httpError(502, 'upstream timeout'));
     }, timeoutMs);
@@ -119,19 +130,6 @@ function createPlayerClient({
 
     const run = async () => {
       const res = await new Promise((resolve, reject) => {
-        let settled = false;
-        const resolveResponse = (v) => {
-          if (!settled) {
-            settled = true;
-            resolve(v);
-          }
-        };
-        const rejectResponse = (e) => {
-          if (!settled) {
-            settled = true;
-            reject(e);
-          }
-        };
         req = requestImpl(
           {
             hostname: 'www.youtube.com',
@@ -139,16 +137,16 @@ function createPlayerClient({
             method: 'POST',
             agent,
             timeout: timeoutMs,
-            maxHeaderSize: MAX_HEADER_SIZE_BYTES,
+            maxHeaderSize: maxHeaderSizeBytes,
             // Node's agent does not forward `signal` to
-            // createConnection but forwards other options, so it
-            // also rides as proxyConnectSignal for the proxy
-            // agent: disconnect tears a pending CONNECT down
-            // instead of leaving it outside the socket limit.
-            // The deadline bounds CONNECT via request timeout,
-            // not this signal.
+            // createConnection but forwards other options, so
+            // the combined disconnect/deadline signal also rides
+            // as proxyConnectSignal for the proxy agent: either
+            // tears a pending CONNECT down instead of leaving
+            // it outside the socket limit, and an abandoned
+            // fetch queued in the agent starts no CONNECT.
             signal,
-            proxyConnectSignal: signal,
+            proxyConnectSignal: connectController.signal,
             headers: {
               'Content-Type': 'application/json',
               'Content-Length': Buffer.byteLength(body),
@@ -159,19 +157,19 @@ function createPlayerClient({
               ...(session?.visitorId ? { 'X-Goog-Visitor-Id': session.visitorId } : {}),
             },
           },
-          resolveResponse
+          resolve
         );
         // No 'timeout' handler: the deadline timer above is
         // armed first with the same timeoutMs, so socket
         // inactivity cannot fire before it. The timeout option
         // itself stays — the proxy agent reads it as its
         // CONNECT cap.
-        req.on('error', rejectResponse);
+        req.on('error', reject);
         // A 101 arrives as 'upgrade'; unlistened, the fetch
         // would sit out its deadline. Fail now.
         req.on('upgrade', (upgradeRes, socket) => {
           socket.destroy();
-          rejectResponse(new Error('upstream switching protocols'));
+          reject(new Error('upstream switching protocols'));
         });
         // Abort may have fired during creation. An aborted
         // request is not ended: nothing is sent.
@@ -221,7 +219,9 @@ function createPlayerClient({
           total += chunk.length;
           if (!reserveDecodedBytes(chunk.length)) {
             destroyUpstream(new Error('upstream response too large'));
-            throw httpError(502, 'upstream response too large');
+            const err = httpError(502, 'upstream response too large');
+            err.localResourceFailure = true;
+            throw err;
           }
           chunks.push(chunk);
         }
@@ -262,4 +262,4 @@ function createPlayerClient({
   };
 }
 
-module.exports = { createPlayerClient, MAX_IN_FLIGHT_DECODED_BYTES };
+module.exports = { createPlayerClient };

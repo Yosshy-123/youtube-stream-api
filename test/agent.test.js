@@ -8,13 +8,23 @@ const http = require('node:http');
 const tls = require('node:tls');
 const { createAgent, parseProxyUrl } = require('../src/agent');
 const { mock } = test;
-const { sleep, listen, waitFor } = require('../test-helpers/common');
-const { rawProxy, refusingProxy, connectOnce, stubTlsSocket } = require('../test-helpers/agent');
+const { sleep, listen, waitFor, testConfig } = require('../test-helpers/common');
+const { makeAgent, rawProxy, refusingProxy, connectOnce, stubTlsSocket } = require('../test-helpers/agent');
 
 test('no proxy -> plain keep-alive agent', () => {
-  const agent = createAgent(null);
+  const agent = makeAgent(null);
   assert.equal(agent.keepAlive, true);
-  assert.equal(agent.maxSockets, 16);
+  // Sized as server.js sizes it: player concurrency plus the
+  // session pool, with two spare (16 at the fixed values).
+  assert.equal(
+    agent.maxSockets,
+    testConfig.upstreamConcurrency + testConfig.sessionPoolSize + 2
+  );
+  // The injected size is the agent's bound, not a default
+  // of its own.
+  const small = createAgent(null, 3);
+  assert.equal(small.maxSockets, 3);
+  small.destroy();
   // Idle pooled sockets live 120s (timeout); keepAliveMsecs is
   // the TCP keep-alive probe delay, a separate 30s knob.
   assert.equal(agent.options.timeout, 120_000);
@@ -29,7 +39,7 @@ test('proxy CONNECT is issued with auth; a non-200 answer fails the connection',
     seen = { url: req.url, auth: req.headers['proxy-authorization'] };
     socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
   });
-  const agent = createAgent(`http://user:pass@127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://user:pass@127.0.0.1:${proxy.address().port}`);
   const err = await new Promise((resolve) => {
     agent.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, (e) => resolve(e));
   });
@@ -45,41 +55,41 @@ test('proxy CONNECT is issued with auth; a non-200 answer fails the connection',
     seen2 = req.headers['proxy-authorization'];
     socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
   });
-  const agent2 = createAgent(`http://user@127.0.0.1:${proxy2.address().port}`);
+  const agent2 = makeAgent(`http://user@127.0.0.1:${proxy2.address().port}`);
   await new Promise((resolve) => agent2.createConnection({ host: 'www.youtube.com', port: 443, timeout: 10_000 }, resolve));
   assert.equal(seen2, `Basic ${Buffer.from('user:').toString('base64')}`);
   agent2.destroy();
 
   // A password with no username (:pass@host) is a malformed
   // authority and a construction error, not anonymous auth.
-  assert.throws(() => createAgent('http://:pass@127.0.0.1:3128'), /HTTPS_PROXY/);
-  assert.throws(() => createAgent('http://@127.0.0.1:3128'), /HTTPS_PROXY/);
+  assert.throws(() => makeAgent('http://:pass@127.0.0.1:3128'), /HTTPS_PROXY/);
+  assert.throws(() => makeAgent('http://@127.0.0.1:3128'), /HTTPS_PROXY/);
 });
 
 test('a malformed proxy URL throws at construction, not per request', () => {
-  assert.throws(() => createAgent('not a url'));
+  assert.throws(() => makeAgent('not a url'));
   // Only plain-http proxies can take a CONNECT over a clear socket;
   // https/socks URLs are rejected instead of being silently misused.
-  assert.throws(() => createAgent('https://127.0.0.1:3128'), /http/i);
-  assert.throws(() => createAgent('socks5://127.0.0.1:1080'), /http/i);
-  assert.throws(() => createAgent('http://127.0.0.1:0'));
+  assert.throws(() => makeAgent('https://127.0.0.1:3128'), /http/i);
+  assert.throws(() => makeAgent('socks5://127.0.0.1:1080'), /http/i);
+  assert.throws(() => makeAgent('http://127.0.0.1:0'));
   // Malformed percent-encoding in the credentials is a construction
   // error too, not a per-request surprise.
-  assert.throws(() => createAgent('http://%E0%A4%A@127.0.0.1:3128'), /HTTPS_PROXY/);
-  assert.throws(() => createAgent('http://user:%E0%A4%A@127.0.0.1:3128'), /HTTPS_PROXY/);
+  assert.throws(() => makeAgent('http://%E0%A4%A@127.0.0.1:3128'), /HTTPS_PROXY/);
+  assert.throws(() => makeAgent('http://user:%E0%A4%A@127.0.0.1:3128'), /HTTPS_PROXY/);
 });
 
 test('a proxy URL without an explicit port throws at construction', () => {
-  assert.throws(() => createAgent('http://127.0.0.1'), /explicit port/);
+  assert.throws(() => makeAgent('http://127.0.0.1'), /explicit port/);
   // An explicitly written :80 counts as explicit even though the URL
   // parser strips the default port from .port.
-  const agent = createAgent('http://127.0.0.1:80');
+  const agent = makeAgent('http://127.0.0.1:80');
   agent.destroy();
   // Same for an IPv6 authority, whose colons must not be mistaken
   // for the port separator.
-  const v6 = createAgent('http://[::1]:80');
+  const v6 = makeAgent('http://[::1]:80');
   v6.destroy();
-  assert.throws(() => createAgent('http://[::1]'), /explicit port|HTTPS_PROXY/);
+  assert.throws(() => makeAgent('http://[::1]'), /explicit port|HTTPS_PROXY/);
 });
 
 test('a silent proxy (CONNECT or TLS stage) fails the connection at the 10s deadline', async (t) => {
@@ -101,7 +111,7 @@ test('a silent proxy (CONNECT or TLS stage) fails the connection at the 10s dead
       for (const s of sockets) s.destroy();
       proxy.close();
     });
-    const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+    const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
     mock.timers.enable({ apis: ['setTimeout'] });
     try {
       let outcome = 'still-pending';
@@ -153,7 +163,7 @@ test('CONNECT 200 hands the socket to TLS; success and TLS failure each settle e
     for (const s of proxySockets) s.destroy();
     proxy.close();
   });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
 
   let tlsOptions = null;
@@ -215,23 +225,20 @@ test('a path, query or hash after the proxy authority is ignored', () => {
   ]) {
     assert.equal(parseProxyUrl(url).port, 3128, url);
   }
-  // The scheme must still be spelled with its slashes.
-  assert.throws(() => parseProxyUrl('http:127.0.0.1:3128'), /HTTPS_PROXY/);
-  assert.throws(() => parseProxyUrl('http:/127.0.0.1:3128'), /HTTPS_PROXY/);
+  // Missing slashes after the scheme read the same authority.
+  assert.equal(parseProxyUrl('http:127.0.0.1:3128').port, 3128);
+  assert.equal(parseProxyUrl('http:/127.0.0.1:3128').port, 3128);
 });
 
 test('the raw proxy authority is judged as written, not as the URL parser rewrites it', () => {
-  // Each of these parses to something usable if the parser's
-  // rewriting is trusted -- a stripped tab, a backslash read
-  // as a slash, a percent-decoded host -- so the authority is
-  // refused as written.
+  // Each of these names a different destination as written
+  // than as parsed -- a stripped tab, a backslash read as a
+  // slash -- so it is refused.
   for (const url of [
     'http://127.0.0.1\t:3128', // control character the parser strips
     'http://us\ter:pass@127.0.0.1:3128',
     'http://127.0.0.1\\@evil.example:3128', // backslash in the authority
     'http://user:pa\\ss@127.0.0.1:3128',
-    'http://exa%6dple.com:3128', // percent-encoded host
-    'http://%31%32%37.0.0.1:3128',
     'http://127.0.0.1:65536', // out of range
     'http://127.0.0.1:abc', // not a port at all
     'http://127.0.0.1:', // empty port
@@ -243,9 +250,28 @@ test('the raw proxy authority is judged as written, not as the URL parser rewrit
   const parsed = parseProxyUrl('http://user%40name:pa%40ss@127.0.0.1:3128');
   assert.equal(parsed.username, 'user@name');
   assert.equal(parsed.password, 'pa@ss');
-  // A decoded control character in the password is kept as
-  // stated; only the username is judged (below).
+  // A percent-encoded host decodes deterministically to the
+  // hostname that is judged and connected to.
+  assert.equal(parseProxyUrl('http://exa%6dple.com:3128').hostname, 'example.com');
+  assert.equal(parseProxyUrl('http://%31%32%37.0.0.1:3128').hostname, '127.0.0.1');
+  // A decoded control character in a credential travels
+  // base64-encoded and is taken as stated.
   assert.equal(parseProxyUrl('http://user:pa%09ss@127.0.0.1:3128').password, 'pa\tss');
+  // IPv4 spellings the parser normalizes are taken in their
+  // normalized form, leading-zero octets included.
+  assert.equal(parseProxyUrl('http://010.0.0.1:3128').hostname, '8.0.0.1');
+  assert.equal(parseProxyUrl('http://127.000.0.1:3128').hostname, '127.0.0.1');
+  assert.equal(parseProxyUrl('http://010.0.0.1.:3128').hostname, '8.0.0.1');
+  assert.equal(parseProxyUrl('http://user:pass@010.0.0.1:3128').hostname, '8.0.0.1');
+  assert.equal(parseProxyUrl('http://%30%31%30.0.0.1:3128').hostname, '8.0.0.1');
+  assert.equal(parseProxyUrl('http://０１０.0.0.1:3128').hostname, '8.0.0.1');
+  assert.equal(parseProxyUrl('http://010。0。0。1:3128').hostname, '8.0.0.1');
+  assert.equal(parseProxyUrl('http://2130706433:3128').hostname, '127.0.0.1');
+  assert.equal(parseProxyUrl('http://0x7f000001:3128').hostname, '127.0.0.1');
+  assert.equal(parseProxyUrl('http://127.1:3128').hostname, '127.0.0.1');
+  assert.equal(parseProxyUrl('http://0x7f.1:3128').hostname, '127.0.0.1');
+  assert.equal(parseProxyUrl('http://0.0.0.0:3128').hostname, '0.0.0.0');
+  assert.equal(parseProxyUrl('http://01.example.com:3128').hostname, '01.example.com');
   // A leading-zero port is read as the port it spells.
   assert.equal(parseProxyUrl('http://127.0.0.1:03128').port, 3128);
   assert.equal(parseProxyUrl('http://[::1]:03128').port, 3128);
@@ -268,7 +294,7 @@ test('a pending CONNECT honors the request timeout and abort signal', async (t) 
     for (const s of sockets) s.destroy();
     proxy.close();
   });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
   t.after(() => agent.destroy());
 
   // A short per-request timeout caps the CONNECT deadline instead
@@ -306,7 +332,7 @@ test('a CONNECT stated without a finite timeout gets the full deadline, not an i
     // Silence: the CONNECT is never answered, so only the
     // deadline (or the abort below) can settle it.
   });
-  const agent = createAgent(`http://127.0.0.1:${proxy.address().port}`);
+  const agent = makeAgent(`http://127.0.0.1:${proxy.address().port}`);
   const controller = new AbortController();
   const outcomes = [undefined, Infinity].map((timeout) => {
     let settled = 'still-pending';
@@ -332,10 +358,10 @@ test('a CONNECT stated without a finite timeout gets the full deadline, not an i
   agent.destroy();
 });
 
-test('a decoded username containing a colon or control character is a construction error', () => {
+test('a decoded username containing a colon is a construction error', () => {
   assert.throws(() => parseProxyUrl('http://a%3Ab@127.0.0.1:3128'), /HTTPS_PROXY/);
-  assert.throws(() => parseProxyUrl('http://a%01b@127.0.0.1:3128'), /HTTPS_PROXY/);
-  assert.throws(() => parseProxyUrl('http://a%7Fb:pass@127.0.0.1:3128'), /HTTPS_PROXY/);
+  assert.equal(parseProxyUrl('http://a%01b@127.0.0.1:3128').username, 'a\x01b');
+  assert.equal(parseProxyUrl('http://a%7Fb:pass@127.0.0.1:3128').username, 'a\x7fb');
   // A colon inside the password is fine: it is the separator's job.
   assert.equal(parseProxyUrl('http://user:p%3Ass@127.0.0.1:3128').password, 'p:ss');
 });
@@ -348,7 +374,7 @@ test('any 2xx CONNECT answer establishes the tunnel', async (t) => {
   const { url } = await rawProxy(t, (socket) => {
     socket.write('HTTP/1.1 204 No Content\r\n\r\n');
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   const tlsStub = stubTlsSocket();
   tls.connect = () => {
@@ -364,7 +390,7 @@ test('a CONNECT whose signal is already aborted is never sent', async (t) => {
   const { state, url } = await rawProxy(t, (socket) => {
     socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
   });
-  const agent = createAgent(url);
+  const agent = makeAgent(url);
   t.after(() => agent.destroy());
   const controller = new AbortController();
   controller.abort();

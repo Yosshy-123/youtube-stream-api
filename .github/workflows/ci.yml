@@ -51,11 +51,12 @@ jobs:
             node: 24
           # The newest Node leg also runs with the coverage
           # flags, so the coverage gate rides the matrix
-          # instead of a separate job. The thresholds below are
-          # stated twice, here and in package.json's coverage
-          # script; the repository-config test pins the two
-          # statements equal, so they change together or not at
-          # all.
+          # instead of a separate job. The thresholds in the
+          # coverage step below are also stated in
+          # package.json's coverage script and in the
+          # development docs (both languages); the
+          # repository-config test pins every statement
+          # equal, so they change together or not at all.
           - os: ubuntu-latest
             node: 26
             coverage: true

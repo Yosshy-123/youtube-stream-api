@@ -4,7 +4,7 @@
 // read, grace period) the request is destroyed instead, so a
 // trickling body cannot hold a pooled socket. Both bounds are
 // design choices.
-const MAX_ERROR_BODY_BYTES = 65_536;
+const MAX_ERROR_BODY_BYTES = 64 * 1_024;
 const DRAIN_GRACE_MS = 100;
 
 function drainErrorBody(res, req) {

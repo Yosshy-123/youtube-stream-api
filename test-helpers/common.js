@@ -15,6 +15,28 @@ const realSetTimeout = setTimeout;
 const realClearTimeout = clearTimeout;
 const sleep = (ms) => new Promise((r) => realSetTimeout(r, ms));
 
+// Fixed copies of the production wiring values the harness
+// needs, stated once here. Tests and helpers take these
+// instead of requiring src/config, whose environment reading
+// (PORT, CACHE_TTL_MS, HTTPS_PROXY) would otherwise let the
+// ambient environment move or fail a test that only needs a
+// bound; the tests that judge config itself state the
+// environment explicitly (config.test.js, server-boot.test.js).
+const testConfig = {
+  maxHeaderSizeBytes: 16_384,
+  cacheMaxEntries: 1_000,
+  cacheMaxCharge: 192 * 1_024 * 1_024,
+  bodyCacheMaxEntries: 1_000,
+  bodyCacheMaxCharge: 64 * 1_024 * 1_024,
+  failureCacheMaxEntries: 1_000,
+  failureCacheMaxCharge: 8 * 1_024 * 1_024,
+  upstreamConcurrency: 12,
+  maxInFlightDecodedBytes: 32 * 1_024 * 1_024,
+  failureCacheMs: 15_000,
+  longFailureCacheMs: 60_000,
+  sessionPoolSize: 2,
+};
+
 // Poll until the condition holds, instead of sleeping a fixed
 // span and hoping it was long enough. The condition may be
 // async (a poll that itself asks the thing under test); it is
@@ -171,8 +193,7 @@ const freePort = () =>
   });
 
 module.exports = {
-  realSetTimeout,
-  realClearTimeout,
+  testConfig,
   sleep,
   waitFor,
   withDateOffset,

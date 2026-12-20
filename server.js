@@ -14,21 +14,40 @@ const http = require('node:http');
 const https = require('node:https');
 const config = require('./src/config');
 const { createAgent } = require('./src/agent');
-const { createPlayerClient, MAX_IN_FLIGHT_DECODED_BYTES } = require('./src/player');
+const { createPlayerClient } = require('./src/player');
 const { createSessionProvider, fetchSession } = require('./src/session');
 const { limitConcurrency } = require('./src/limit');
 const { createTtlCache } = require('./src/cache');
 const { createStreamService } = require('./src/service');
 const { createHandler, jsonResponseHeaders } = require('./src/app');
 
-const agent = createAgent(config.httpsProxy);
+// HTTP lifecycle bounds (design choices). Ordered
+// keepAlive < headers < request, so no bound caps an earlier
+// phase; receiving only, so a fully received request waiting
+// in the upstream queue is never reaped by them.
+const KEEP_ALIVE_TIMEOUT_MS = 75_000;
+const HEADERS_TIMEOUT_MS = 80_000;
+const REQUEST_TIMEOUT_MS = 90_000;
+// Reap stalled connections near their deadline.
+const CONNECTIONS_CHECKING_INTERVAL_MS = 5_000;
+const SHUTDOWN_SWEEP_INTERVAL_MS = 100;
+const SHUTDOWN_GRACE_MS = 10_000;
+
+// Socket pool sized from the admitted player fetches plus
+// the session pool, with two spare, so neither queues behind
+// the other in normal operation (design choice).
+const agent = createAgent(
+  config.httpsProxy,
+  config.upstreamConcurrency + config.sessionPoolSize + 2
+);
 const limitedPlayer = limitConcurrency(
   createPlayerClient({
     agent,
     apiKey: config.apiKey,
     timeoutMs: config.upstreamTimeoutMs,
     requestImpl: https.request,
-    maxInFlightDecodedBytes: MAX_IN_FLIGHT_DECODED_BYTES,
+    maxInFlightDecodedBytes: config.maxInFlightDecodedBytes,
+    maxHeaderSizeBytes: config.maxHeaderSizeBytes,
   }),
   config.upstreamConcurrency
 );
@@ -40,13 +59,13 @@ const fetchPlayer = (id, client, resolveSession, options) =>
 const cache = createTtlCache({
   ttlMs: config.cacheTtlMs,
   maxEntries: config.cacheMaxEntries,
-  maxBytes: config.cacheMaxBytes,
+  maxCharge: config.cacheMaxCharge,
 });
 const session = createSessionProvider({
   agent,
   poolSize: config.sessionPoolSize,
   maxAgeMs: config.sessionMaxAgeMs,
-  fetchImpl: fetchSession,
+  fetchImpl: (agent) => fetchSession(agent, config.maxHeaderSizeBytes),
 });
 const service = createStreamService({
   fetchPlayer,
@@ -55,12 +74,14 @@ const service = createStreamService({
   retryDelaysMs: config.retryDelaysMs,
   refusalCooldownMs: config.refusalCooldownMs,
   failureCacheMs: config.failureCacheMs,
-  goneCacheMs: config.goneCacheMs,
+  longFailureCacheMs: config.longFailureCacheMs,
+  failureCacheMaxEntries: config.failureCacheMaxEntries,
+  failureCacheMaxCharge: config.failureCacheMaxCharge,
 });
 
 const handler = createHandler(service, {
   bodyCacheMaxEntries: config.bodyCacheMaxEntries,
-  bodyCacheMaxBytes: config.bodyCacheMaxBytes,
+  bodyCacheMaxCharge: config.bodyCacheMaxCharge,
 });
 
 // In-flight count per socket, for shutdown. Pipelined requests
@@ -141,15 +162,10 @@ server.on('connect', (req, socket) => {
     ].join('\r\n')
   );
 });
-// Ordered keepAlive < headers < request, so no bound caps an
-// earlier phase. Receiving only: a fully received request
-// waiting in the upstream queue is never reaped by them.
-// Values are design choices.
-server.keepAliveTimeout = 75_000;
-server.headersTimeout = 80_000;
-server.requestTimeout = 90_000;
-// Reap stalled connections near their deadline (design choice).
-server.connectionsCheckingInterval = 5_000;
+server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
+server.headersTimeout = HEADERS_TIMEOUT_MS;
+server.requestTimeout = REQUEST_TIMEOUT_MS;
+server.connectionsCheckingInterval = CONNECTIONS_CHECKING_INTERVAL_MS;
 // A listen failure is a startup error: log and exit non-zero.
 // Once listening, the handler is replaced — a later server
 // error is not a listen failure and must not take a serving
@@ -182,17 +198,17 @@ function shutdown() {
   if (shuttingDown) process.exit(0);
   shuttingDown = true;
   server.close(() => process.exit(0));
-  server.closeIdleConnections();
-  for (const socket of sockets) destroyIfIdle(socket);
+  const sweepIdle = () => {
+    server.closeIdleConnections();
+    for (const socket of sockets) destroyIfIdle(socket);
+  };
+  sweepIdle();
   // Unref'd, like the force-exit timer: the listening server
   // and any live sockets hold the process; these only bound
   // the shutdown wait.
-  const sweep = setInterval(() => {
-    server.closeIdleConnections();
-    for (const socket of sockets) destroyIfIdle(socket);
-  }, 100);
+  const sweep = setInterval(sweepIdle, SHUTDOWN_SWEEP_INTERVAL_MS);
   sweep.unref();
-  setTimeout(() => process.exit(0), 10_000).unref();
+  setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref();
 }
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, shutdown);

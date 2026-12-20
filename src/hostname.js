@@ -7,7 +7,8 @@
 //
 // DNS names: labels of 1-63 chars, 253 total after stripping
 // one trailing dot (the only one allowed), alphanumeric with
-// interior hyphens only. requireDot refuses single-label
+// interior hyphens only. Both options are stated by every
+// caller. requireDot refuses single-label
 // names, which search domains could expand into an internal
 // name the URL never spelled. allowUnderscore is for the
 // operator-configured proxy, where a local name like
@@ -18,7 +19,7 @@ const net = require('node:net');
 // Strip IPv6 literal brackets; other hosts pass through.
 const bareHost = (host) => host.replace(/^\[(.*)\]$/, '$1');
 
-function isWellFormedHostname(hostname, { requireDot = false, allowUnderscore = false } = {}) {
+function isWellFormedHostname(hostname, { requireDot, allowUnderscore }) {
   if (hostname === '') return false;
   const host = bareHost(hostname).replace(/\.$/, '');
   // A colon names a host only inside a real IPv6 literal.

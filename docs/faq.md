@@ -1,35 +1,42 @@
 # FAQ
 
-## 403が返る
+[Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/faq.md)
 
-上流がボット判定等で取得を拒否した（年齢制限と判定されない `LOGIN_REQUIRED`。ログインすれば取得できるという意味ではありません）か、年齢制限で取得できない場合です。全経路が失敗した場合のみ403です。部分的にでも取得できれば200で、取得できた経路がすべて組み立て時点で期限切れなら502です。
+## Contents
 
-拒否への自動対処は[ボット判定への対策](architecture.md#ボット判定への対策)、年齢制限・地域制限の判定条件は[取得経路](architecture.md#取得経路)を参照してください。公開して不特定多数に使わせると拒否されやすくなるため、認証・レート制限・アクセス制限をかけてください（[公開時の注意](deployment.md#公開時の注意)）。
+- [I get a 403](#i-get-a-403)
+- [Whether I get a 404 or a 502](#whether-i-get-a-404-or-a-502)
+- [Qualities or audio tracks are missing](#qualities-or-audio-tracks-are-missing)
+- [A GET on a stream URL returns 403](#a-get-on-a-stream-url-returns-403)
+- [Responses are slow](#responses-are-slow)
+- [I get an error at startup](#i-get-an-error-at-startup)
 
-## 404と502のどちらが返るか
+## I get a 403
 
-404は、未知パスか、動画が存在しない・再生できない（非公開・地域制限など）場合です。502は取得自体の失敗です。上流への接続エラー・リダイレクトを含む上流HTTPエラー・使えない形の上流応答（JSONでない、別動画、期限切れ等）・未知の再生可否ステータス・上流HTTP 403/429の拒否が該当します。まずパスの綴りと動画IDを確認してください。404は動画側の状態（地域制限の判定を含みます）、502は上流側の問題・内部上限・別動画・期限切れ除外・上流HTTP拒否として切り分けてください。全量は[404になる場合](api.md#404になる場合)と[502になる場合](api.md#502になる場合)、再試行の目安は[互換性と再試行](api.md#互換性と再試行)を参照してください。
+This happens when upstream refuses the fetch due to bot detection or similar (a `LOGIN_REQUIRED` that is not classified as an age restriction; it does not mean that logging in would make the fetch succeed), or when the video cannot be fetched due to an age restriction. It is a 403 only when no route that was tried produced a usable response: an age-restriction answer takes top priority among the failures in that case, and when both main routes answer with an age restriction, IOS and IOS_PRODUCER are not tried at all. Barring an internal error, if even a partial fetch succeeds, the result is 200, and if every fetched route has expired by assembly time, the result is 502.
 
-## 画質や音声トラックが欠ける
+For the automatic handling of refusals, see [Bot-detection countermeasures](architecture.md#bot-detection-countermeasures); for the conditions used to classify age restrictions and region restrictions, see [Fetch routes](architecture.md#fetch-routes). Exposing the API to the general public makes refusal more likely, so apply authentication, rate limiting, and access restrictions (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
 
-動画によって存在する画質は異なり、元の動画にない画質は含まれません。上流が返さない形式や、部分的にしか取得できなかった場合も欠けます。全言語トラックやサラウンド音声も、上流が返して検証・重複排除・DRC除外を通った場合にのみ含まれます（トラック完全経路の成功だけでは全言語トラックが揃うとは限りません）。`video` / `audio` の片方だけが返ることもあります。片グループが欠ける場合は補完の取得を試みますが、補完できなければそのまま返り、エラーにはならず、欠けたグループは空配列です。
+## Whether I get a 404 or a 502
 
-キャッシュにより部分的な結果が保持される期間は[キャッシュと状態](api.md#キャッシュと状態)を参照してください。
+A 404 means an unknown path, a region restriction, or a video confirmed gone (both main routes and IOS all returned 404). A mix of failures with no usable response is a 502, not a 404: upstream connection errors, upstream HTTP errors including redirects, unusable upstream responses (not JSON, a different video, every responding route expired by assembly time, and so on), unknown playability statuses, and upstream HTTP 403/429 refusals. First check the spelling of the path and the video ID. For the full list, see [When you get 404](api.md#when-you-get-404) and [When you get 502](api.md#when-you-get-502); for retry guidance, see [Compatibility and retries](api.md#compatibility-and-retries).
 
-## ストリームURLをGETしたら403になる
+## Qualities or audio tracks are missing
 
-Range GET、取得時と同じ出口からのダウンロード、有効期限の3点を確認してください。詳細は[URLの有効期限と使う場所](api.md#urlの有効期限と使う場所)を参照してください。
+The available qualities vary by video, and a quality the source does not have is not included. Formats that upstream does not return, or that could only be fetched partially, are also missing. Language tracks and surround audio are included only when upstream returns them and they pass validation, deduplication, and DRC exclusion (success of a track-complete route does not by itself guarantee that all language tracks are present). A response may also contain entries in only one of the two groups, with the other group empty. When one group is missing, a completion fetch is attempted — except when there is a restriction answer, the video is confirmed gone, or the only reason a group is missing is that a route that responded had expired by assembly time. If the group still cannot be completed, the result is returned as-is without an error, and the missing group is an empty array.
 
-## ブラウザのJavaScriptから呼べない
+For how long a partial result is retained by the cache, see [Caching and state](api.md#caching-and-state).
 
-CORS用のヘッダーは返さず、CORS用の応答は返しません（正しいパスへの `OPTIONS` は405、未知パスは404です）。他サイトのブラウザJSは応答を読み取れないため、サーバー側から呼ぶか、自サイトのサーバーを経由してください。詳細は[CORS](api.md#cors)を参照してください。
+## A GET on a stream URL returns 403
 
-## 応答が遅い
+Check three things: that you are using a Range GET, that you are downloading from the same egress as at fetch time, and that the URL has not expired. For details, see [URL expiry and where to use URLs](api.md#url-expiry-and-where-to-use-urls).
 
-キャッシュ未命中時は上流取得が支配的で、所要時間はネットワーク・プロキシ・セッション解決・上流の状態で変動します。拒否時のリトライや予備経路、同時実行枠の順番待ち、切断後の待機、本文キャッシュのgzip生成待ちが走る場合は、その分だけ直列に時間が加わります（失敗キャッシュに命中しただけの場合はリトライせず、その記録から応答します）。
+## Responses are slow
 
-サーバー側処理時間は `X-Response-Time`、キャッシュ命中かどうかは `X-Cache` で確認できます。施策の一覧は[性能](deployment.md#性能)を参照してください。
+On a cache miss, the upstream fetch dominates, and elapsed time varies with the network, proxy, session resolution, and upstream conditions. When a retry on refusal, a fallback route, queueing for a concurrency slot, or waiting after a disconnect runs, that time is added serially (when the request merely hits the failure cache, there is no retry and the response comes from that record). Waiting for body-cache gzip generation can add time on a cache-miss response as well as on a later hit.
 
-## 起動時にエラーになる
+Check server-side processing time in `X-Response-Time`, and whether it was a cache hit in `X-Cache`. For the list of measures, see [Performance](deployment.md#performance).
 
-環境変数の値が不正な場合は、黙って別の設定で動くのではなく、起動時にエラーになります（空文字は未設定として扱われます）。各変数の受理形式は[設定](configuration.md)を参照してください。ポート使用中などlistenに失敗した場合もエラーで終了します（[起動と終了](deployment.md#起動と終了)）。
+## I get an error at startup
+
+An invalid environment variable value is an error at startup, rather than the server silently running with a different setting (an empty string is treated as unset). For the accepted form of each variable, see [Configuration](configuration.md). A listen failure, such as the port being in use, also exits with an error (see [Starting and stopping](deployment.md#starting-and-stopping)).

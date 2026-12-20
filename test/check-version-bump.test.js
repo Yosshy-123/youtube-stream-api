@@ -63,6 +63,22 @@ test('semver precedence follows the spec ordering', () => {
   }
 });
 
+test('huge numeric components compare exactly, past the safe integer range', () => {
+  // As Numbers these pairs would round to the same value.
+  assert.equal(
+    compareSemver(parseSemver('9007199254740993.0.0'), parseSemver('9007199254740992.0.0')),
+    1
+  );
+  assert.equal(
+    compareSemver(
+      parseSemver('1.0.0-100000000000000000000'),
+      parseSemver('1.0.0-99999999999999999999')
+    ),
+    1
+  );
+  assert.equal(checkVersionBump('9007199254740992.0.0', '9007199254740993.0.0', 'someone').ok, true);
+});
+
 test('invalid semver spellings are refused', () => {
   for (const bad of ['1.2', 'v1.2.0', '01.2.0', '1.2.0-', '1.2.0-alpha..1', '', 'latest']) {
     assert.equal(parseSemver(bad), null, bad);

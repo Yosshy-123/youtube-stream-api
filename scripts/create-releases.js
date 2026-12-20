@@ -12,10 +12,12 @@
 // commit with no usable version is skipped with a warning and
 // must not block later versions; at HEAD it fails the run.
 //
-// Only a run whose HEAD is main's tip at start may set Latest:
-// a stale run would otherwise demote the newer release. It
-// still creates missing releases with --latest=false. Failing
-// to verify HEAD stops the run before anything is created.
+// Only a run whose HEAD is main's tip when verified — after
+// the history scan, before anything is created — may set
+// Latest: a stale run would otherwise demote the newer
+// release. It still creates missing releases with
+// --latest=false. Failing to verify HEAD stops the run before
+// anything is created.
 //
 // State wedges stop the scan instead of guessing: draft naming
 // the tag, prerelease-flag disagreement, tag without release,
@@ -32,6 +34,19 @@
 //
 // The runner is injectable for unit tests: it resolves to
 // { code, stdout, stderr }, never rejecting on non-zero exit.
+//
+// External-output validation follows what the output decides.
+// Output read as absence, presence or identity — the release
+// listing (draft/prerelease state), the shallow verdict, the
+// two SHAs compared for Latest — is validated strictly: a
+// shape this script cannot read stops the run rather than
+// reading as absence. Output that only enumerates candidates
+// — tag lines, history commit lines, the current Latest tag
+// — is read leniently: a malformed line creates no false
+// presence, and the step that would act on it (release
+// creation, git show, the Latest edit) fails or warns on its
+// own. Historical package.json contents are likewise lenient
+// (warned and skipped); HEAD's is strict, per above.
 const { execFile } = require('node:child_process');
 const os = require('node:os');
 // Shared helpers from the version-bump checker (see there).
@@ -147,7 +162,25 @@ async function fetchExistingReleases(run, env) {
   const releases = new Map();
   for (const line of list.stdout.split('\n')) {
     if (line.trim() === '') continue;
-    const entry = JSON.parse(line);
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      throw new Error(`could not list releases: unexpected entry ${line}`);
+    }
+    // The jq projection above states these types; anything
+    // else is a listing this script cannot read as absence,
+    // presence, draft or prerelease, so it stops the run.
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      Array.isArray(entry) ||
+      (entry.tagName !== null && typeof entry.tagName !== 'string') ||
+      typeof entry.isDraft !== 'boolean' ||
+      typeof entry.isPrerelease !== 'boolean'
+    ) {
+      throw new Error(`could not list releases: unexpected entry ${line}`);
+    }
     if (entry.tagName === null && entry.isDraft) continue;
     if (releases.has(entry.tagName)) {
       throw new Error(`duplicate release for tag ${entry.tagName}`);
@@ -216,15 +249,14 @@ async function collectVersions(run, warn, env = {}) {
   );
   if (log.code !== 0) throw new Error(`git log failed: ${log.stderr.trim()}`);
   const commits = log.stdout.split('\n').filter(Boolean);
-  // HEAD's package.json is at the last commit touching it;
-  // shown once and reused below. Any git show failure is the
-  // same invalid-version throw, cause undistinguished.
+  // HEAD's own package.json decides validity: the last commit
+  // touching it is not HEAD if the file was later deleted or
+  // renamed. Any git show failure is the same invalid-version
+  // throw, cause undistinguished.
   const headCommit = commits[commits.length - 1];
-  const headShow = headCommit
-    ? await run('git', ['show', `${headCommit}:package.json`], gitEnv(env))
-    : null;
+  const headShow = await run('git', ['show', 'HEAD:package.json'], gitEnv(env));
   const headVersion =
-    headShow && headShow.code === 0 ? versionFromPackageJson(headShow.stdout) : null;
+    headShow.code === 0 ? versionFromPackageJson(headShow.stdout) : null;
   if (!parseSemver(headVersion)) {
     throw new Error(`package.json version at HEAD is not valid semver: ${headVersion}`);
   }
@@ -407,4 +439,7 @@ if (require.main === module) {
   });
 }
 
+// collectVersions and defaultRun are exported for the unit
+// tests; CHILD_ENV_KEYS for the test helper's childEnv (see
+// its definition). The command above is the production entry.
 module.exports = { CHILD_ENV_KEYS, collectVersions, createReleases, defaultRun };

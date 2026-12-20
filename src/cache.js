@@ -1,33 +1,46 @@
 'use strict';
 // In-memory TTL cache, least-recently-used (Map insertion
-// order). Bounded by entry count and an estimated-size budget;
-// the budget bounds the estimate below, not retained heap. An
-// entry estimated over the whole budget is not stored — as in
-// the failure and body caches, it evicts nothing, not even a
-// standing entry for its own key — but set() still reports
-// its would-be expiry.
+// order), and the counted-size accounting all three caches
+// share. Bounded by entry count and a counted-size budget;
+// the budget bounds the charge below, not retained heap.
 //
-// Eviction runs only in set(), when an insert leaves the cache
-// over a bound: expired entries sweep first (gated by the
-// earliest stored expiry, so a full cache of live entries is
-// not re-scanned per insert), then coldest live entries go
-// until both bounds hold. Nothing sweeps on a timer.
+// The shared disposition in every cache: expired entries sweep at
+// insertion (gated by the earliest stored expiry, so a full
+// cache of live entries is not re-scanned per insert); an
+// entry already expired at insertion, or charged over the
+// whole budget, is not stored and evicts no live entry, not
+// even a standing entry for its own key; otherwise coldest
+// live entries go until both bounds hold. Nothing sweeps on
+// a timer. set() still reports an unstored entry's would-be
+// expiry.
 //
 // A per-entry TTL can only shorten the cache-wide TTL. Bounds
 // and per-entry values are the caller's validated numbers.
 
-// Size estimate: total length of every string in the value,
-// keys included, in UTF-16 code units (String.length), not
-// bytes. Stored values are player responses reduced to the
-// fields shaping needs, whose bulk is URL text. Containers
-// and scalars add nothing; shared references are charged per
-// occurrence. An estimate, not a heap guarantee.
-function estimateBytes(value) {
+// Counted size, one definition for every cache: an entry
+// charges its key's length plus estimateCharge(value).
+// estimateCharge charges every node occurrence — string,
+// Buffer, container or scalar, shared references per
+// occurrence — at the same fixed charge, plus a string's
+// length in UTF-16 code units (String.length, not bytes) or
+// a Buffer's actual byte length; object keys charge by
+// length only. The fixed charge is a design choice: it keeps
+// a container- or scalar-heavy value with almost no string
+// text from being charged near zero. It is an estimate, not
+// a heap measurement — a long two-byte string retains about
+// twice its charged length — and not a heap guarantee;
+// budgets are in these counted units, never called bytes.
+// Values are acyclic: internal producers build JSON-shaped
+// data and arrays of retained forms, so no cycle detection
+// is paid for here.
+const NODE_CHARGE = 128;
+function estimateCharge(value) {
   let total = 0;
   const stack = [value];
   while (stack.length > 0) {
     const v = stack.pop();
-    if (typeof v === 'string') {
+    total += NODE_CHARGE;
+    if (typeof v === 'string' || Buffer.isBuffer(v)) {
       total += v.length;
     } else if (Array.isArray(v)) {
       for (const item of v) stack.push(item);
@@ -40,17 +53,18 @@ function estimateBytes(value) {
   }
   return total;
 }
+const entryCharge = (key, value) => key.length + estimateCharge(value);
 
-function createTtlCache({ ttlMs, maxEntries, maxBytes }) {
-  const entries = new Map(); // key -> { storedAt, ttlMs, value, bytes }
-  let totalBytes = 0;
+function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
+  const entries = new Map(); // key -> { storedAt, ttlMs, value, charge }
+  let totalCharge = 0;
   // Earliest entry expiry. Deletions/evictions never raise it,
   // so a sweep can run early, never late.
   let nextExpiryAt = Infinity;
   const remove = (key) => {
     const hit = entries.get(key);
     if (hit) {
-      totalBytes -= hit.bytes;
+      totalCharge -= hit.charge;
       entries.delete(key);
     }
   };
@@ -73,40 +87,67 @@ function createTtlCache({ ttlMs, maxEntries, maxBytes }) {
         : undefined;
     },
     // Reports the would-be expiry even when the entry is not
-    // retained (over the whole budget, above).
+    // retained (already expired, or over the whole budget,
+    // above).
     set(key, value, { ttlMs: entryTtlMs, storedAt }) {
       const effectiveTtlMs = Math.min(ttlMs, entryTtlMs);
-      const bytes = estimateBytes(value);
-      if (bytes > maxBytes) {
-        return { storedAt, expiresAt: storedAt + effectiveTtlMs };
+      const now = Date.now();
+      if (now >= nextExpiryAt) {
+        nextExpiryAt = Infinity;
+        for (const [k, entry] of entries) {
+          if (now - entry.storedAt >= entry.ttlMs) remove(k);
+          else if (entry.storedAt + entry.ttlMs < nextExpiryAt) {
+            nextExpiryAt = entry.storedAt + entry.ttlMs;
+          }
+        }
+      }
+      // Already expired at insertion (the body cache's
+      // disposition): not stored, and no live entry is evicted
+      // for it.
+      if (storedAt + effectiveTtlMs <= now) {
+        return { expiresAt: storedAt + effectiveTtlMs };
+      }
+      // A late-landing older round (its coalescing tombstone
+      // evicted under a disconnect flood) must not overwrite a
+      // newer standing entry; an equal store time does not
+      // replace either (the body cache's disposition). Like an
+      // over-budget entry, it is not stored and its would-be
+      // expiry is reported.
+      const standing = entries.get(key);
+      if (standing && standing.storedAt >= storedAt) {
+        return { expiresAt: storedAt + effectiveTtlMs };
+      }
+      const charge = entryCharge(key, value);
+      if (charge > maxCharge) {
+        return { expiresAt: storedAt + effectiveTtlMs };
       }
       remove(key);
-      entries.set(key, { storedAt, ttlMs: effectiveTtlMs, value, bytes });
-      totalBytes += bytes;
+      entries.set(key, { storedAt, ttlMs: effectiveTtlMs, value, charge });
+      totalCharge += charge;
       if (storedAt + effectiveTtlMs < nextExpiryAt) {
         nextExpiryAt = storedAt + effectiveTtlMs;
       }
-      if (entries.size > maxEntries || totalBytes > maxBytes) {
-        const now = Date.now();
-        if (now >= nextExpiryAt) {
-          nextExpiryAt = Infinity;
-          for (const [k, entry] of entries) {
-            if (now - entry.storedAt >= entry.ttlMs) remove(k);
-            else if (entry.storedAt + entry.ttlMs < nextExpiryAt) {
-              nextExpiryAt = entry.storedAt + entry.ttlMs;
-            }
-          }
-        }
-        while (entries.size > maxEntries || totalBytes > maxBytes) {
-          remove(entries.keys().next().value);
-        }
+      while (entries.size > maxEntries || totalCharge > maxCharge) {
+        remove(entries.keys().next().value);
       }
-      return { storedAt, expiresAt: storedAt + effectiveTtlMs };
+      return { expiresAt: storedAt + effectiveTtlMs };
     },
-    delete(key) {
+    // With a store time stated, only that exact entry goes: a
+    // late-landing round dropping its own expired source must
+    // not delete a newer standing entry for the key.
+    delete(key, storedAt) {
+      if (storedAt !== undefined && entries.get(key)?.storedAt !== storedAt) return;
       remove(key);
+    },
+    // The live standing entry's store time, without refreshing
+    // recency (service.js's failure insertion judges against
+    // it). An expired entry reads as absent and is left for
+    // the next sweep or lookup to remove.
+    liveStoredAt(key) {
+      const hit = entries.get(key);
+      return hit && Date.now() - hit.storedAt < hit.ttlMs ? hit.storedAt : undefined;
     },
   };
 }
 
-module.exports = { createTtlCache };
+module.exports = { createTtlCache, entryCharge };

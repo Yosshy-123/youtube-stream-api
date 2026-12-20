@@ -5,9 +5,9 @@
 // appear in:
 //
 //   key           clientName    role
-//   visionos      VISIONOS      adaptive co-primary; the track
+//   visionos      VISIONOS      adaptive main route; the track
 //                               source.
-//   android_vr    ANDROID_VR    adaptive co-primary, merged with
+//   android_vr    ANDROID_VR    adaptive main route, merged with
 //                               VISIONOS; the surround-audio
 //                               source. No other client replaces
 //                               this role, so its failure alone
@@ -33,8 +33,11 @@
 // URLs are still fetchable; nothing here derives one value from
 // another, so a version bump alone does not update the rest.
 
-// Locale is shared by every client. Definitions are frozen: a
-// stray mutation would silently change every later request.
+// Locale is shared by every client. hl=en is load-bearing
+// beyond the request itself: service.js's restriction
+// classification matches the English reason wording this
+// locale elicits. Definitions are frozen: a stray mutation
+// would silently change every later request.
 const defineClient = (clientIdHeader, context) =>
   Object.freeze({
     clientIdHeader,

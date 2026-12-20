@@ -37,16 +37,26 @@ function parseSemver(text) {
   if (typeof text !== 'string') return null;
   const match = SEMVER_RE.exec(text);
   if (!match) return null;
+  // Core components stay as text: a component past the safe
+  // integer range would round as a Number and compare equal
+  // to a different version. compareSemver orders the text.
   return {
-    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    core: [match[1], match[2], match[3]],
     prerelease: match[4] ? match[4].split('.') : null,
   };
 }
 
+// Numeric text with no leading zeros (the grammar above
+// admits none, in the core or in a numeric prerelease
+// identifier) orders by length, then lexicographically —
+// exact at any magnitude, where Number would round.
+const compareNumericText = (x, y) =>
+  x.length !== y.length ? (x.length < y.length ? -1 : 1) : x < y ? -1 : 1;
+
 // Semver precedence, including prerelease identifier rules.
 function compareSemver(a, b) {
   for (let i = 0; i < 3; i++) {
-    if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1;
+    if (a.core[i] !== b.core[i]) return compareNumericText(a.core[i], b.core[i]);
   }
   if (a.prerelease === null && b.prerelease === null) return 0;
   if (a.prerelease === null) return 1;
@@ -60,7 +70,7 @@ function compareSemver(a, b) {
     if (x === y) continue;
     const xNumeric = /^\d+$/.test(x);
     const yNumeric = /^\d+$/.test(y);
-    if (xNumeric && yNumeric) return Number(x) < Number(y) ? -1 : 1;
+    if (xNumeric && yNumeric) return compareNumericText(x, y);
     if (xNumeric) return -1;
     if (yNumeric) return 1;
     return x < y ? -1 : 1;
