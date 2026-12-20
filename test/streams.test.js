@@ -805,6 +805,11 @@ test('cacheablePlayerResponse keeps only the fields shaping reads', () => {
           audioTrack: { id: 'en.4', displayName: 'English', audioIsDefault: true },
         }),
         'not-a-format',
+        // Unusable formats (bad URL, bad MIME, non-record) are
+        // dropped from the copy, not retained.
+        { itag: 1, mimeType: 'video/mp4', url: 'http://x.example.com/v' },
+        { itag: 2, mimeType: 'video/*', url: 'https://x.example.com/v' },
+        null,
       ],
       formats: [{ itag: 18, url: 'https://x.example.com/muxed' }],
     },
@@ -813,10 +818,9 @@ test('cacheablePlayerResponse keeps only the fields shaping reads', () => {
   const cacheable = cacheablePlayerResponse(data);
   assert.deepEqual(Object.keys(cacheable).sort(), ['streamingData', 'videoDetails']);
   assert.deepEqual(Object.keys(cacheable.videoDetails).sort(), ['lengthSeconds', 'title']);
-  assert.equal(cacheable.streamingData.adaptiveFormats.length, 4, 'format count is preserved');
+  assert.equal(cacheable.streamingData.adaptiveFormats.length, 3, 'only usable formats are retained');
   assert.ok(!('signatureCipher' in cacheable.streamingData.adaptiveFormats[0]));
   assert.ok(cacheable.streamingData.adaptiveFormats[1].url.length > 9_000, 'a long URL is kept as stated');
-  assert.deepEqual(cacheable.streamingData.adaptiveFormats[3], {});
   // Shaping the cacheable copy gives the same payload as the original.
   assert.deepEqual(
     buildPayload('ABCDEFGHIJK', [cacheable]),

@@ -129,7 +129,7 @@ The PR's CI (the `version bump` job) verifies that the version is higher than on
 
 ### Pull requests that change workflows
 
-In a PR that changes workflows, also check the diff of the check definitions themselves. When changing required check names, the permission ceiling, where tokens are passed, Action SHA pins, or `persist-credentials: false`, update the guard tests and [Required checks](#required-checks) as well.
+In a PR that changes workflows, also check the diff of the check definitions themselves. When changing required check names, job or step `if` conditions, trigger filters, the permission ceiling, where tokens are passed, Action SHA pins, or `persist-credentials: false`, update the guard tests and [Required checks](#required-checks) as well.
 
 Merging Dependabot PRs by merge commit is recommended. With squash merge, the token of workflows running on the push to main is downgraded to read-only, and release creation fails.
 

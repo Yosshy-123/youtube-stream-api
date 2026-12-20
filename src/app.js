@@ -26,9 +26,13 @@ const jsonBuffer = (obj) => Buffer.from(JSON.stringify(obj));
 // and the q name are case-insensitive. A q read as a finite
 // number accepts exactly when positive: the sender stated a
 // weight, and its spelling (more decimals, above 1) does not
-// change that. A q with no numeric reading refuses.
+// change that. A q with no numeric reading refuses. A header
+// containing a quoted string is not split on commas/semicolons
+// inside the quotes by this reader, so it is not judged at
+// all: the plain body is served, which also keeps an explicit
+// q=0 refusal in such a header from being read as acceptance.
 function acceptsGzip(header) {
-  if (!header) return false;
+  if (!header || header.includes('"')) return false;
   let gzipQ;
   let starQ;
   for (const part of header.split(',')) {

@@ -108,6 +108,21 @@ test('complete requires each of the track source and ANDROID_VR to carry both gr
   assert.equal((await viaIos.getStreams('ABCDEFGHIJK')).complete, true);
 });
 
+test('roundSeq is taken at round start, so a late-landing older round looks older', async () => {
+  // The body cache stores only a strictly newer sequence: if
+  // the sequence were taken at payload build, the slow older
+  // round below would carry the higher sequence and could
+  // overwrite a body a later round already stored.
+  const svc = makeService(async (id, client) => {
+    if (id === 'AAAAAAAAAAA') await sleep(50);
+    return okBothData(client.context.clientName);
+  });
+  const slow = svc.getStreams('AAAAAAAAAAA');
+  const fast = await svc.getStreams('BBBBBBBBBBB');
+  const late = await slow;
+  assert.ok(late.roundSeq < fast.roundSeq, 'the earlier-started round keeps the lower sequence');
+});
+
 test('failure-cache refusals do not spend a session-replacement retry', async () => {
   let refreshes = 0;
   let fetches = 0;
@@ -364,6 +379,25 @@ test('an OK answer for a different video is a failed fetch; format count has no 
   assert.ok(called.includes('IOS'), 'IOS takes the mismatched source\u2019s place');
   assert.equal(payload.id, 'ABCDEFGHIJK');
   assert.equal(payload.streams.video[0].itag, 137);
+
+  // Identity before content: a non-OK answer naming a
+  // different video is a different-video failure, not that
+  // video's restriction driving this video's outcome.
+  const restrictedWrong = makeService(async (id, client) => {
+    const name = client.context.clientName;
+    if (name === 'VISIONOS' || name === 'ANDROID_VR') {
+      return {
+        playabilityStatus: {
+          status: 'LOGIN_REQUIRED',
+          reason: 'Sign in to confirm your age',
+        },
+        videoDetails: { videoId: 'ZZZZZZZZZZZ' },
+      };
+    }
+    return okBothData(name);
+  });
+  const rescued = await restrictedWrong.getStreams('ABCDEFGHIJK');
+  assert.equal(rescued.payload.id, 'ABCDEFGHIJK', 'IOS rescues a mismatched restriction');
 
   // Every source mismatched: a 502, never a payload for the wrong video.
   const allWrong = makeService(async (id, client) => {

@@ -358,7 +358,7 @@ const classifyFormat = (f) => {
 const isUsableFormat = (f) => classifyFormat(f) !== null;
 
 const adaptiveFormats = (data) =>
-  Array.isArray(data?.streamingData?.adaptiveFormats)
+  Array.isArray(data.streamingData?.adaptiveFormats)
     ? data.streamingData.adaptiveFormats
     : [];
 
@@ -391,7 +391,7 @@ const hasVideoAndAudio = (data) => {
 // else is NaN (invalid statement, failed fetch) — never
 // collapsed into a usable or merely-expired value.
 const expiresInSecondsOf = (data) => {
-  const v = numText(data?.streamingData?.expiresInSeconds);
+  const v = numText(data.streamingData?.expiresInSeconds);
   return v === null ? NaN : v;
 };
 
@@ -439,13 +439,16 @@ function buildPayload(id, adaptiveSources) {
 }
 
 // The cacheable copy of a player response. Retained exactly:
-// title/lengthSeconds, expiresInSeconds, and adaptiveFormats
-// (FORMAT_FIELDS plus audioTrack id/displayName/audioIsDefault
-// per format) — enough for the checks that run on a cached
-// answer, not every judgment the original supported. Fields
-// are kept as stated, except a nested object in a scalar slot
-// (already read as missing) is not retained. An unusable
-// entry reduces to {}.
+// title/lengthSeconds, expiresInSeconds, and the usable
+// adaptiveFormats (FORMAT_FIELDS plus audioTrack
+// id/displayName/audioIsDefault per format) — enough for the
+// checks that run on a cached answer, not every judgment the
+// original supported. Unusable formats are dropped, not
+// retained: every check and shaping step on a cached answer
+// ignores them, so keeping them would only retain objects
+// the response byte cap does not bound by count. Fields are
+// kept as stated, except a nested object in a scalar slot
+// (already read as missing) is not retained.
 const FORMAT_FIELDS = [
   'itag', 'qualityLabel', 'mimeType', 'width', 'height', 'fps',
   'bitrate', 'contentLength', 'audioSampleRate', 'url',
@@ -468,11 +471,13 @@ const cacheableFormat = (f) => {
 };
 
 function cacheablePlayerResponse(data) {
-  const details = recordOf(data?.videoDetails);
-  const streaming = recordOf(data?.streamingData);
+  const details = recordOf(data.videoDetails);
+  const streaming = recordOf(data.streamingData);
   const out = {
     videoDetails: details ? copyScalarFields({}, details, ['title', 'lengthSeconds']) : {},
-    streamingData: { adaptiveFormats: adaptiveFormats(data).map(cacheableFormat) },
+    streamingData: {
+      adaptiveFormats: adaptiveFormats(data).filter(isUsableFormat).map(cacheableFormat),
+    },
   };
   if (streaming) copyScalarFields(out.streamingData, streaming, ['expiresInSeconds']);
   return out;

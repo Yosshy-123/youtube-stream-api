@@ -122,7 +122,7 @@ test('the release job runs on push, dispatch and schedule, serialized', () => {
   assert.match(release, /^ {10}fetch-depth: 0$/m);
 });
 
-test('every header-parsing site pins the one injected maxHeaderSize', () => {
+test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
   // The value is config's to choose and server.js is its only
   // reader: what is pinned is that a value exists, server.js
   // injects it into every site, and no src/ module reads
@@ -142,7 +142,7 @@ test('every header-parsing site pins the one injected maxHeaderSize', () => {
 });
 
 
-test('dependabot updates actions and cannot silently stop', () => {
+test('dependabot updates actions and no listed key can silently stop it', () => {
   // Reading the file is itself the guard against the config
   // being moved or deleted: read() throws, and the test goes
   // red instead of Dependabot silently stopping. The grouping
@@ -151,10 +151,15 @@ test('dependabot updates actions and cannot silently stop', () => {
   assert.match(dependabot, /^version: 2$/m);
   assert.equal(dependabot.split('package-ecosystem:').length - 1, 1);
   assert.match(dependabot, /package-ecosystem: github-actions/);
-  // No ignore list or exclude patterns: either stops an action
-  // receiving updates silently, pin and all, while every check
-  // stays green.
+  // No ignore list, allow list or exclude patterns: each stops
+  // an action receiving updates silently, pin and all, while
+  // every check stays green.
   assert.doesNotMatch(dependabot, /^\s+ignore:/m, 'dependabot must not ignore any update');
+  assert.doesNotMatch(
+    dependabot,
+    /^\s+["']?allow["']?:/m,
+    'dependabot must not narrow updates to an allow list'
+  );
   assert.doesNotMatch(
     dependabot,
     /^\s+["']?exclude-patterns["']?:/m,
@@ -281,6 +286,20 @@ test('the workflow file set, triggers and top-level permissions are pinned', () 
       text,
       /^ {4}types: \[opened, synchronize, reopened, edited\]$/m,
       `${rel} must keep the edited trigger`
+    );
+    // No trigger filter beyond the pinned push branches and
+    // pull-request types: a paths/branches/tags filter added
+    // to either event would stop the required checks from
+    // starting at all, silently.
+    assert.doesNotMatch(
+      text,
+      /^\s+["']?(paths|paths-ignore|branches-ignore|tags|tags-ignore)["']?:/m,
+      `${rel} must not filter triggers`
+    );
+    assert.equal(
+      (text.match(/^\s+["']?branches["']?:/gm) || []).length,
+      1,
+      `${rel} states branches only for push`
     );
     // One top-level permissions block, at column zero.
     assert.equal((text.match(/^permissions:/gm) || []).length, 1, rel);
@@ -566,7 +585,7 @@ const resolveLink = (rel, target) => {
       : path.posix.normalize(path.posix.join(path.posix.dirname(rel), targetPath));
   return { resolved, anchor };
 };
-test('documentation links, anchors and file tables resolve', () => {
+test('inline documentation links, anchors and file tables resolve', () => {
   let checked = 0;
   for (const rel of docFiles) {
     for (const target of internalLinks(rel)) {
@@ -728,24 +747,26 @@ test('the block-scalar run bodies keep their load-bearing lines', () => {
   assert.deepEqual(runBodies('.github/workflows/codeql.yml'), []);
 });
 
-test('the load-bearing if conditions are present', () => {
-  // A condition added to a step can skip the very work a
-  // required check stands for while the job still reports
-  // success. The conditions the gates stand on are therefore
-  // stated here -- the gate always runs, the version check is
-  // pull-request-only, and the coverage step and its plain
-  // counterpart select on the matrix flag -- while incidental
-  // conditions are review's. The release job's folded
-  // condition is pinned by the release test above.
-  const ci = read('.github/workflows/ci.yml');
-  for (const line of [
+test('the if conditions are exactly the load-bearing set', () => {
+  // A condition added to a job or step can skip the very work
+  // a required check stands for while the job still reports
+  // success, so the whole set of if lines in both workflows
+  // is pinned exactly, not merely present: an added
+  // 'if: false' anywhere fails here. The release job's folded
+  // condition body is pinned by the release test above; its
+  // opening line is part of this set.
+  const ifLines = (rel) =>
+    read(rel)
+      .split('\n')
+      .filter((line) => !/^\s*#/.test(line) && /(^|[\s-{])["']?if["']?\s*:/.test(line));
+  assert.deepEqual(ifLines('.github/workflows/ci.yml'), [
     '      - if: matrix.coverage',
     '      - if: "!matrix.coverage"',
     '    if: always()',
     "    if: github.event_name == 'pull_request'",
-  ]) {
-    assert.ok(ci.split('\n').includes(line), `ci.yml keeps the condition: ${line.trim()}`);
-  }
+    '    if: >-',
+  ]);
+  assert.deepEqual(ifLines('.github/workflows/codeql.yml'), []);
 });
 
 test('the load-bearing run lines are present and none forces success', () => {

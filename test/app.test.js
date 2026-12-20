@@ -229,6 +229,12 @@ test('Accept-Encoding: explicit beats star, last duplicate wins; a q with no num
     ['gzip;q=1.2.3', false],
     ['gzip;q=0;q=.', false],
     ['gzip;foo=bar', true], // non-q parameters are ignored
+    // A quoted string is not judged: commas/semicolons inside
+    // it must not split entries, so the plain body is served
+    // and an explicit q=0 there is never read as acceptance.
+    ['gzip;foo="a,b";q=0', false],
+    ['gzip;foo="a;b"', false],
+    ['*;q=1, gzip;foo="x"', false],
     ['br, *;q=0', false],
   ];
   for (const [header, gzipped] of cases) {

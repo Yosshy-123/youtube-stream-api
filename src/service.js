@@ -184,8 +184,11 @@ function createStreamService({
   // the sequence orders a success in its starting millisecond.
   let lastSuccessAt = 0;
   let lastSuccessSeq = 0;
-  // Taken once at payload build; coalesced subscribers share
-  // it, so a late store never looks newer than a later round.
+  // Taken once at round start; coalesced subscribers share
+  // it, so a late-landing older round never looks newer than
+  // a later round that built and stored first (app.js body
+  // cache, the same disposition as the success and failure
+  // caches' late-landing guards).
   let nextRoundSeq = 0;
   const failures = new Map();
   // Counted size by cache.js's one definition (entryCharge)
@@ -235,7 +238,7 @@ function createStreamService({
     // creating a record here would only spend the record cap
     // on videos with no served body.
     if (failureDeletionGenerations.has(id)) {
-      touchGeneration(id, { bumpSeq });
+      touchGeneration(id, {});
       evictOldestGenerations();
     }
   };
@@ -370,6 +373,16 @@ function createStreamService({
       err.sessionUsed = session;
       return err;
     };
+    // Identity before content: only a stated string id can
+    // name a different video (a non-string is missing, as with
+    // every other string field), and another video's
+    // playability outcome must not be read as this video's —
+    // its restriction, refusal or gone answer would otherwise
+    // drive this video's retry, fallback and failure cache.
+    const statedId = data.videoDetails?.videoId;
+    if (typeof statedId === 'string' && statedId !== id) {
+      throw sessionFailure(502, 'upstream returned a different video');
+    }
     const { status, reason, subreason } = data.playabilityStatus ?? {};
     if (status !== 'OK') {
       // Reason text for classification and the error message:
@@ -398,13 +411,6 @@ function createStreamService({
       );
       if (restricted) err.restricted = restricted;
       throw err;
-    }
-    // Only a stated string id can name a different video; a
-    // non-string is missing, as with every other string field.
-    const statedId = data?.videoDetails?.videoId;
-    const wrongVideo = typeof statedId === 'string' && statedId !== id;
-    if (wrongVideo) {
-      throw sessionFailure(502, 'upstream returned a different video');
     }
     if (!hasUsableStreams(data)) {
       throw sessionFailure(502, 'upstream returned no usable streams');
@@ -574,6 +580,7 @@ function createStreamService({
 
   async function getStreamsOnce(id, signal) {
     const round = {};
+    const roundSeq = ++nextRoundSeq;
     const roundStartedAt = Date.now();
     const successSeqAtStart = lastSuccessSeq;
     // Lazy session resolution, shared until adoptSession swaps
@@ -1132,7 +1139,7 @@ function createStreamService({
           cached: allCached,
           complete,
           bodyCacheUntilAt,
-          roundSeq: ++nextRoundSeq,
+          roundSeq,
         };
         // Token issues on first read (app.js store, after its
         // guards), so an unstored body touches no generation
