@@ -4,9 +4,10 @@
 // module imports this file. Environment variables are read
 // only here, and only PORT, CACHE_TTL_MS and HTTPS_PROXY
 // (plus https_proxy, checked only to reject it below).
-// A constant used by one module's own mechanism, and needed
-// by no other module, lives with that module; shared bounds
-// and every cache budget live here.
+// Values server.js injects — the port, proxy and API-key
+// wiring, shared bounds, every cache budget, and mechanism
+// values tests substitute at smaller scales — live here; a value fixed inside one module's own
+// mechanism lives with that module.
 //
 // A set-but-invalid env var fails startup rather than silently
 // running with a different value. Unset/empty takes the

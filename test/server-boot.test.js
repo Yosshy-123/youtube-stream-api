@@ -4,9 +4,10 @@
 // must set PORT/proxy before anything here loads server.js (or
 // src/app.js / src/config.js), and the boot's process signal
 // handlers must not be shared with another test. Keep this file
-// to this one test; top-level requires stay free of src/ modules
-// (the helpers this file imports, common and agent, load no
-// src/ module).
+// to this one test. The helpers it imports load src/agent.js
+// and scripts/create-releases.js, neither of which reads the
+// environment or loads src/config.js / src/app.js, so nothing
+// here reads config before the test sets the environment.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

@@ -24,7 +24,7 @@ For how to start the server, see [Quick start](../README.md#quick-start); for se
 
 If listening fails (the port is in use, insufficient permissions, and so on), an error is printed and the process exits with a non-zero status. In that case, session warm-up is not performed. A server error after listening has started is only logged; the process does not exit. An invalid environment variable value also causes an error exit at startup (see [Configuration](configuration.md)). When the process exits at startup because of an exception, such as invalid configuration, a stack trace is printed.
 
-To keep it running, start `node server.js` under any process manager or service manager (for example, `PORT=18080 node server.js`). The restart policy is up to whoever operates it.
+To keep it running, start `node server.js` under any process manager or service manager (for example, `PORT=18080 node server.js`).
 
 Stop it with `SIGTERM` / `SIGINT`.
 
@@ -34,7 +34,7 @@ Stop it with `SIGTERM` / `SIGINT`.
 
 ## Before exposing it publicly
 
-> **Warning**: This API has no authentication and no per-caller rate limiting. If you expose it to the internet as-is, anyone can use it, and the increased upstream requests can lead to IP refusal (bot detection). This server does not proxy stream bytes: its own bandwidth is API JSON plus upstream player/homepage fetches, while callers download stream bytes directly from the returned URLs.
+> **Warning**: This API has no authentication and no per-caller rate limiting. If you expose it to the internet as-is, anyone can use it, and the increased upstream requests can lead to the IP address being blocked upstream (bot detection). This server does not proxy stream bytes: its own bandwidth is API JSON plus upstream player/homepage fetches, while callers download stream bytes directly from the returned URLs.
 
 When exposing it publicly, add authentication, rate limiting, access restrictions (such as an IP allowlist), or a combination of these, using a reverse proxy or similar. Restrict methods and paths at the reverse proxy as well. There is also no limit on the number of inbound connections or on the wait queue for upstream fetches, so limit connections and rate at the reverse proxy or similar too. The server listens on all interfaces, so even with a restricted proxy in front, it can be bypassed if the port can be reached directly. Block direct access.
 

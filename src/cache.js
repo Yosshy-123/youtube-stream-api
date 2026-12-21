@@ -91,6 +91,7 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
     // above).
     set(key, value, { ttlMs: entryTtlMs, storedAt }) {
       const effectiveTtlMs = Math.min(ttlMs, entryTtlMs);
+      const expiresAt = storedAt + effectiveTtlMs;
       const now = Date.now();
       if (now >= nextExpiryAt) {
         nextExpiryAt = Infinity;
@@ -104,8 +105,8 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
       // Already expired at insertion (the body cache's
       // disposition): not stored, and no live entry is evicted
       // for it.
-      if (storedAt + effectiveTtlMs <= now) {
-        return { expiresAt: storedAt + effectiveTtlMs };
+      if (expiresAt <= now) {
+        return { expiresAt };
       }
       // A late-landing older round (its coalescing tombstone
       // evicted under a disconnect flood) must not overwrite a
@@ -115,22 +116,20 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
       // expiry is reported.
       const standing = entries.get(key);
       if (standing && standing.storedAt >= storedAt) {
-        return { expiresAt: storedAt + effectiveTtlMs };
+        return { expiresAt };
       }
       const charge = entryCharge(key, value);
       if (charge > maxCharge) {
-        return { expiresAt: storedAt + effectiveTtlMs };
+        return { expiresAt };
       }
       remove(key);
       entries.set(key, { storedAt, ttlMs: effectiveTtlMs, value, charge });
       totalCharge += charge;
-      if (storedAt + effectiveTtlMs < nextExpiryAt) {
-        nextExpiryAt = storedAt + effectiveTtlMs;
-      }
+      if (expiresAt < nextExpiryAt) nextExpiryAt = expiresAt;
       while (entries.size > maxEntries || totalCharge > maxCharge) {
         remove(entries.keys().next().value);
       }
-      return { expiresAt: storedAt + effectiveTtlMs };
+      return { expiresAt };
     },
     // With a store time stated, only that exact entry goes: a
     // late-landing round dropping its own expired source must

@@ -63,8 +63,8 @@ const cacheKey = (name, id) => `${name}:${id}`;
 // tombstone's delay is dropped.
 const TOMBSTONE_GRACE_MS = 1_000;
 const TOMBSTONE_MAX_ENTRIES = 1_000;
-// Fresh refusals needed, with at least half the denominator,
-// to arm the refusal cooldown (design choice).
+// Fresh refusals needed to arm the refusal cooldown
+// (design choice).
 const MIN_REFUSALS_TO_ARM_COOLDOWN = 2;
 const evictOldest = (map, maxEntries) => {
   while (map.size > maxEntries) map.delete(map.keys().next().value);
@@ -169,11 +169,12 @@ function createStreamService({
   // conditions inside a running window changes nothing.
   const armRefusalCooldown = (round) => {
     const now = Date.now();
-    if (now < cooldownUntilAt) return;
+    if (now < cooldownUntilAt) return null;
     cooldownGeneration++;
     cooldownExempt.set(round, cooldownGeneration);
     cooldownUntilAt = now + refusalCooldownMs;
     cooldownArmedAt = now;
+    return cooldownGeneration;
   };
   // Last fresh adaptive success (producer-only is not evidence
   // of recovery). A round predating it must not arm cooldown;
@@ -201,13 +202,13 @@ function createStreamService({
       failures.delete(key);
     }
   };
-  // A success deletes only a failure that predates it: a
+  // A success deletes a failure that does not postdate it: a
   // late-landing older round must not delete a newer standing
-  // failure, and an equal moment does not delete either (the
-  // body cache's equal disposition).
-  const deleteFailureBefore = (key, time) => {
+  // failure. At an equal moment the success wins, as it does
+  // when a failure insert judges against a standing success.
+  const deleteFailureUpTo = (key, time) => {
     const entry = failures.get(key);
-    if (entry && entry.failedAt < time) deleteFailure(key);
+    if (entry && entry.failedAt <= time) deleteFailure(key);
   };
   const evictFailures = () => {
     while (
@@ -250,7 +251,7 @@ function createStreamService({
     const key = cacheKey(clientKey, id);
     const hit = cache.getEntry(key);
     if (hit) {
-      deleteFailureBefore(key, hit.storedAt);
+      deleteFailureUpTo(key, hit.storedAt);
       return {
         data: hit.value,
         cached: true,
@@ -303,14 +304,15 @@ function createStreamService({
       err.sessionUsed = session;
       return err;
     };
-    // Identity before content: only a stated string id can
-    // name a different video (a non-string is missing, as with
-    // every other string field), and another video's
+    // Identity before content: only a non-empty stated string
+    // id can name a different video (a non-string or empty id
+    // is missing, as with every other string field's identity),
+    // and another video's
     // playability outcome must not be read as this video's —
     // its restriction, refusal or gone answer would otherwise
     // drive this video's retry, fallback and failure cache.
     const statedId = data.videoDetails?.videoId;
-    if (typeof statedId === 'string' && statedId !== id) {
+    if (typeof statedId === 'string' && statedId !== '' && statedId !== id) {
       throw sessionFailure(502, 'upstream returned a different video');
     }
     const { status, reason, subreason } = data.playabilityStatus ?? {};
@@ -354,7 +356,7 @@ function createStreamService({
     if (expiresInSeconds <= 0) {
       throw sessionFailure(502, 'upstream returned already-expired streams');
     }
-    deleteFailureBefore(key, fetchedAt);
+    deleteFailureUpTo(key, fetchedAt);
     data = cacheablePlayerResponse(data);
     // TTL capped at stated lifetime (and the cache-wide TTL in
     // cache.js). The reported expiry bounds the body even if an
@@ -618,49 +620,27 @@ function createStreamService({
       );
     };
 
-    let visionos = null;
-    let androidVr = null;
-    let ios = null;
-    let iosProducer = null;
     // Results by client, in surfacing/route-priority order (the
     // clients.js table): IOS sits in VISIONOS's slot.
-    const resultsByName = () => ({
-      visionos,
-      ios,
-      android_vr: androidVr,
-      ios_producer: iosProducer,
-    });
-    const namedResults = () => {
-      const byName = resultsByName();
-      return ROUTE_PRIORITY_ORDER.map((name) => [name, byName[name]]);
+    const byName = {
+      visionos: null,
+      ios: null,
+      android_vr: null,
+      ios_producer: null,
     };
+    const namedResults = () =>
+      ROUTE_PRIORITY_ORDER.map((name) => [name, byName[name]]);
 
     // Cooldown tally, shared by arming and by the clearing /
     // last-success judgment: a round is refusal-dominated at
-    // two or more fresh refusals making up at least half the
-    // denominator. The denominator is fresh answers only: it
-    // excludes failure-cache hits, restricted answers,
-    // local-resource failures and cached successes, so a lone
-    // refusal never dominates and a cached success cannot
-    // dilute fresh refusals. A round predating the last fresh
-    // adaptive success arms nothing. A running window is never
-    // shortened or extended.
-    const refusalDominated = (attempted) => {
-      const denominator = attempted.filter(
-        (r) =>
-          (r.status === 'fulfilled' && !r.value.cached) ||
-          (r.status === 'rejected' &&
-            !isAbortError(r.reason) &&
-            !r.reason.fromFailureCache &&
-            !r.reason.restricted &&
-            !r.reason.localResourceFailure)
-      );
-      const refusals = denominator.filter(isFreshRefusal).length;
-      return (
-        refusals >= MIN_REFUSALS_TO_ARM_COOLDOWN &&
-        refusals * 2 >= denominator.length
-      );
-    };
+    // two or more fresh refusals among its per-route final
+    // results. Failure-cache hits and restricted answers are
+    // never fresh refusals, so a lone refusal never dominates
+    // and a cached success cannot dilute fresh refusals. A
+    // round predating the last fresh adaptive success arms
+    // nothing. A running window is never shortened or extended.
+    const refusalDominated = (attempted) =>
+      attempted.filter(isFreshRefusal).length >= MIN_REFUSALS_TO_ARM_COOLDOWN;
     const maybeArmCooldown = (attempted) => {
       if (roundStartedAt < lastSuccessAt || lastSuccessSeq !== successSeqAtStart) return;
       if (!refusalDominated(attempted)) return;
@@ -680,9 +660,24 @@ function createStreamService({
     // usual tally. The once flag keeps a throw after the
     // payload-path judgment from judging twice.
     let cooldownJudged = false;
+    // Generation this round armed provisionally before its
+    // retry (below), if it started that window itself.
+    let provisionalGeneration = null;
     const judgeCooldown = (freshResults, attempted) => {
       if (cooldownJudged) return;
       cooldownJudged = true;
+      // A provisional window whose final tally is not
+      // refusal-dominated has no root left: the retry turned
+      // a refusal into a restriction or another failure, and
+      // the final result, not the path to it, decides. Only
+      // the generation this round started is cleared.
+      if (
+        provisionalGeneration !== null &&
+        provisionalGeneration === cooldownGeneration &&
+        !refusalDominated(attempted)
+      ) {
+        cooldownUntilAt = 0;
+      }
       if (freshResults.length > 0 && !refusalDominated(attempted)) {
         const freshFetchedAt = Math.max(...freshResults.map((r) => r.value.fetchedAt));
         if (freshFetchedAt >= cooldownArmedAt) cooldownUntilAt = 0;
@@ -717,8 +712,8 @@ function createStreamService({
     const rejected404 = (r) => r?.status === 'rejected' && r.reason.code === 404;
     const restrictedResult = (r) => r?.status === 'rejected' && Boolean(r.reason.restricted);
     // OK-but-empty is 502 and never counts here.
-    const videoGone = () => rejected404(visionos) && rejected404(androidVr);
-    const goneConfirmed = () => videoGone() && rejected404(ios);
+    const videoGone = () => rejected404(byName.visionos) && rejected404(byName.android_vr);
+    const goneConfirmed = () => videoGone() && rejected404(byName.ios);
 
     // Record final failures from their failure moments, once:
     // the round-end call and the catch both reach here, and a
@@ -728,7 +723,31 @@ function createStreamService({
       if (failuresRecorded) return;
       failuresRecorded = true;
       for (const [name, r] of namedResults()) {
-        if (r?.status !== 'rejected' || r.reason.fromFailureCache) continue;
+        if (r?.status !== 'rejected') continue;
+        if (r.reason.fromFailureCache) {
+          // A replayed adaptive 404 in a gone round takes the
+          // same long window a fresh one does: the window
+          // follows the result, not how it was observed.
+          if (
+            videoGone() &&
+            ADAPTIVE_CLIENTS.includes(name) &&
+            r.reason.code === 404
+          ) {
+            const entry = failures.get(cacheKey(name, id));
+            if (
+              entry &&
+              entry.failedAt === r.reason.failedAt &&
+              entry.untilAt > Date.now()
+            ) {
+              entry.untilAt = Math.max(
+                entry.untilAt,
+                r.reason.failedAt + longFailureCacheMs
+              );
+              noteFailureExpiry(entry.untilAt);
+            }
+          }
+          continue;
+        }
         if (isAbortError(r.reason)) continue;
         const ttlMs =
           r.reason.restricted ||
@@ -749,35 +768,36 @@ function createStreamService({
       let mainResults = await Promise.allSettled(MAIN_CLIENTS.map((name) => attempt(name)));
       // Assign before the abort check, so recordFailures sees
       // the pair on the way out.
-      [visionos, androidVr] = mainResults;
+      [byName.visionos, byName.android_vr] = mainResults;
       throwIfAborted(signal);
 
-      const anyRestricted = () => restrictedResult(visionos) || restrictedResult(androidVr);
-      if (visionos.status === 'rejected' && androidVr.status === 'fulfilled') {
+      const anyRestricted = () => restrictedResult(byName.visionos) || restrictedResult(byName.android_vr);
+      if (byName.visionos.status === 'rejected' && byName.android_vr.status === 'fulfilled') {
         // ANDROID_VR answered: IOS replaces VISIONOS at once on
         // the same session; no retry waits. Restricted: none.
         if (!anyRestricted()) {
-          ios = await settled(attempt('ios'));
+          byName.ios = await settled(attempt('ios'));
           throwIfAborted(signal);
         }
-      } else if (visionos.status === 'rejected' && androidVr.status === 'rejected') {
+      } else if (byName.visionos.status === 'rejected' && byName.android_vr.status === 'rejected') {
         if (videoGone()) {
           // Both 404: IOS once. A region restriction rides this
           // attempt; age restriction (403) never reaches it.
           // IOS 404 too confirms gone.
-          ios = await settled(attempt('ios'));
+          byName.ios = await settled(attempt('ios'));
           throwIfAborted(signal);
         } else {
           // Both freshly refused: arm provisionally so rounds
-          // starting now do not each spend a retry loop; it runs
-          // even if the final tally misses.
+          // starting now do not each spend a retry loop. If the
+          // final tally is not refusal-dominated, judgeCooldown
+          // clears the generation this round started.
           const freshRefusals = mainResults.filter(isFreshRefusal);
           if (
             freshRefusals.length === mainResults.length &&
             roundStartedAt >= lastSuccessAt &&
             lastSuccessSeq === successSeqAtStart
           ) {
-            armRefusalCooldown(round);
+            provisionalGeneration = armRefusalCooldown(round);
           }
           // Back off, replace session, retry refused mainResults.
           for (const delay of retryDelaysMs) {
@@ -809,12 +829,12 @@ function createStreamService({
                   : r
               )
             );
-            [visionos, androidVr] = mainResults;
+            [byName.visionos, byName.android_vr] = mainResults;
             throwIfAborted(signal);
-            if (visionos.status === 'fulfilled' || androidVr.status === 'fulfilled') break;
+            if (byName.visionos.status === 'fulfilled' || byName.android_vr.status === 'fulfilled') break;
           }
-          if (visionos.status === 'rejected' && !anyRestricted()) {
-            ios = await settled(attempt('ios'));
+          if (byName.visionos.status === 'rejected' && !anyRestricted()) {
+            byName.ios = await settled(attempt('ios'));
             throwIfAborted(signal);
           }
         }
@@ -833,7 +853,6 @@ function createStreamService({
       const missingGroup = () => {
         const groups = { video: false, audio: false };
         let answered = false;
-        const byName = resultsByName();
         for (const name of ADAPTIVE_CLIENTS) {
           const r = byName[name];
           if (r?.status !== 'fulfilled') continue;
@@ -845,22 +864,20 @@ function createStreamService({
         return answered && groups.video !== groups.audio;
       };
       const complementAllowed = () =>
-        !goneConfirmed() && !anyRestricted() && !restrictedResult(ios);
-      if (ios === null && complementAllowed() && missingGroup()) {
-        ios = await settled(attempt('ios'));
+        !goneConfirmed() && !anyRestricted() && !restrictedResult(byName.ios);
+      if (byName.ios === null && complementAllowed() && missingGroup()) {
+        byName.ios = await settled(attempt('ios'));
         throwIfAborted(signal);
       }
-      const noAdaptiveAnswered = () => {
-        const byName = resultsByName();
-        return ADAPTIVE_CLIENTS.every(
+      const noAdaptiveAnswered = () =>
+        ADAPTIVE_CLIENTS.every(
           (name) => byName[name]?.status !== 'fulfilled'
         );
-      };
       if (
         complementAllowed() &&
         (noAdaptiveAnswered() || missingGroup())
       ) {
-        iosProducer = await settled(attempt('ios_producer'));
+        byName.ios_producer = await settled(attempt('ios_producer'));
         throwIfAborted(signal);
       }
 
@@ -887,11 +904,15 @@ function createStreamService({
         }
       }
       const liveResults = [...liveByName.values()];
-      if (liveResults.length === 0 && droppedExpiredNames.length > 0) {
-        throw httpError(502, 'upstream returned already-expired streams');
-      }
       if (liveResults.length === 0) {
-        const attempted = results.filter(Boolean);
+        // Dropped expired sources alone surface as expired;
+        // beside a rejected route, that route's answer surfaces
+        // by the usual priority, so a restriction or refusal is
+        // not masked by an assembly-time expiry.
+        if (!results.some((r) => r?.status === 'rejected')) {
+          throw httpError(502, 'upstream returned already-expired streams');
+        }
+        const attempted = results.filter((r) => r?.status === 'rejected');
         // Surface a restriction first: it is a property of the
         // video, and the other answers must not mask it. Then
         // refusal, so it is not masked by a 404. After that,
@@ -923,19 +944,21 @@ function createStreamService({
 
       {
         const payload = buildPayload(id, liveResults.map((r) => r.value.data));
-        const trackSource = liveByName.get('visionos') ?? liveByName.get('ios');
         const liveAndroidVr = liveByName.get('android_vr');
-        // Complete: track source and ANDROID_VR each answered
-        // with both groups, or one side did and the other stably
+        // Complete: a track source (VISIONOS or IOS, whichever
+        // answered whole) and ANDROID_VR each answered with
+        // both groups, or one side did and the other stably
         // answers 404 (for VR-complete, both VISIONOS and IOS).
         // Cached sources count; the deadline bounds URL life.
-        const trackComplete =
-          trackSource !== undefined && hasVideoAndAudio(trackSource.value.data);
+        const trackComplete = ['visionos', 'ios'].some((name) => {
+          const r = liveByName.get(name);
+          return r !== undefined && hasVideoAndAudio(r.value.data);
+        });
         const vrComplete =
           liveAndroidVr !== undefined && hasVideoAndAudio(liveAndroidVr.value.data);
         const complete =
-          (trackComplete && (vrComplete || rejected404(androidVr))) ||
-          (vrComplete && rejected404(visionos) && rejected404(ios));
+          (trackComplete && (vrComplete || rejected404(byName.android_vr))) ||
+          (vrComplete && rejected404(byName.visionos) && rejected404(byName.ios));
         // Fixed once per round: the earliest reported cache
         // expiry. That expiry already caps each source at its
         // URL lifetime and the cache-wide TTL from its fetch
@@ -955,16 +978,14 @@ function createStreamService({
         // cache. A partial set with none failed takes the
         // plain failure window, never full remaining lifetime;
         // only a complete set with nothing failed is held for
-        // the sources' span.
-        // An expiry-dropped source counts as failed.
-        const failedNames = [
-          ...entries
-            .filter(([, r]) => r?.status === 'rejected')
-            .map(([name]) => name),
-          ...droppedExpiredNames,
-        ];
+        // the sources' span. An expiry-dropped source leaves no
+        // failure entry; it bounds the body by the plain
+        // failure window, like a partial set.
+        const failedNames = entries
+          .filter(([, r]) => r?.status === 'rejected')
+          .map(([name]) => name);
         let failureBoundUntilAt = null;
-        if (failedNames.length === 0) {
+        if (failedNames.length === 0 && droppedExpiredNames.length === 0) {
           failureBoundUntilAt = complete
             ? Infinity
             : now + failureCacheMs;
@@ -972,7 +993,16 @@ function createStreamService({
           // No shorter cap: inside a gone/restricted window a
           // re-run would only replay the failure.
           failureBoundUntilAt = Math.min(
-            ...failedNames.map((name) => failures.get(cacheKey(name, id)).untilAt)
+            ...failedNames.map((name) => failures.get(cacheKey(name, id)).untilAt),
+            // A dropped source with a standing failure record
+            // is re-asked when that record lapses, earlier than
+            // the plain window when the record is older.
+            ...droppedExpiredNames.map((name) =>
+              Math.min(
+                now + failureCacheMs,
+                failures.get(cacheKey(name, id))?.untilAt ?? Infinity
+              )
+            )
           );
         }
         const bodyDeadlineAt =
@@ -1000,7 +1030,7 @@ function createStreamService({
       // The judgment runs however the round ends, abort
       // included: a refusal-dominated round that disconnects
       // mid-flight arms the same window as one that completes
-      // (abort rejections are outside the denominator), and a
+      // (abort rejections are not refusals), and a
       // fresh adaptive success that is not expired clears and
       // records the same way as on the payload path.
       const catchNow = Date.now();

@@ -181,7 +181,15 @@ async function fetchExistingReleases(run, env) {
     ) {
       throw new Error(`could not list releases: unexpected entry ${line}`);
     }
-    if (entry.tagName === null && entry.isDraft) continue;
+    // A draft naming no tag cannot wedge a version; a
+    // published release naming none is a listing whose
+    // identity cannot be read, so it stops like any other
+    // unreadable entry rather than passing as absence once
+    // and wedging as a duplicate twice.
+    if (entry.tagName === null || entry.tagName === '') {
+      if (entry.isDraft) continue;
+      throw new Error(`could not list releases: unexpected entry ${line}`);
+    }
     if (releases.has(entry.tagName)) {
       throw new Error(`duplicate release for tag ${entry.tagName}`);
     }

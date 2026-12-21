@@ -28,13 +28,14 @@ or jump straight to the [API reference](docs/api.md).
 
 ## Features
 
-- **One endpoint**: `GET /api/stream?id=` is the entire API surface.
+- **One endpoint**: `GET /api/stream?id=` is the only endpoint.
 - **Adaptive formats, grouped by MIME type**: the `video/*` and `audio/*`
-  formats that were fetched and passed validation, including language tracks and
-  surround audio when available. Formats upstream does not return,
-  formats dropped by deduplication, DRC exclusion, or the format-URL /
-  MIME-type rules, and formats present only on a route that could not be
-  fetched are not included
+  formats that were fetched, were still valid at assembly time, and passed
+  validation, including language tracks and surround audio when available.
+  Formats upstream does not return, formats dropped by deduplication, DRC
+  exclusion, or the format-URL / MIME-type rules, and formats present only
+  on a route that could not be fetched or was excluded as expired are not
+  included
   ([format selection rules](docs/format-selection.md)).
 - **Fast by construction**: the main routes run in parallel and results
   are cached, so a repeat request can be answered without an upstream fetch
@@ -43,7 +44,7 @@ or jump straight to the [API reference](docs/api.md).
 - **Partial results instead of failing outright**: if some fetch routes fail but the
   rest can answer, you still get a response, unless every responding route
   has expired by assembly time or an internal error prevents assembling a response. Formats and
-  audio tracks that only exist on failed or expired routes are then missing.
+  audio tracks that only exist on failed routes or routes excluded as expired are then missing.
 - **Range GET is the contract**: returned URLs are meant to be fetched
   with Range requests; a plain GET is not guaranteed to work
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).
@@ -129,8 +130,10 @@ examples are in the [API reference](docs/api.md).
 
 ## Response example
 
-Excerpt only. A real response contains all the formats that were fetched
-and passed validation, and values may change between fetches. URLs are
+Excerpt only. A real response contains the formats that were fetched,
+were still valid at assembly time, passed validation, and were not dropped
+by deduplication, DRC exclusion, or the format-URL / MIME-type rules,
+and values may change between fetches. URLs are
 truncated here and expire; call the API again when they do. This example
 has no
 default-track audio entry, so its first audio entry is audio with no track information.
@@ -217,13 +220,19 @@ contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 - Fetching uses a fixed locale (`hl=en` / `gl=US`), so titles and audio
   track display names come from that locale.
 - A restriction answer (age: 403, region: 404) takes top priority when
-  no route that was tried produced a usable response — unless every
-  route that responded had expired by assembly time, which is a 502
-  instead. If another route responds and is still valid at assembly
-  time, the result is a 200 partial result. Fallback routes are not
+  no route that was tried produced a usable response. A 502 for
+  sources that had all expired by assembly time is returned only when
+  no tried route failed. If another route responds and is still valid at assembly
+  time, the result is a 200 partial result, unless assembly itself
+  fails with an internal error, which is a 500. Fallback routes are not
   tried for a restriction, except the one IOS attempt when both main
   routes return 404. A mix of failures with no usable response is a
-  502; apart from a region restriction, a 404 for the video itself means it is confirmed gone. Upstream
+  502, except that an internal error with only 404s also present is a 500 and a
+  `LOGIN_REQUIRED` refusal mixed in makes it a 403, unless a restriction
+  answer is also present, which takes priority over both exceptions; apart from a
+  region restriction, a 404 for the video itself means it is
+  confirmed gone, or that every failed route returned 404 when a
+  success excluded as expired is also present. Upstream
   changes can break a fetch route. Partial results and the error
   contract are documented in the [API reference](docs/api.md).
 

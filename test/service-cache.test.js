@@ -410,6 +410,14 @@ test('an OK answer for a different video is a failed fetch; format count has no 
   const rescued = await restrictedWrong.getStreams('ABCDEFGHIJK');
   assert.equal(rescued.payload.id, 'ABCDEFGHIJK', 'IOS rescues a mismatched restriction');
 
+  // An empty stated id names no video: missing, not a mismatch.
+  const emptyId = makeService(async (id, client) => {
+    const data = okBothData(client.context.clientName);
+    data.videoDetails.videoId = '';
+    return data;
+  });
+  assert.equal((await emptyId.getStreams('ABCDEFGHIJK')).payload.id, 'ABCDEFGHIJK');
+
   // Every source mismatched: a 502, never a payload for the wrong video.
   const allWrong = makeService(async (id, client) => {
     const data = okData(client.context.clientName);
@@ -493,7 +501,7 @@ test('a missing or malformed expiresInSeconds is a failed fetch; with a large st
   assert.equal((await longLived.getStreams('ABCDEFGHIJK')).payload.expiresInSeconds, 999_999);
 });
 
-test('a gone round does not extend a failure-cache hit past its own expiry', async () => {
+test('a gone round extends a failure-cache hit to the long window', async () => {
   let visionosCalls = 0;
   let vrGone = false;
   const svc = makeService(
@@ -519,15 +527,15 @@ test('a gone round does not extend a failure-cache hit past its own expiry', asy
   assert.equal(visionosCalls, 1);
   await sleep(400);
   // Round 2: VISIONOS is a failure-cache 404, ANDROID_VR and IOS
-  // now 404 fresh: the video is gone. The fresh routes take
-  // the long window from their own failure moment; the hit
-  // keeps its original expiry.
+  // now 404 fresh: the video is gone. Every adaptive 404 takes
+  // the long window from its own failure moment, replayed or
+  // fresh: the window follows the result.
   vrGone = true;
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
   assert.equal(visionosCalls, 1, 'round 2 spent no VISIONOS fetch');
   await sleep(800); // past the original 1s window, inside the fresh routes' long window
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
-  assert.equal(visionosCalls, 2, 'the hit lapsed on its own expiry and was re-fetched alone');
+  assert.equal(visionosCalls, 1, 'the hit took the long window and was not re-fetched');
 });
 
 test('a gone round does not resurrect a hit entry deleted while live', async () => {
@@ -763,11 +771,12 @@ test('recording an unchanged failure entry does not churn LRU order', async () =
   assert.deepEqual(calls, ['ANDROID_VR', 'IOS'], 'ANDROID_VR was evicted first; VISIONOS replayed');
 });
 
-test('failure-cache hits touch LRU order without extending expiry', async () => {
+test('failure-cache hits touch LRU order; a gone round extends them to the long window', async () => {
   // VISIONOS/IOS hit entries are touched newest by the gone
   // round, so the next video's entry evicts the unrelated
-  // entry between them instead. Their expiries do not move:
-  // they still lapse on the plain window from round 1.
+  // entry between them instead. As adaptive 404s in a gone
+  // round they take the long window from their failure
+  // moment, so they outlast the plain window.
   let vrGone = false;
   const calls = [];
   const svc = makeService(
@@ -804,7 +813,7 @@ test('failure-cache hits touch LRU order without extending expiry', async () => 
   await sleep(250); // past their original plain window
   calls.length = 0;
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
-  assert.ok(calls.includes('ABCDEFGHIJK:VISIONOS'), 'the hit expiry was not extended');
+  assert.deepEqual(calls, [], 'the gone round extended the hits to the long window');
 });
 
 test('error priority: restriction, refusal, HTTP refusal, then 404 only when every route 404s', async () => {

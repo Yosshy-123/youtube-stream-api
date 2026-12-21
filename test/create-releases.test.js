@@ -347,13 +347,15 @@ test('an existing release with the wrong prerelease flag stops the scan', async 
 });
 
 test('a draft naming no tag does not wedge the scan', async () => {
-  for (const isPrerelease of [false, true]) {
-    const { run, calls } = fakeRun({
-      history: [['c1', '1.0.0']],
-      listStdout: `{"tagName":null,"isDraft":true,"isPrerelease":${isPrerelease}}\n`,
-    });
-    await createReleases({ run, ...quiet });
-    assert.equal(creates(calls).length, 1, `isPrerelease=${isPrerelease}`);
+  for (const tagName of ['null', '""']) {
+    for (const isPrerelease of [false, true]) {
+      const { run, calls } = fakeRun({
+        history: [['c1', '1.0.0']],
+        listStdout: `{"tagName":${tagName},"isDraft":true,"isPrerelease":${isPrerelease}}\n`,
+      });
+      await createReleases({ run, ...quiet });
+      assert.equal(creates(calls).length, 1, `tagName=${tagName} isPrerelease=${isPrerelease}`);
+    }
   }
 });
 
@@ -364,6 +366,10 @@ test('a malformed release listing stops the run instead of reading as absence', 
     '{"tagName":7,"isDraft":false,"isPrerelease":false}\n',
     '{"tagName":"v1.0.0","isDraft":"false","isPrerelease":false}\n',
     '{"tagName":"v1.0.0","isDraft":false}\n',
+    '{"tagName":null,"isDraft":false,"isPrerelease":false}\n',
+    '{"tagName":"","isDraft":false,"isPrerelease":false}\n',
+    '{"tagName":null,"isDraft":false,"isPrerelease":false}\n' +
+      '{"tagName":null,"isDraft":false,"isPrerelease":false}\n',
   ]) {
     const { run, calls } = fakeRun({ history: [['c1', '1.0.0']], listStdout });
     await assert.rejects(

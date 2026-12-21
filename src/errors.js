@@ -8,13 +8,16 @@
 // its owning layer only:
 // - code / headers: httpError, at creation. The outward
 //   status; app.js answers 500 for anything without an
-//   integer code in 400..599 (isHttpError).
+//   integer code in 400..599 (isHttpError). decode.js
+//   instead sets a string code naming the decode failure
+//   kind (player.js branches on DECODE_TOO_LARGE); it is not an
+//   outward status and isHttpError is false for it.
 // - upstreamStatusCode (403/429): player.js, marking an
 //   HTTP-level refusal whose outward answer stays 502.
 // - localResourceFailure: player.js, marking the in-flight
 //   decoded-budget failure. The outward answer stays 502,
 //   but service.js records no failure-cache entry for it and
-//   excludes it from the cooldown denominator: a local
+//   keeps it out of the cooldown count: a local
 //   resource bound says nothing about the route.
 // - restricted ('age'/'region'): service.js playability
 //   classification.

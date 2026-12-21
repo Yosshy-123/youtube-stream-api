@@ -526,6 +526,11 @@ test('usable formats: URL must parse with a hostname and the default port, no cr
     'https://example.com:2379/v', // only the default https port is a stream endpoint
     'https://exa mple.com/v', // whitespace in the authority
     'https://example.com:99999/v', // authority parses as text, the URL itself does not
+    // Backslash then @ before any /, ? or #: RFC 3986
+    // clients read the text after the @ as the host.
+    'https://example.com\\@127.0.0.1/v',
+    'https://example.com:443\\foo@127.0.0.1:8443/v',
+    'https://example.com\\ @127.0.0.1/v',
   ];
   const p = buildPayload('ABCDEFGHIJK', [
     wrap({
@@ -536,6 +541,9 @@ test('usable formats: URL must parse with a hostname and the default port, no cr
         // the destination.
         fmt({ itag: 135, url: 'https://example.com/v with space' }),
         fmt({ itag: 134, url: 'https://example.com\\v' }),
+        // The @ is past the first /, so no reading takes the
+        // text after it as the host.
+        fmt({ itag: 132, url: 'https://example.com\\foo/bar@127.0.0.1' }),
         // A tab past the authority does not change the
         // destination either.
         fmt({ itag: 133, url: 'https://example.com/v\twith-tab' }),
@@ -544,7 +552,7 @@ test('usable formats: URL must parse with a hostname and the default port, no cr
       ],
     }),
   ]);
-  assert.deepEqual(p.streams.video.map((v) => v.itag).sort((a, b) => a - b), [133, 134, 135, 136, 137]);
+  assert.deepEqual(p.streams.video.map((v) => v.itag).sort((a, b) => a - b), [132, 133, 134, 135, 136, 137]);
 });
 
 test('usable formats: MIME subtype must be non-empty; long MIME parts pass through', () => {

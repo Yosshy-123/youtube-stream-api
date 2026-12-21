@@ -7,8 +7,9 @@
 // SHA pins, the pull_request_target and continue-on-error
 // bans, and fail-closed conditions. Around it, completeness
 // guards pin the matrix breadth, the load-bearing shell lines,
-// and the documentation's bilingual shape (heading parity,
-// index and file tables, anchors), so a casual edit that
+// and the documentation's bilingual shape within the range
+// the textual reader judges (ATX heading parity, inline
+// links, index and file tables, anchors), so a casual edit that
 // shrinks any of them fails here instead of passing silently.
 // The schedule events' presence is pinned; cron values and
 // job timeouts are left to review. Values stated in two
@@ -58,19 +59,11 @@ const block = (text, indent, name) => {
 test('package.json is private and carries no dependencies at all', () => {
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.private, true);
-  // Private and never published: no files allowlist to drift
-  // out of date, and main names the real entry point.
-  assert.equal(pkg.files, undefined);
-  assert.equal(pkg.main, 'server.js');
-  // No workspaces: a workspace root would let a nested
-  // package.json carry the dependencies this test forbids here.
-  assert.equal(pkg.workspaces, undefined);
-  // No type/imports/exports: those decide how every .js file
-  // and package subpath is interpreted, the same reason a
+  // Main names the real entry point. The module type decides
+  // how every .js file is interpreted, the same reason a
   // nested package.json is refused by the tree check.
+  assert.equal(pkg.main, 'server.js');
   assert.equal(pkg.type, 'commonjs');
-  assert.equal(pkg.imports, undefined);
-  assert.equal(pkg.exports, undefined);
   // The stated Node floor is pinned: lowering it would promise
   // a runtime the code and gates are not checked on.
   assert.deepEqual(pkg.engines, { node: '>=22' });

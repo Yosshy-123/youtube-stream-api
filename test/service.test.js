@@ -777,6 +777,8 @@ test('both main routes 404 but IOS answers whole -> payload, complete set (kids)
     if (name === 'VISIONOS') return okBothData(name);
     return gone();
   });
+  const vosResult = await vosOnly.getStreams('ABCDEFGHIJK');
+  assert.equal(vosResult.payload.streams.video[0].itag, 137);
 });
 
 test('both main routes and IOS 404 -> gone is failure-cached, IOS tried once, IOS_PRODUCER never', async () => {
@@ -997,11 +999,11 @@ test('a restricted answer takes the gone failure window, and bounds a partial bo
   );
 });
 
-test('an all-expired round still replaces a refused session and arms the cooldown', async () => {
+test('an expired source beside refusals surfaces the refusal and arms the cooldown', async () => {
   // ANDROID_VR answered from cache but expired by payload time;
-  // VISIONOS and IOS freshly refuse. The outward answer stays
-  // the already-expired 502, but the refusals earn the
-  // background replacement and the cooldown tally (2 of 3).
+  // VISIONOS and IOS freshly refuse. The refusal surfaces by
+  // the usual priority, and earns the background replacement
+  // and the cooldown tally.
   const cache = makeCache(60_000);
   cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { storedAt: Date.now() - 2_000, ttlMs: 60_000 });
   let refreshes = 0;
@@ -1015,10 +1017,7 @@ test('an all-expired round still replaces a refused session and arms the cooldow
     },
     { cache, session, refusalCooldownMs: 60_000 }
   );
-  await assert.rejects(
-    () => svc.getStreams('ABCDEFGHIJK'),
-    (e) => e.code === 502 && e.message.includes('already-expired')
-  );
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   assert.deepEqual(called.sort(), ['ABCDEFGHIJK:IOS', 'ABCDEFGHIJK:VISIONOS']);
   assert.equal(refreshes, 1, 'one background replacement for the refused session');
   // The tally armed the cooldown: the next video's refusals

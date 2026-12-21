@@ -341,7 +341,7 @@ test('main routes refusing through retries beside a fresh IOS success keep the c
   // Both main routes refuse fresh, the exempt round retries
   // them on replaced sessions and they refuse again, and IOS
   // answers fresh: the final tally is still refusal-dominated
-  // (2 of 3 fresh answers), so the IOS success neither clears
+  // (two fresh refusals), so the IOS success neither clears
   // the provisional window nor records a last success. The
   // next videos spend no retry loop at all — three player
   // fetches and no foreground replacement each — instead of
@@ -487,5 +487,42 @@ test('a fresh adaptive success in a round that then aborts clears the cooldown',
     () => run(0.05),
     (e) => e.code === 403,
     'an expired success does not clear the cooldown'
+  );
+});
+
+test('a provisional window clears when the final tally is not refusal-dominated', async () => {
+  // Both main routes refuse fresh (provisional window), the
+  // retry turns one into an age restriction: the final tally
+  // has one refusal, so the window the round started is
+  // cleared and the next video's refusals retry again.
+  let foregroundRefreshes = 0;
+  const session = sessionStub({
+    onRefresh: (old, options) => {
+      if (!options?.background) foregroundRefreshes++;
+    },
+    refreshVisitorId: () => 'v2',
+  });
+  let visionosCalls = 0;
+  const svc = makeService(
+    async (id, client) => {
+      const name = client.context.clientName;
+      if (id === 'ABCDEFGHIJK' && name === 'VISIONOS' && ++visionosCalls > 1) {
+        return {
+          playabilityStatus: {
+            status: 'LOGIN_REQUIRED',
+            reason: 'Sign in to confirm your age',
+          },
+        };
+      }
+      return refused();
+    },
+    { session, refusalCooldownMs: 60_000 }
+  );
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
+  const refreshesBefore = foregroundRefreshes;
+  await assert.rejects(() => svc.getStreams('LMNOPQRSTUV'), (e) => e.code === 403);
+  assert.ok(
+    foregroundRefreshes > refreshesBefore,
+    'provisional window cleared: the next round retries again'
   );
 });
