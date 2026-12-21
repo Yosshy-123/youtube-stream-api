@@ -32,7 +32,7 @@ const MAX_RESPONSE_BYTES = 8 * 1_024 * 1_024;
 // growing it. That failure is local (localResourceFailure,
 // errors.js): it says nothing about the route, so service.js
 // neither records it in the failure cache nor counts it in
-// the cooldown denominator; the outward answer stays 502.
+// the cooldown count; the outward answer stays 502.
 // Only retained chunks are charged — the
 // concatenated body, its string form, the parsed object and
 // decoder-internal buffers are not — so it bounds one named

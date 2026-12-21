@@ -5,8 +5,9 @@
 // appear in:
 //
 //   key           clientName    role
-//   visionos      VISIONOS      adaptive main route; the track
-//                               source.
+//   visionos      VISIONOS      adaptive main route; the usual
+//                               track source (IOS can take that
+//                               role; service.js decides).
 //   android_vr    ANDROID_VR    adaptive main route, merged with
 //                               VISIONOS; the surround-audio
 //                               source. No other client replaces

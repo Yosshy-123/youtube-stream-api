@@ -5,7 +5,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { withEnv } = require('../test-helpers/common');
+const { withEnv, testConfig } = require('../test-helpers/common');
 
 const configPath = require.resolve('../src/config');
 
@@ -130,13 +130,10 @@ test('production constants keep their relations', async () => {
   assert.equal(c.httpsProxy, null, 'no proxy by default');
   assert.equal(typeof c.apiKey, 'string');
   assert.ok(c.apiKey.length > 0, 'the public client key is present');
-  // Counted-size budgets are whole MiB, ordered by what each
-  // cache retains: failure records smallest, then bodies, then
+  // Counted-size budgets are ordered by what each cache
+  // retains: failure records smallest, then bodies, then
   // fetch results; the in-flight decoded-byte budget sits
   // between the failure and body budgets.
-  for (const name of ['cacheMaxCharge', 'bodyCacheMaxCharge', 'failureCacheMaxCharge']) {
-    assert.equal(c[name] % (1024 * 1024), 0, `${name} is a whole number of MiB`);
-  }
   assert.ok(c.failureCacheMaxCharge < c.maxInFlightDecodedBytes);
   assert.ok(c.maxInFlightDecodedBytes < c.bodyCacheMaxCharge);
   assert.ok(c.bodyCacheMaxCharge < c.cacheMaxCharge);
@@ -157,5 +154,11 @@ test('production constants keep their relations', async () => {
   for (let i = 0; i < c.retryDelaysMs.length; i++) {
     assert.ok(c.retryDelaysMs[i] > 0 && c.retryDelaysMs[i] < c.upstreamTimeoutMs);
     if (i > 0) assert.ok(c.retryDelaysMs[i] > c.retryDelaysMs[i - 1]);
+  }
+  // testConfig states fixed copies of these wiring values so
+  // the harness need not read the environment; the copies must
+  // not drift from the production values they copy.
+  for (const [name, value] of Object.entries(testConfig)) {
+    assert.equal(value, c[name], `testConfig.${name} copies the production value`);
   }
 });

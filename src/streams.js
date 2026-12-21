@@ -69,20 +69,21 @@ function parseMime(mimeType) {
   const m = mimeType.match(MIME_HEAD_RE);
   if (!m) return null;
   let codecs = null;
-  let segment = '';
   let quoted = false;
   const rest = mimeType.slice(m[0].length);
+  // Segment boundaries only; slices, never per-character
+  // concatenation, so a huge stated mimeType stays linear.
   const segments = [];
-  for (const ch of rest) {
+  let start = 0;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
     if (ch === '"') quoted = !quoted;
     if (ch === ';' && !quoted) {
-      segments.push(segment);
-      segment = '';
-    } else {
-      segment += ch;
+      segments.push(rest.slice(start, i));
+      start = i + 1;
     }
   }
-  segments.push(segment);
+  segments.push(rest.slice(start));
   for (const part of segments.slice(1)) {
     const param = part.match(MIME_PARAM_RE);
     if (!param || param[1].toLowerCase() !== 'codecs') continue;
@@ -294,8 +295,9 @@ function shapeAudio(formats) {
 // duplicate or DRC copy. service.js treats OK playability with
 // zero usable formats as a failed fetch.
 //
-// URL conditions are the docs/api.md contract. Reason: clients
-// fetch these URLs, so a non-public destination would aim them
+// URL conditions are the docs/format-selection.md contract.
+// Reason: clients fetch these URLs, so a non-public
+// destination would aim them
 // at internal addresses. Raw text is checked as well as the
 // parsed URL: the parser strips some control characters and
 // treats backslash as a delimiter, so such a spelling is not
@@ -337,13 +339,25 @@ const isNonPublicHost = (hostname) => {
 
 const isUsableUrl = (url) => {
   if (typeof url !== 'string') return false;
-  // Raw control, space or backslash characters matter only
-  // in the authority, where parser stripping or delimiter
-  // reading changes the destination; in the path/query/
-  // fragment they do not, and are accepted as stated.
+  // Raw control or space characters matter in the authority,
+  // where parser stripping changes the destination; past it
+  // they are accepted as stated. A backslash matters there
+  // too, and in the segment before the first /, ? or # when
+  // an @ follows it in that segment (below).
   const authority = url.match(HTTPS_AUTHORITY_RE)?.[1];
   if (!authority || authority.includes('@')) return false;
   if (/[\x00-\x20\x7f]/.test(authority)) return false;
+  // A backslash before the first /, ? or #, with an @ after
+  // it in that segment, is read as the path delimiter here
+  // but as userinfo by some RFC 3986 clients (ffmpeg and
+  // Python, and curl for the spellings without a space),
+  // which then take the text after the @ as the host: the
+  // destination differs by reader, so the format is
+  // excluded. With no such @, no reading names another
+  // reachable host (an RFC reading may reject the URL).
+  const segment = url.slice('https://'.length).split(/[/?#]/, 1)[0];
+  const backslash = segment.indexOf('\\');
+  if (backslash !== -1 && segment.indexOf('@', backslash) !== -1) return false;
   let parsed;
   try {
     parsed = new URL(url);
@@ -454,15 +468,10 @@ function buildPayload(id, adaptiveSources) {
     // First non-empty stated title. An empty title is still
     // returned when no source states a non-empty one; it does
     // not stop the fallback to a later source's title.
-    title:
-      first(
-        (d) => str(d.videoDetails?.title),
-        (v) => v !== null && v !== ''
-      ) ??
-      first(
-        (d) => str(d.videoDetails?.title),
-        (v) => v !== null
-      ),
+    title: (() => {
+      const titles = adaptiveSources.map((d) => str(d.videoDetails?.title));
+      return titles.find((v) => v !== null && v !== '') ?? titles.find((v) => v !== null) ?? null;
+    })(),
     duration: first(
       (d) => numText(d.videoDetails?.lengthSeconds),
       (v) => v !== null
@@ -502,7 +511,6 @@ const copyScalarFields = (out, source, fields) => {
   return out;
 };
 const cacheableFormat = (f) => {
-  if (!recordOf(f)) return {};
   const out = copyScalarFields({}, f, FORMAT_FIELDS);
   const track = trackOf(f);
   if (track) out.audioTrack = copyScalarFields({}, track, TRACK_FIELDS);

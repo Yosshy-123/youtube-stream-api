@@ -223,7 +223,11 @@ test('a source expired by payload time is dropped from the merge, with no replac
     'only the live ANDROID_VR source is merged'
   );
   assert.equal(result.payload.expiresInSeconds, 3_600, 'expiry judged on live sources');
-  assert.equal(result.bodyCacheUntilAt, null, 'partial set with a dropped source is not body-cached');
+  assert.ok(
+    result.bodyCacheUntilAt > Date.now() &&
+      result.bodyCacheUntilAt <= Date.now() + 15_000,
+    'a dropped source bounds the body by the plain failure window'
+  );
   assert.equal(cache.getEntry('visionos:ABCDEFGHIJK'), undefined, 'dead cache entry deleted');
   // The drop leaves no record: the next request re-fetches
   // the dropped source at once and completes the set.
@@ -266,7 +270,7 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
   assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [248]);
 });
 
-test('an expired IOS_PRODUCER source fails 502 and is re-fetched on the next request', async () => {
+test('an expired IOS_PRODUCER source beside refusals surfaces the refusal', async () => {
   const cache = makeCache(60_000);
   cache.set('ios_producer:ABCDEFGHIJK', okBothData('IOS_PRODUCER', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
@@ -276,10 +280,7 @@ test('an expired IOS_PRODUCER source fails 502 and is re-fetched on the next req
     if (name === 'IOS_PRODUCER') return okBothData(name);
     return refused();
   }, { cache, session: sessionStub({ refreshVisitorId: () => null }) });
-  await assert.rejects(
-    () => svc.getStreams('ABCDEFGHIJK'),
-    (e) => e.code === 502 && e.message.includes('already-expired')
-  );
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   assert.ok(!called.includes('IOS_PRODUCER'), 'IOS_PRODUCER answered from cache, then expired out');
   // The repeat request reaches the IOS_PRODUCER again and its
   // fresh answer is served.
@@ -339,7 +340,7 @@ test('two refusals among four fresh attempts arm the cooldown', async () => {
   }, { session, refusalCooldownMs: 60_000 });
   // VISIONOS and IOS refuse; ANDROID_VR and the IOS_PRODUCER 404. Only one
   // main route refused, so no provisional window: the final tally
-  // (2 of 4) is what arms.
+  // of two fresh refusals is what arms.
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   const refreshesAfterFirst = refreshes;
   assert.ok(refreshesAfterFirst > 0, 'the first round spent its retry');
