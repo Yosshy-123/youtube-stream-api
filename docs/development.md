@@ -54,7 +54,7 @@ log sanitizer from the same file, so keeping that file self-contained
 (loading only `node:fs`, as noted below) also keeps its importers free of
 extra dependencies. Release subprocesses receive an allowlisted
 environment plus explicit overrides, never the whole ambient environment,
-so ambient `GIT_*` / `GH_*` variables cannot redirect git or gh; each
+so ambient `GIT_*` / `GH_*` variables cannot redirect git or gh or change their repository or configuration; each
 subprocess is bounded by a 60-second timeout and a 16 MiB output cap.
 
 In `npm test` and `npm run test:coverage`, each test is cut off at 60 seconds (`--test-timeout=60000`). CI likewise runs node directly rather than via npm scripts, with the same per-test timeout. The coverage thresholds and test timeout are duplicated in `package.json`, the CI workflow, and this document and its Japanese counterpart; change all copies together.
@@ -120,7 +120,7 @@ Changes are made on a branch and merged by Pull Request, and `version` in `packa
 
 ### Version bump check
 
-The PR's CI (the `version bump` job) verifies that the version is higher than on the merge-target branch, and fails if it was not bumped.
+The PR's CI (the `version bump` job) verifies that the version is higher than on the merge-target branch, and fails if it was not bumped. It also fails when `package.json` on the merge-target branch is missing, broken, or has an invalid version, before any Dependabot exemption, so a normal pull request cannot restore it (see [Fail-closed states and recovery](#fail-closed-states-and-recovery)).
 
 - A Dependabot PR is exempt if the changed-file list is non-empty and all changes, including rename sources, are under `.github/`. However, if the changed-file list has 3,000 or more lines, the list may have been truncated, so the exemption no longer applies and a version bump is required as usual. A pinned update with the version left unchanged introduces no new version of its own, so it creates no release for itself; releases still missing for earlier versions are created by the usual backfilling. Even under the exemption, lowering the version or an invalid version does not pass.
 - The check uses `scripts/check-version-bump.js` from the merge-target branch (the PR side's copy is not used; if that file does not exist on the merge target, it fails rather than substituting the PR side's).
@@ -146,7 +146,7 @@ The English documentation (`README.md`, `CONTRIBUTING.md`, `docs/*.md`) is the a
 
 ## CI failures and flakes
 
-- Even when re-running only the failed job makes it green, check whether the cause of the failure was a flake. If the same test fails repeatedly, do not make a habit of re-running until it passes; fix the test or the server code.
+- Even when re-running only the failed job makes it green, check whether the cause of the failure was a flake (an unstable test or a transient CI-infrastructure problem). If the same test fails repeatedly, do not make a habit of re-running until it passes; fix the test or the server code.
 - In re-runs of release creation, a run whose HEAD is not the current tip of main never moves Latest ([Release automation](#release-automation)). Re-run against the latest state of main.
 - For CodeQL alerts, either fix them or dismiss them with a reason why they are false positives. The same handling applies to alerts newly appearing on the weekly schedule. Check them separately from Dependabot security updates.
 
@@ -155,7 +155,7 @@ The English documentation (`README.md`, `CONTRIBUTING.md`, `docs/*.md`) is the a
 When a change is merged to main, after the test matrix passes on all platforms (including the coverage gate on the Ubuntu × Node 26 leg), tags `v<version>` and GitHub Releases for all uncreated versions in the history are created automatically, in the order of their first appearance in the history.
 
 - The same release creation also runs on manual runs of the CI workflow on main and on the weekly schedule, and release creations from pushes, manual runs, and schedules are serialized with each other (a running one is not cancelled).
-- Latest is moved only by a run that could verify, after scanning the history, that the checked-out commit is the tip of main. If main advanced after verification, Latest may end up pointing at an older release, but the next run fixes it. A run that is not at the tip of main (an old scheduled run, a re-run, and so on) creates uncreated releases but does not move Latest.
+- Latest is moved only by a run that could verify, after scanning the history, that the checked-out commit is the tip of main. If main advanced after verification, Latest may end up pointing at an older release, but a later run that verifies that the checked-out commit is the tip of main fixes it. A run that is not at the tip of main (an old scheduled run, a re-run, and so on) creates uncreated releases but does not move Latest.
 
 ### Release notes
 
@@ -188,6 +188,8 @@ In the following states, it fails and stops (if a failure occurs during the crea
 - An existing release's prerelease flag disagrees with the version (a regular version is published as a prerelease, or vice versa)
 - There is only a tag and no release (the tag list is fetched lazily at the point a version with no release is first encountered; in a run where all versions have releases, the tag list is not read, and it does not stop due to that fetch failing)
 - Releases with the same tag are duplicated
+- `package.json` at HEAD is missing, broken, or has an invalid version
+- A published release entry does not name a tag (`tagName` is `null` or empty), or another release-list entry cannot be read
 - Reading the list of existing releases fails, or, in a run where a regular version exists and HEAD is the tip of main, reading Latest fails when the highest regular version was not created in this run (including 404; if created with `--latest` in this run, it is not read back)
 - When a regular version exists, verification of the checked-out commit against the tip of main fails
 - The checkout is a shallow clone and the whole history cannot be scanned
@@ -197,7 +199,7 @@ To recover, fix the state, then manually run the CI workflow on the main branch 
 
 - Drafts, prerelease flags, extra tags, invalid or duplicated releases: publish, delete, fix flags, and so on on the GitHub side to bring the state in line with the version.
 - Latest: check that the regular release it should point to exists, and re-attach it.
-- When `package.json` at HEAD is missing or its version is invalid: re-running alone does not fix it. Land a change on main that restores `package.json` with a valid version (bumped, as usual), then re-run.
+- When `package.json` at HEAD is missing, broken, or its version is invalid: re-running alone does not fix it, and a normal pull request cannot land the fix. The required `version bump` check reads `package.json` from the base branch and fails when it is missing, broken, or has an invalid version, before any Dependabot exemption. Restore it by an administrator bypass or direct push (or by temporarily relaxing branch protection), choosing either the last valid version (no new release is created for the restored commit) or a new version (a release is created for it), restore the protection, then re-run the CI workflow on main.
 - For a shallow clone: set the checkout to fetch the full history (`fetch-depth: 0`), then re-run.
 - For git/gh operational failures: resolve the cause, such as authentication, network, or a GitHub-side outage, then re-run.
 

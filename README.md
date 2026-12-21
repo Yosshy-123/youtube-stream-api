@@ -10,7 +10,7 @@ English | [日本語](README.ja.md)
 
 **Speed-first API: video ID in, adaptive stream URLs out (JSON).**
 
-Pass a YouTube video ID and get back its adaptive stream URLs, grouped
+Pass a YouTube video ID and get back the adaptive stream URLs it was able to fetch for that video, grouped
 into `video` and `audio` and sorted, in a single JSON response. Start
 with the [documentation index](docs/README.md)
 or jump straight to the [API reference](docs/api.md).
@@ -34,7 +34,7 @@ or jump straight to the [API reference](docs/api.md).
   validation, including language tracks and surround audio when available.
   Formats upstream does not return, formats dropped by deduplication, DRC
   exclusion, or the format-URL / MIME-type rules, and formats present only
-  on a route that could not be fetched or was excluded as expired are not
+  on a route that was not tried, failed, or was excluded as expired are not
   included
   ([format selection rules](docs/format-selection.md)).
 - **Fast by construction**: the main routes run in parallel and results
@@ -43,9 +43,12 @@ or jump straight to the [API reference](docs/api.md).
   [Benchmarks](#benchmarks).
 - **Partial results instead of failing outright**: if some fetch routes fail but the
   rest can answer, you still get a response, unless every responding route
-  has expired by assembly time or an internal error prevents assembling a response. Formats and
-  audio tracks that only exist on failed routes or routes excluded as expired are then missing.
-- **Range GET is the contract**: returned URLs are meant to be fetched
+  has expired by assembly time or an internal error while assembling or
+  serializing the response prevents answering (a route-level internal error
+  is hidden in the partial result when another route produced a usable
+  response). Formats and
+  audio tracks that only exist on routes that were not tried, failed, or were excluded as expired are then missing.
+- **Range GET is the contract**: returned URLs are to be fetched
   with Range requests; a plain GET is not guaranteed to work
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).
 - **Zero dependencies**: Node.js 22 or later, nothing to install.
@@ -95,7 +98,7 @@ const res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ', {
 if (!res.ok) throw new Error(`stream API failed: ${res.status}`);
 const data = await res.json();
 const bestVideo = data.streams.video[0] ?? null; // best by height, then fps, then bitrate
-const bestAudio = data.streams.audio[0] ?? null; // see the ordering rules in the API reference
+const firstAudio = data.streams.audio[0] ?? null; // see the ordering rules in the API reference
 ```
 
 From Python (standard library only):
@@ -108,12 +111,11 @@ with urllib.request.urlopen(
 ) as res:
     data = json.load(res)
 best_video = data["streams"]["video"][0] if data["streams"]["video"] else None
-best_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
+first_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
 ```
 
-The timeouts above are generous on purpose: a queued request, or one
-that goes through retries and fallback routes, legitimately takes far
-longer than a single upstream fetch
+A queued request, or one that goes through retries and fallback routes,
+takes far longer than a single upstream fetch
 ([Concurrency and wait time](docs/api.md#concurrency-and-wait-time)).
 Either group can be empty, so handle a missing first entry as above. The
 response has two groups: `streams.video` (the `video/*` entries, sorted by height,
@@ -185,9 +187,9 @@ limit.
 
 | Scenario | Result |
 |---|---|
-| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **193.8 ms** (range 181.1–443.0 ms) |
-| Cached: the same video requested 10 times | median **1.7 ms** |
-| Burst: 10 previously unfetched videos requested simultaneously | all complete in **893.9 ms** |
+| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **205.5 ms** (range 184.7–224.6 ms) |
+| Cached: the same video requested 10 times | median **1.5 ms** |
+| Burst: 10 previously unfetched videos requested simultaneously | all complete in **840.8 ms** |
 
 These are measurements from one environment, not a guarantee and not a
 reproducible benchmark suite: the hardware, Node.js patch version, network
@@ -204,7 +206,7 @@ The full documentation index and reading order are in
 [docs/README.md](docs/README.md). Start with the
 [API reference](docs/api.md), [configuration](docs/configuration.md), and
 [deployment and operations](docs/deployment.md). Before exposing a
-deployment publicly, also read [security](docs/security.md); for common
+deployment publicly, also read [security](docs/security-notes.md); for common
 problems, see the [FAQ](docs/faq.md). Bugs and feature requests go to
 [GitHub Issues](https://github.com/Yosshy-123/youtube-stream-api/issues).
 
@@ -223,23 +225,24 @@ contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
   no route that was tried produced a usable response. A 502 for
   sources that had all expired by assembly time is returned only when
   no tried route failed. If another route responds and is still valid at assembly
-  time, the result is a 200 partial result, unless assembly itself
-  fails with an internal error, which is a 500. Fallback routes are not
+  time, the result is a 200 partial result, unless assembling or serializing
+  the response itself fails with an internal error, which is a 500 (a
+  route-level internal error is hidden in the partial result). Fallback routes are not
   tried for a restriction, except the one IOS attempt when both main
   routes return 404. A mix of failures with no usable response is a
-  502, except that an internal error with only 404s also present is a 500 and a
+  502, except that an internal error with no known status other than 404 also present is a 500 and a
   `LOGIN_REQUIRED` refusal mixed in makes it a 403, unless a restriction
   answer is also present, which takes priority over both exceptions; apart from a
   region restriction, a 404 for the video itself means it is
   confirmed gone, or that every failed route returned 404 when a
-  success excluded as expired is also present. Upstream
-  changes can break a fetch route. Partial results and the error
+  success excluded as expired is also present. Partial results and the error
   contract are documented in the [API reference](docs/api.md).
 
 ## Notes
 
-- Returned URLs expire. `expiresInSeconds` is the validity period upstream
-  reported at fetch time, so a cached response does not tell you how much
+- Returned URLs expire. `expiresInSeconds` is the smallest validity period
+  reported by the surviving routes, each at its own fetch time, so a cached
+  response does not tell you how much
   of it remains; fetch again shortly before you use the URLs, and call the
   API again when they have expired
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).

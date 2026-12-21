@@ -19,8 +19,10 @@ for making a change.
 - Never paste stream URLs, proxy credentials, visitor identifiers, or other
   secrets into an issue or pull request.
 - For a security-sensitive report, do not include exploit details or secrets
-  in a public issue. The operational trust boundaries are documented in
-  [Security](docs/security.md).
+  in a public issue. Open an issue without exploit details or secrets and
+  ask for a private channel. The
+  operational trust boundaries are documented in
+  [Security](docs/security-notes.md).
 
 ## Making a change
 
@@ -48,7 +50,7 @@ for making a change.
 When a documented number or rule changes, update the source-of-truth
 document for its topic in the [documentation index](docs/README.md) and
 have other documents link to it rather than repeating it, apart from the
-narrow exceptions the index lists. The response example appears in both
+restatements the index lists and any other restatement of the same rule. The response example appears in both
 the README and the API reference, in both languages, so update all four
 copies together when its shape changes; benchmark numbers live only in
 the two READMEs and change together.
