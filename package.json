@@ -1,6 +1,6 @@
 {
   "name": "youtube-stream-api",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "private": true,
   "description": "Speed-first API: video ID in, adaptive stream URLs out (JSON)",
   "main": "server.js",
