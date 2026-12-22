@@ -48,14 +48,14 @@ test('partial payloads are body-cached only inside their window', async () => {
       shortCalls++;
       return serviceResult({
         payload: { id: 'ABCDEFGHIJK' },
-        ...bodyCacheFields(200),
+        ...bodyCacheFields(1000),
       });
     })
   );
   await callHandler(short);
   await callHandler(short);
   assert.equal(shortCalls, 1);
-  await sleep(260);
+  await sleep(1300);
   await callHandler(short);
   assert.equal(shortCalls, 2, 'partial body expires with the failure window');
 });

@@ -70,14 +70,14 @@ test('failure cache window is measured from the failure moment, not the round en
       const name = client.context.clientName;
       counts[name] = (counts[name] || 0) + 1;
       if (name === 'VISIONOS') return refused();
-      if (name === 'ANDROID_VR') await sleep(300); // round ends ~300ms after VISIONOS failed
+      if (name === 'ANDROID_VR') await sleep(900); // round ends ~900ms after VISIONOS failed
       return okBothData(name);
     },
-    { failureCacheMs: 400, longFailureCacheMs: 400 }
+    { failureCacheMs: 1200, longFailureCacheMs: 1200 }
   );
   await svc.getStreams('ABCDEFGHIJK');
   assert.equal(counts.VISIONOS, 1);
-  await sleep(200); // ~500ms after the failure, ~200ms after the round ended
+  await sleep(600); // ~1500ms after the failure, ~600ms after the round ended
   await svc.getStreams('ABCDEFGHIJK');
   assert.equal(counts.VISIONOS, 2, 'window lapsed from the failure moment; VISIONOS re-fetched');
 });
@@ -96,13 +96,13 @@ test('cooldown boundary: retries suppressed inside the window, restored after it
       }
       return okBothData(client.context.clientName);
     },
-    { session, refusalCooldownMs: 250, failureCacheMs: 10_000, longFailureCacheMs: 10_000 }
+    { session, refusalCooldownMs: 1000, failureCacheMs: 10_000, longFailureCacheMs: 10_000 }
   );
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   const afterArm = refreshes;
   await assert.rejects(() => svc.getStreams('LMNOPQRSTUV'), (e) => e.code === 403);
   assert.equal(refreshes, afterArm, 'inside the window: no session-replacement retry');
-  await sleep(320); // past the window
+  await sleep(1280); // past the window
   const { payload } = await svc.getStreams('MNOPQRSTUVW');
   assert.equal(payload.streams.video[0].itag, 137, 'after the window the retry loop runs again');
   assert.ok(refreshes > afterArm);
@@ -126,14 +126,14 @@ test('steady refusal traffic does not extend the cooldown window', async () => {
       if (session?.visitorId === 'v1') return refused();
       return okBothData(client.context.clientName);
     },
-    { session, refusalCooldownMs: 400, failureCacheMs: 100, longFailureCacheMs: 100 }
+    { session, refusalCooldownMs: 1600, failureCacheMs: 400, longFailureCacheMs: 400 }
   );
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   const afterArm = refreshes;
-  await sleep(150); // failure lapsed, window running: fresh refusal again
+  await sleep(600); // failure lapsed, window running: fresh refusal again
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 403);
   assert.equal(refreshes, afterArm, 'inside the window: no session-replacement retry');
-  await sleep(300); // past the original window, inside where an extension would run
+  await sleep(1200); // past the original window, inside where an extension would run
   replacementLands = true;
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
   assert.equal(payload.streams.video[0].itag, 137, 'the window was not extended');
@@ -292,7 +292,7 @@ test('a cooldown armed during the backoff stops a non-exempt retry before sessio
       }
       return refused();
     },
-    { session, refusalCooldownMs: 60_000, retryDelaysMs: [300, 300] }
+    { session, refusalCooldownMs: 60_000, retryDelaysMs: [1200, 1200] }
   );
   const roundA = svc.getStreams('ABCDEFGHIJK');
   roundA.catch(() => {});

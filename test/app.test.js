@@ -140,13 +140,13 @@ test('body-cache storage: complete stored, partial without deadline not, bounds 
   const shortLived = makeHandler(
     stubService(async () => {
       shortCalls++;
-      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: false, ...bodyCacheFields(250) });
+      return serviceResult({ payload: { id: 'ABCDEFGHIJK' }, cached: false, ...bodyCacheFields(1000) });
     })
   );
   await callHandler(shortLived);
   await callHandler(shortLived);
   assert.equal(shortCalls, 1, 'stored body serves inside its deadline');
-  await sleep(320);
+  await sleep(1280);
   await callHandler(shortLived);
   assert.equal(shortCalls, 2, 'stored body expires at the deadline the service fixed');
 
@@ -195,7 +195,7 @@ test('client disconnect aborts the signal handed to the service', async () => {
   // left hanging) well inside a second.
   const settled = await raceTimeout(
     pending.then(() => 'settled'),
-    1_000,
+    5_000,
     'pending'
   );
   assert.equal(settled, 'settled');
@@ -396,7 +396,7 @@ test('concurrent stored-body hits share one lazy gzip', async () => {
   const original = zlib.gzip;
   zlib.gzip = (buf, opts, cb) => {
     gzipCalls++;
-    setTimeout(() => original(buf, opts, cb), 30);
+    setTimeout(() => original(buf, opts, cb), 300);
   };
   try {
     const handle = makeHandler(

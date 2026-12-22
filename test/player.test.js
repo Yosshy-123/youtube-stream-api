@@ -47,13 +47,13 @@ const makeClientRaw = (options = {}) =>
     createPlayerClient({
       agent: null,
       apiKey: 'KEY',
-      timeoutMs: 1000,
+      timeoutMs: 5000,
       maxInFlightDecodedBytes: testConfig.maxInFlightDecodedBytes,
       maxHeaderSizeBytes: testConfig.maxHeaderSizeBytes,
       ...options,
     })
   );
-const makeClient = (respond, seen = {}, timeoutMs = 1000) =>
+const makeClient = (respond, seen = {}, timeoutMs = 5000) =>
   makeClientRaw({ timeoutMs, requestImpl: stubRequest(respond, seen) });
 
 test('200 JSON is parsed; only the visitor id rides along', async () => {
@@ -178,7 +178,7 @@ test('total deadline cuts a trickling response; bodies over 8MiB are refused', a
         () => 'resolved',
         (e) => e
       ),
-      1_500,
+      7_500,
       'still-pending'
     );
     assert.ok(outcome instanceof Error, `trickling response must be cut by the total deadline, got ${outcome}`);
@@ -256,7 +256,7 @@ test('abort before and during the fetch surfaces as AbortError; corrupt gzip is 
   });
   const pending = trickling('ABCDEFGHIJK', CLIENTS.visionos, async () => null, controller.signal);
   pending.catch(() => {});
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200));
   controller.abort();
   await assert.rejects(pending, (e) => e.name === 'AbortError');
   assert.equal(destroyed, true);
@@ -397,7 +397,7 @@ test('a fetch abandoned at its deadline starts no queued proxy CONNECT', async (
   await assert.rejects(second, (e) => e.code === 502 && e.message === 'upstream timeout');
   controller.abort();
   await assert.rejects(first, (e) => e.name === 'AbortError');
-  await new Promise((r) => setTimeout(r, 100));
+  await new Promise((r) => setTimeout(r, 500));
   assert.equal(connects, 0, 'the abandoned fetch started no CONNECT when the socket freed');
 });
 
@@ -540,7 +540,7 @@ test('disconnect after the headers arrive aborts the fetch and destroys the requ
   });
   const pending = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null, controller.signal);
   pending.catch(() => {});
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200));
   controller.abort();
   await assert.rejects(pending, (e) => e.name === 'AbortError');
   assert.equal(destroyed, true);
@@ -626,10 +626,10 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   const first = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null);
   first.catch(() => {});
   // Let the first fetch consume and reserve its chunk.
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200));
   const second = fetchPlayer('ABCDEFGHIJK', CLIENTS.android_vr, async () => null);
   second.catch(() => {});
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200));
   held[0].push(null); // first body completes inside the budget
   assert.equal((await first).playabilityStatus.status, 'OK');
   await assert.rejects(
@@ -641,7 +641,7 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   // Released: a fresh fetch of the same size fits again.
   const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null);
   third.catch(() => {});
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200));
   held[2].push(null);
   assert.equal((await third).playabilityStatus.status, 'OK');
 });

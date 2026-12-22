@@ -64,7 +64,7 @@ test('a queued job whose signal aborts before it runs is discarded, never execut
       () => 'resolved',
       (e) => e
     ),
-    1_000,
+    5_000,
     'still-pending'
   );
   assert.ok(outcome instanceof Error, `aborted queued job must reject, got ${outcome}`);

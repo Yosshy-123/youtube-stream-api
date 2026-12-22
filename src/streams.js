@@ -358,6 +358,34 @@ const isUsableUrl = (url) => {
   const segment = url.slice('https://'.length).split(/[/?#]/, 1)[0];
   const backslash = segment.indexOf('\\');
   if (backslash !== -1 && segment.indexOf('@', backslash) !== -1) return false;
+  // A non-ASCII authority is read as different hosts by
+  // reader: the URL parser applies UTS #46 (faß.de becomes
+  // xn--fa-hia.de), while IDNA2003 readers map ß to "ss"
+  // (fass.de) and hundreds of other characters likewise
+  // diverge, naming different registrable domains. The
+  // punycode spelling of the same name is ASCII and stays
+  // usable; past the authority, non-ASCII changes no
+  // destination. The percent-decoded authority is judged
+  // too: fa%C3%9F.de is decoded and then read the same
+  // divergent way. An authority that does not decode is
+  // judged as spelled; URL parsing rejects it below.
+  let decodedAuthority;
+  try {
+    decodedAuthority = decodeURIComponent(authority);
+  } catch {
+    decodedAuthority = authority;
+  }
+  if (/[^\x00-\x7f]/.test(decodedAuthority)) return false;
+  // The host as spelled, port spelling aside, is at most 167
+  // bytes: ffmpeg truncates a proxy CONNECT authority at 171
+  // bytes, and ":443" needs four of them, so a longer spelling
+  // loses port digits or the tail of the host itself and can
+  // be made to end at a non-public suffix the full name only
+  // contains. The spelling is what ffmpeg sends, percent
+  // escapes and UTF-8 included, so its byte length is judged,
+  // not the parsed name's.
+  const hostSpelling = authority.replace(/:\d*$/, '');
+  if (Buffer.byteLength(hostSpelling) > 167) return false;
   let parsed;
   try {
     parsed = new URL(url);

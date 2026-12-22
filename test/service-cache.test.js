@@ -585,7 +585,7 @@ test('a gone round does not resurrect a hit entry deleted while live', async () 
   // The producer starting proves the IOS hit already happened.
   await waitFor(() => calls.includes('IOS_PRODUCER'), 'the producer fetch to start');
   releaseReplacement();
-  await sleep(50); // the background replacement deletes the IOS entry
+  await sleep(250); // the background replacement deletes the IOS entry
   releaseProducer();
   await assert.rejects(round2, (e) => e.code === 403, 'the IOS refusal surfaces');
   // Round 3: the main routes replay their 404s, but IOS is
@@ -666,17 +666,17 @@ test('a swept 404 hit entry is not re-created by a gone round', async () => {
       if (name === 'ANDROID_VR') return okBothData(name);
       return gone();
     },
-    // Failure window 600ms; the fetch-result cache lapses
+    // Failure window 2400ms; the fetch-result cache lapses
     // sooner, so ANDROID_VR is fetched fresh in round 2.
-    { failureCacheMs: 600, longFailureCacheMs: 10_000, cache: makeCache(300) }
+    { failureCacheMs: 2400, longFailureCacheMs: 10_000, cache: makeCache(1200) }
   );
   await svc.getStreams('ABCDEFGHIJK');
-  await sleep(350); // inside the failure window, past the cached success
+  await sleep(1400); // inside the failure window, past the cached success
   vrGone = true;
   calls.length = 0;
   const round2 = svc.getStreams('ABCDEFGHIJK');
   await waitFor(() => calls.includes('ANDROID_VR'), 'the round-2 ANDROID_VR fetch to start');
-  await sleep(350); // past the 600ms failure window
+  await sleep(1400); // past the 2400ms failure window
   releaseVr(); // its failure insert sweeps the expired hit entries
   await assert.rejects(round2, (e) => e.code === 404);
   assert.deepEqual(calls, ['ANDROID_VR', 'IOS'], 'VISIONOS replayed, IOS re-fetched after the sweep');
@@ -745,7 +745,7 @@ test('recording an unchanged failure entry does not churn LRU order', async () =
       if (id === 'ABCDEFGHIJK') {
         calls.push(name);
         if (name === 'VISIONOS') {
-          await sleep(50); // completes after ANDROID_VR
+          await sleep(500); // completes after ANDROID_VR
           return refused();
         }
         if (name === 'ANDROID_VR') return gone();
@@ -792,15 +792,15 @@ test('failure-cache hits touch LRU order; a gone round extends them to the long 
     },
     {
       session: sessionStub({ refreshVisitorId: () => null }),
-      failureCacheMs: 300,
+      failureCacheMs: 1200,
       longFailureCacheMs: 10_000,
       failureCacheMaxEntries: 4,
-      cache: makeCache(100),
+      cache: makeCache(400),
     }
   );
   await svc.getStreams('ABCDEFGHIJK'); // VISIONOS + IOS 404 entries
   await svc.getStreams('LMNOPQRSTUV'); // an unrelated refusal entry between
-  await sleep(150); // cached success lapses; failure entries stand
+  await sleep(600); // cached success lapses; failure entries stand
   vrGone = true;
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
   await svc.getStreams('MNOPQRSTUVW'); // one more entry: evicts the oldest
@@ -810,7 +810,7 @@ test('failure-cache hits touch LRU order; a gone round extends them to the long 
     (e) => e.code === 404 && e.cached === true
   );
   assert.deepEqual(calls, [], 'the touched hit entries survived eviction and replay');
-  await sleep(250); // past their original plain window
+  await sleep(1000); // past their original plain window
   calls.length = 0;
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 404);
   assert.deepEqual(calls, [], 'the gone round extended the hits to the long window');
@@ -945,11 +945,11 @@ test('partial set with no failed source still gets only a short body-cache windo
   // set is partial and must not be body-cached for the sources'
   // full remaining lifetime.
   const svc = makeService(async (id, client) => videoOnlyData(client.context.clientName), {
-    failureCacheMs: 400,
+    failureCacheMs: 1200,
   });
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(
-    result.bodyCacheUntilAt - Date.now() > 0 && result.bodyCacheUntilAt - Date.now() <= 400,
+    result.bodyCacheUntilAt - Date.now() > 0 && result.bodyCacheUntilAt - Date.now() <= 1200,
     `partial deadline is the short span, not the sources' lifetime: ${result.bodyCacheUntilAt - Date.now()}`
   );
 });
@@ -1090,11 +1090,11 @@ test('a complete set beside a failed source is body-cached only for the failure 
       const name = client.context.clientName;
       return name === 'ANDROID_VR' ? gone() : okBothData(name);
     },
-    { failureCacheMs: 400 }
+    { failureCacheMs: 1200 }
   );
   const a = await vrGone.getStreams('ABCDEFGHIJK');
   assert.ok(
-    a.bodyCacheUntilAt - Date.now() > 0 && a.bodyCacheUntilAt - Date.now() <= 400,
+    a.bodyCacheUntilAt - Date.now() > 0 && a.bodyCacheUntilAt - Date.now() <= 1200,
     `complete body bounded by the failure window: ${a.bodyCacheUntilAt - Date.now()}`
   );
 
@@ -1105,11 +1105,11 @@ test('a complete set beside a failed source is body-cached only for the failure 
       const name = client.context.clientName;
       return name === 'VISIONOS' ? refused() : okBothData(name);
     },
-    { failureCacheMs: 400, session: sessionStub({ refreshVisitorId: () => null }) }
+    { failureCacheMs: 1200, session: sessionStub({ refreshVisitorId: () => null }) }
   );
   const b = await vosRefused.getStreams('ABCDEFGHIJK');
   assert.ok(
-    b.bodyCacheUntilAt - Date.now() > 0 && b.bodyCacheUntilAt - Date.now() <= 400,
+    b.bodyCacheUntilAt - Date.now() > 0 && b.bodyCacheUntilAt - Date.now() <= 1200,
     `complete body bounded by the refusal window: ${b.bodyCacheUntilAt - Date.now()}`
   );
 });
@@ -1183,16 +1183,16 @@ test('an over-budget 404 does not slide the standing entries', async () => {
       counts[name] = (counts[name] || 0) + 1;
       return name === 'ANDROID_VR' ? gone('x'.repeat(5000)) : gone();
     },
-    { failureCacheMs: 100, longFailureCacheMs: 1000, failureCacheMaxCharge: 1000 }
+    { failureCacheMs: 200, longFailureCacheMs: 2000, failureCacheMaxCharge: 1000 }
   );
   await assert.rejects(svc.getStreams('ABCDEFGHIJK'), { code: 404 });
-  await sleep(300);
+  await sleep(600);
   await assert.rejects(svc.getStreams('ABCDEFGHIJK'), { code: 404 });
-  await sleep(300);
+  await sleep(600);
   await assert.rejects(svc.getStreams('ABCDEFGHIJK'), { code: 404 });
   // Past the original long window from the first round: the
   // stored sides must be re-fetched, not slid forward.
-  await sleep(600);
+  await sleep(1200);
   await assert.rejects(svc.getStreams('ABCDEFGHIJK'), { code: 404 });
   assert.ok(counts.ANDROID_VR >= 4, 'over-budget side re-fetched every round');
   assert.ok(counts.VISIONOS >= 2, 'stored side not slid past its window');
@@ -1212,18 +1212,18 @@ test('a failure already expired at round-end recording evicts no live failure en
       counts[key] = (counts[key] || 0) + 1;
       if (id === 'LMNOPQRSTUV') return refused(); // Y: every route refuses
       if (name === 'VISIONOS') return refused(); // X
-      if (name === 'ANDROID_VR') await sleep(100);
+      if (name === 'ANDROID_VR') await sleep(2000);
       return okBothData(name);
     },
-    { session, failureCacheMs: 60, longFailureCacheMs: 60, failureCacheMaxEntries: 4 }
+    { session, failureCacheMs: 1700, longFailureCacheMs: 1700, failureCacheMaxEntries: 4 }
   );
   const roundX = svc.getStreams('ABCDEFGHIJK');
-  await sleep(50); // X's failure window (60ms) is nearly spent
+  await sleep(800); // Y records inside X's failure window (1700ms)
   await assert.rejects(() => svc.getStreams('LMNOPQRSTUV'), (e) => e.code === 403);
   const yFetches = Object.entries(counts)
     .filter(([key]) => key.startsWith('LMNOPQRSTUV:'))
     .reduce((sum, [, n]) => sum + n, 0);
-  await roundX; // ends ~100ms in: X's failure record is expired
+  await roundX; // ends ~2000ms in: X's failure record is expired
   await assert.rejects(() => svc.getStreams('LMNOPQRSTUV'), (e) => e.code === 403);
   assert.equal(
     Object.entries(counts)
