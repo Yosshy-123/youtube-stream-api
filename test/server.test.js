@@ -177,7 +177,7 @@ async function spawnStallingServer(t) {
   // CONNECTs from a known state; nothing observable from here
   // marks that moment, so the settle window is widened rather
   // than tight.
-  await sleep(250);
+  await sleep(1000);
   return { child, port, state };
 }
 
@@ -248,12 +248,12 @@ test('server.js shuts down cleanly on SIGTERM with an idle keep-alive connection
 });
 
 test('server.js finishes an in-flight request on SIGTERM before exiting', { skip: noSigterm }, async (t) => {
-  // The stub proxy stalls each post-warmup CONNECT for 700ms, so
+  // The stub proxy stalls each post-warmup CONNECT for 2100ms, so
   // the request is genuinely in flight when SIGTERM lands;
   // shutdown must let it complete, then exit 0.
   const { child, port, state } = await spawnStallingServer(t);
   assert.equal(state.connects, 2, 'boot warmup spent its two session CONNECTs');
-  state.delayMs = 700;
+  state.delayMs = 2100;
 
   const started = Date.now();
   let respondedAt = 0;

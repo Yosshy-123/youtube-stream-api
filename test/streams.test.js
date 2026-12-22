@@ -791,6 +791,59 @@ test('stream URLs to non-public destinations are not usable formats', () => {
   }
 });
 
+test('stream URLs whose host reads differently by client are not usable formats', () => {
+  // Non-ASCII authority: UTS #46 here, IDNA2003 in other
+  // readers (ß mapped to "ss", final sigma to sigma), which
+  // then connect to a different registrable domain. The
+  // punycode spelling of the same name stays usable.
+  for (const host of ['faß.de', 'FAẞ.de', 'sub.faß.example.com', 'ςς.gr', 'münchen.de', 'fa%C3%9F.de']) {
+    const p = buildPayload('ABCDEFGHIJK', [wrap({
+      adaptiveFormats: [fmt({ itag: 137, url: `https://${host}/v` })],
+    })]);
+    assert.equal(p.streams.video.length, 0, `${host} must be rejected`);
+  }
+  // A ß past the authority changes no destination.
+  const inPath = buildPayload('ABCDEFGHIJK', [wrap({
+    adaptiveFormats: [fmt({ itag: 137, url: 'https://example.com/faß' })],
+  })]);
+  assert.equal(inPath.streams.video.length, 1, 'ß in the path stays usable');
+  const puny = buildPayload('ABCDEFGHIJK', [wrap({
+    adaptiveFormats: [fmt({ itag: 137, url: 'https://xn--mnchen-3ya.de/v' })],
+  })]);
+  assert.equal(puny.streams.video.length, 1, 'punycode spelling stays usable');
+
+  // Host spelling over 167 bytes: ffmpeg truncates a proxy
+  // CONNECT authority at 171 bytes, so the port or the host
+  // tail is cut and the name can be made to end at a
+  // non-public suffix it only contains.
+  const hostOfLength = (n) => {
+    // Labels of at most 63, ending in .example.com (12 chars).
+    const head = n - '.example.com'.length;
+    const labels = [];
+    let left = head;
+    while (left > 64) {
+      labels.push('a'.repeat(63));
+      left -= 64;
+    }
+    labels.push('a'.repeat(left));
+    return `${labels.join('.')}.example.com`;
+  };
+  assert.equal(hostOfLength(167).length, 167);
+  assert.equal(hostOfLength(168).length, 168);
+  const usable = (url) => buildPayload('ABCDEFGHIJK', [wrap({
+    adaptiveFormats: [fmt({ itag: 137, url })],
+  })]).streams.video.length;
+  assert.equal(usable(`https://${hostOfLength(167)}/v`), 1, '167-byte host stays usable');
+  assert.equal(usable(`https://${hostOfLength(167)}:443/v`), 1, 'explicit :443 adds no spelling length');
+  assert.equal(usable(`https://${hostOfLength(168)}/v`), 0, '168-byte host is rejected');
+  const crafted = `${'a'.repeat(161)}.localhost.example.com`;
+  assert.equal(usable(`https://${crafted}/v`), 0, 'truncation to .localhost is rejected');
+  // The spelling is judged, percent escapes included: this
+  // parses to a short host but is spelled over the limit.
+  assert.equal(usable(`https://${'%61'.repeat(56)}.example.com/v`), 0, 'long percent spelling is rejected');
+  assert.equal(usable(`https://${'%61'.repeat(51)}.example.com/v`), 1, 'short percent spelling stays usable');
+});
+
 test('expiresInSeconds with a large stated lifetime is valid; missing or overflowing is NaN', () => {
   const src = (expiresInSeconds) => ({
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },

@@ -347,7 +347,7 @@ test('a CONNECT stated without a finite timeout gets the full deadline, not an i
     });
     return { done, settled: () => settled };
   });
-  await sleep(100);
+  await sleep(500);
   for (const outcome of outcomes) {
     assert.equal(outcome.settled(), 'still-pending', 'no instant timeout without a finite one');
   }

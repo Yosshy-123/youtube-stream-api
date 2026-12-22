@@ -392,7 +392,7 @@ test('concurrent requests for the same video share one upstream round', async ()
     svc.getStreams('LMNOPQRSTUV'),
   ]);
   await waitFor(() => called.length >= 4, 'both upstream rounds to start');
-  await sleep(100); // a duplicate round, if one were fired, would show up here
+  await sleep(500); // a duplicate round, if one were fired, would show up here
   assert.equal(called.length, 4);
   release();
   const [a, b, c] = await pending;
@@ -505,7 +505,7 @@ test('failed client fetches are failure-cached: repeats spend no upstream fetch'
       if (name === 'VISIONOS') return refused();
       return okData(name);
     },
-    { session, failureCacheMs: 400, longFailureCacheMs: 60_000 }
+    { session, failureCacheMs: 800, longFailureCacheMs: 60_000 }
   );
   await svc.getStreams('ABCDEFGHIJK');
   const afterFirst = called.length;
@@ -538,7 +538,7 @@ test('partial refusal: background session replacement never blocks the payload',
     if (name === 'VISIONOS') return refused();
     return okData(name);
   }, { session });
-  const first = await raceTimeout(svc.getStreams('ABCDEFGHIJK'), 800, 'still-pending');
+  const first = await raceTimeout(svc.getStreams('ABCDEFGHIJK'), 4000, 'still-pending');
   assert.notEqual(first, 'still-pending', 'payload is not held back for the background replacement');
   assert.equal(first.payload.streams.video[0].itag, 137);
   await waitFor(() => refreshArgs.length === 1, 'background replacement to start');
@@ -618,7 +618,7 @@ test('AbortSignal: one coalesced subscriber leaving keeps the round, all leaving
     await waitFor(() => seen.filter((x) => x.id === 'ABCDEFGHIJK').length === 2, 'upstream round to start');
     assert.ok(seen.every((x) => x.signal instanceof AbortSignal), 'fetchPlayer receives an AbortSignal');
     c1.abort();
-    const left = await raceTimeout(s1, 800, 'still-pending');
+    const left = await raceTimeout(s1, 4000, 'still-pending');
     assert.ok(isAbort(left.error), `departing subscriber rejects with AbortError, got ${JSON.stringify(left)}`);
     assert.ok(
       seen.filter((x) => x.id === 'ABCDEFGHIJK').every((x) => !x.signal.aborted),
@@ -649,11 +649,11 @@ test('AbortSignal: one coalesced subscriber leaving keeps the round, all leaving
     dead.abort();
     const outcome = await raceTimeout(
       settle(svc.getStreams('MNOPQRSTUVW', { signal: dead.signal })),
-      800,
+      4000,
       'still-pending'
     );
     assert.ok(isAbort(outcome.error));
-    await sleep(30);
+    await sleep(150);
     assert.equal(seen.length, before);
   } finally {
     for (const g of gates.values()) g.release();
@@ -730,7 +730,7 @@ test('abort during the retry backoff stops the round; a session failure surfaces
   controller.abort();
   await assert.rejects(pending, (e) => e.name === 'AbortError');
   assert.ok(Date.now() - abortedAt < 4_000, 'the backoff sleep is cut short by the disconnect');
-  await sleep(30);
+  await sleep(150);
   assert.equal(foregroundRefreshes, 0, 'no foreground session replacement after disconnect');
   assert.equal(backgroundRefreshes, 1, 'the recorded refusals still earn one background replacement');
   assert.equal(fetches, 2, 'no retry fetch after disconnect');

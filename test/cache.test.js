@@ -31,7 +31,7 @@ const waitPastExpiry = async (stored) => {
 };
 
 test('set/getEntry round-trip and TTL expiry', async () => {
-  const cache = wrapCache({ ttlMs: 20, maxEntries: 10, maxCharge: testConfig.cacheMaxCharge });
+  const cache = wrapCache({ ttlMs: 500, maxEntries: 10, maxCharge: testConfig.cacheMaxCharge });
   cache.set('a', 1);
   assert.equal(get(cache, 'a'), 1);
   await waitFor(() => get(cache, 'a') === undefined, 'the entry to expire');
@@ -79,7 +79,7 @@ test('re-setting a key makes it the newest entry', () => {
 test('a per-entry TTL can only shorten the cache TTL; getEntry reports store time', async () => {
   const cache = wrapCache({ ttlMs: 60_000, maxEntries: 10, maxCharge: testConfig.cacheMaxCharge });
   const before = Date.now();
-  cache.set('short', 1, { ttlMs: 20 });
+  cache.set('short', 1, { ttlMs: 500 });
   cache.set('long', 2, { ttlMs: 999_999_999 }); // capped at the cache TTL, never extended
   cache.set('plain', 3);
   assert.equal(get(cache, 'short'), 1);
@@ -230,7 +230,7 @@ test('staged expiries sweep in turn at a full cache, live entries untouched', as
   const cache = wrapCache({ ttlMs: 60_000, maxEntries: 3, maxCharge: testConfig.cacheMaxCharge });
   cache.set('live-oldest', 1);
   cache.set('short-lived', 2, { ttlMs: 20, storedAt: now - 1_000 }); // already expired: not stored
-  const midLived = cache.set('mid-lived', 3, { ttlMs: 30 });
+  const midLived = cache.set('mid-lived', 3, { ttlMs: 600 });
   cache.set('incoming', 4); // no live eviction for the expired entry
   assert.equal(get(cache, 'live-oldest'), 1);
   assert.equal(get(cache, 'short-lived'), undefined);
