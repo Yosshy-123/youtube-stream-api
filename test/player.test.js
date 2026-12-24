@@ -596,7 +596,7 @@ test('a normal-shaped large response is parsed', async () => {
   const body = JSON.stringify({
     playabilityStatus: { status: 'OK' },
     videoDetails: { title: 'a "quoted" [title] {with} ,: structure' },
-    streamingData: { expiresInSeconds: 3600, adaptiveFormats: formats },
+    streamingData: { expiresInSeconds: '3600', adaptiveFormats: formats },
   });
   const fetchPlayer = makeClient((options, cb) => cb(stubPlayerRes(200, body)));
   const data = await fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null);

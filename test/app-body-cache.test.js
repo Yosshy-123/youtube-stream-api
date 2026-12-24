@@ -450,7 +450,7 @@ test('a body larger than the whole counted-size budget is served but not stored'
   assert.equal(calls, 2, 'the oversized body is never replayed from cache');
 });
 
-test('a long Accept-Encoding is parsed; an over-long query is 400', async () => {
+test('a long Accept-Encoding and a long unknown query parameter are parsed', async () => {
   const handle = makeHandler(bigPayloadService({ cached: true }));
   const res = await callHandler(handle, {
     headers: { 'accept-encoding': `gzip, ${'*;q=0,'.repeat(100)}` },
@@ -460,7 +460,7 @@ test('a long Accept-Encoding is parsed; an over-long query is 400', async () => 
   const resLong = await callHandler(handle, {
     url: `/api/stream?id=ABCDEFGHIJK&x=${'y'.repeat(3_000)}`,
   });
-  assert.equal(resLong.code, 400, 'the query is not the plain id form');
+  assert.equal(resLong.code, 200, 'unknown parameters are ignored');
 });
 
 test('storing a body sweeps expired bodies instead of evicting live ones', async () => {

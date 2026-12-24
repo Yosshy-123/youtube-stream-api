@@ -74,7 +74,7 @@ test('ANDROID_VR-only audio (surround) is merged in next to VISIONOS audio', asy
   const withAudio = (entries) => ({
     playabilityStatus: { status: 'OK' },
     videoDetails: { title: 'T', lengthSeconds: '60' },
-    streamingData: { expiresInSeconds: 3600, adaptiveFormats: entries },
+    streamingData: { expiresInSeconds: '3600', adaptiveFormats: entries },
   });
   const audio = (itag, bitrate, url) => ({ itag, mimeType: 'audio/mp4; codecs="mp4a.40.2"', audioSampleRate: '48000', bitrate, url });
   const svc = makeService(async (id, client) => {
@@ -664,7 +664,7 @@ test('an OK response with zero formats is a failure: fallback runs, never respon
   const emptyData = () => ({
     playabilityStatus: { status: 'OK' },
     videoDetails: { title: 'T', lengthSeconds: '60' },
-    streamingData: { expiresInSeconds: 3600, adaptiveFormats: [] },
+    streamingData: { expiresInSeconds: '3600', adaptiveFormats: [] },
   });
   const counts = {};
   const svc = makeService(async (id, client) => {
@@ -1005,7 +1005,7 @@ test('an expired source beside refusals surfaces the refusal and arms the cooldo
   // the usual priority, and earns the background replacement
   // and the cooldown tally.
   const cache = makeCache(60_000);
-  cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { storedAt: Date.now() - 2_000, ttlMs: 60_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', '1'), { storedAt: Date.now() - 2_000, ttlMs: 60_000 });
   let refreshes = 0;
   const session = sessionStub({ onRefresh: () => refreshes++ });
   const called = [];

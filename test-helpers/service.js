@@ -139,7 +139,7 @@ const makeService = (fetchPlayer, extra = {}) =>
 // lifetime, for complete-set and expiry checks. Its video
 // itag follows the track-source convention (137, or 248 for
 // ANDROID_VR) rather than okData's per-client one.
-const okBothData = (clientName, expiresInSeconds = 3600) =>
+const okBothData = (clientName, expiresInSeconds = '3600') =>
   okAnswer(
     [
       { ...videoFormat(clientName === 'ANDROID_VR' ? 'ANDROID_VR' : 'VISIONOS'), url: 'https://x.example.com/v' },

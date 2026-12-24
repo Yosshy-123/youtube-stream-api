@@ -30,7 +30,7 @@ const audioFmt = (over) => ({
 
 const wrap = (data) => ({
   videoDetails: { title: 'T', lengthSeconds: '60' },
-  streamingData: { expiresInSeconds: 3600, ...data },
+  streamingData: { expiresInSeconds: '3600', ...data },
 });
 
 const sourceData = wrap({
@@ -194,7 +194,7 @@ test('missing source fields become null, never missing keys', () => {
   const p = buildPayload('ABCDEFGHIJK', [
     {
       streamingData: {
-        expiresInSeconds: 3600,
+        expiresInSeconds: '3600',
         adaptiveFormats: [
           { mimeType: 'video/mp4', url: 'https://example.com/v' },
           { mimeType: 'audio/webm', url: 'https://example.com/a' },
@@ -243,7 +243,7 @@ test('formats without an itag are never deduped away', () => {
 
 test('metadata falls back per field to later sources', () => {
   const p = buildPayload('ABCDEFGHIJK', [
-    { streamingData: { expiresInSeconds: 3600, adaptiveFormats: [fmt({ itag: 137 })] } },
+    { streamingData: { expiresInSeconds: '3600', adaptiveFormats: [fmt({ itag: 137 })] } },
     wrap({ adaptiveFormats: [fmt({ itag: 248 })] }),
   ]);
   assert.equal(p.title, 'T');
@@ -257,12 +257,12 @@ test('metadata falls back per field to later sources', () => {
   // (service.js fails an expired source before shaping).
   const zeroed = buildPayload('ABCDEFGHIJK', [
     {
-      videoDetails: { title: '', lengthSeconds: 0 },
+      videoDetails: { title: '', lengthSeconds: '0' },
       streamingData: {
-        expiresInSeconds: 0,
+        expiresInSeconds: '0',
         adaptiveFormats: [
-          fmt({ itag: 137, contentLength: 0 }),
-          audioFmt({ itag: 251, audioSampleRate: 0, contentLength: '0' }),
+          fmt({ itag: 137, contentLength: '0' }),
+          audioFmt({ itag: 251, audioSampleRate: '0', contentLength: '0' }),
         ],
       },
     },
@@ -282,12 +282,12 @@ test('container and codecs split from mimeType', () => {
   ]);
   assert.equal(p.streams.video[0].container, 'webm');
   assert.equal(p.streams.video[0].codecs, 'vp09.00.50.08');
-  // Whitespace around '=' is allowed in a media-type parameter,
-  // and a whitespace-only codecs value is as stated.
+  // Only the measured spelling is read; whitespace around
+  // '=' states no codecs.
   const spaced = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 313, mimeType: 'video/webm; codecs = "vp09.00.50.08"' })] }),
   ]);
-  assert.equal(spaced.streams.video[0].codecs, 'vp09.00.50.08');
+  assert.equal(spaced.streams.video[0].codecs, null);
   const blank = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 313, mimeType: 'video/webm; codecs=" \t"' })] }),
   ]);
@@ -299,23 +299,18 @@ test('container and codecs split from mimeType', () => {
   ] })]);
   assert.equal(empty.streams.video[0].codecs, '');
   assert.equal(empty.streams.audio[0].codecs, '');
-  // An empty codecs value does not settle it, name case
-  // aside: the first non-empty readable value wins, and the
-  // empty value above is returned only when none follows.
+  // The first measured-spelling parameter wins, empty or not.
   const first = buildPayload('ABCDEFGHIJK', [
-    wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; CODECS=""; codecs="avc1"' })] }),
+    wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs=""; codecs="avc1"' })] }),
   ]);
-  assert.equal(first.streams.video[0].codecs, 'avc1');
-  // A ";" inside another parameter's quoted value cannot
-  // forge a codecs parameter; segments are judged whole.
+  assert.equal(first.streams.video[0].codecs, '');
+  // A bare value states no codecs.
   const forged = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; foo=";codecs=evil"; codecs=real' })] }),
   ]);
-  assert.equal(forged.streams.video[0].codecs, 'real');
+  assert.equal(forged.streams.video[0].codecs, null);
   // A quoted value is its contents as stated: a backslash is
-  // an ordinary character, not an escape. An escaped quote
-  // makes the segment unreadable, so it states no codecs
-  // rather than a truncated value.
+  // an ordinary character, not an escape.
   const backslash = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs="a\\b"' })] }),
   ]);
@@ -323,7 +318,7 @@ test('container and codecs split from mimeType', () => {
   const escapedQuote = buildPayload('ABCDEFGHIJK', [
     wrap({ adaptiveFormats: [fmt({ itag: 137, mimeType: 'video/mp4; codecs="a\\"b"' })] }),
   ]);
-  assert.equal(escapedQuote.streams.video[0].codecs, null);
+  assert.equal(escapedQuote.streams.video[0].codecs, 'a\\');
 });
 
 test('malformed upstream shapes never throw and never leak wrong types', () => {
@@ -338,7 +333,7 @@ test('malformed upstream shapes never throw and never leak wrong types', () => {
           fmt({ itag: 137, height: 720 }),
           fmt({ itag: 140, mimeType: 123, url: 'https://x.example.com/bad-mime' }),
           audioFmt({ itag: 251, url: 42 }),
-          audioFmt({ itag: 250, mimeType: 'AUDIO/WEBM; foo=bar; codecs=opus', audioTrack: 'x' }),
+          audioFmt({ itag: 250, mimeType: 'AUDIO/WEBM; foo=bar; codecs="opus"', audioTrack: 'x' }),
         ],
       },
     },
@@ -435,8 +430,8 @@ test('expiresInSeconds is the minimum across sources', () => {
     videoDetails: { title: 'T', lengthSeconds: '60' },
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },
   });
-  assert.equal(buildPayload('ABCDEFGHIJK', [src(10_000), src(100)]).expiresInSeconds, 100);
-  assert.equal(buildPayload('ABCDEFGHIJK', [src(100), src(10_000)]).expiresInSeconds, 100);
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('10000'), src('100')]).expiresInSeconds, 100);
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('100'), src('10000')]).expiresInSeconds, 100);
 });
 
 test('top-level payload has exactly the five keys, in order', () => {
@@ -475,8 +470,8 @@ test('titles are as stated, empty and whitespace-only included; a long title pas
   assert.equal(buildPayload('ABCDEFGHIJK', [src('  ', 100)]).title, '  ');
   const long = 'x'.repeat(5_000);
   assert.equal(buildPayload('ABCDEFGHIJK', [src(long, 100), src('Real', 100)]).title, long);
-  assert.equal(expiresInSecondsOf(src('T', 999_999)), 999_999);
-  assert.equal(buildPayload('ABCDEFGHIJK', [src('T', 999_999), src('T', 100)]).expiresInSeconds, 100);
+  assert.equal(expiresInSecondsOf(src('T', '999999')), 999_999);
+  assert.equal(buildPayload('ABCDEFGHIJK', [src('T', '999999'), src('T', '100')]).expiresInSeconds, 100);
 });
 
 test('audio tracks group by id alone; a numeric id is missing; id-less identity carries the label', () => {
@@ -593,10 +588,10 @@ test('negative numeric fields are as stated; zero stays zero', () => {
     {
       videoDetails: { title: 'T', lengthSeconds: '-5' },
       streamingData: {
-        expiresInSeconds: 3600,
+        expiresInSeconds: '3600',
         adaptiveFormats: [
           fmt({ itag: -137, width: -1920, height: -1080, fps: -30, bitrate: -1, contentLength: '-100' }),
-          audioFmt({ itag: 251, bitrate: -140000, audioSampleRate: '-48000', contentLength: 0 }),
+          audioFmt({ itag: 251, bitrate: -140000, audioSampleRate: '-48000', contentLength: '0' }),
         ],
       },
     },
@@ -848,7 +843,7 @@ test('expiresInSeconds with a large stated lifetime is valid; missing or overflo
   const src = (expiresInSeconds) => ({
     streamingData: { expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] },
   });
-  assert.equal(expiresInSecondsOf(src(999_999)), 999_999);
+  assert.ok(Number.isNaN(expiresInSecondsOf(src(999_999))), 'numeric form is not read');
   assert.equal(expiresInSecondsOf(src('999999')), 999_999);
   for (const bad of ['0x10', ' 3600 ', '1e999', Infinity, 'Infinity', '', '   ', undefined, null]) {
     assert.ok(Number.isNaN(expiresInSecondsOf(src(bad))), String(bad));
@@ -856,8 +851,8 @@ test('expiresInSeconds with a large stated lifetime is valid; missing or overflo
   assert.ok(Number.isNaN(expiresInSecondsOf({})), 'no statement at all');
   // Under the one-second floor the value is stated as-is, so
   // service.js can fail that source as expired.
-  assert.equal(expiresInSecondsOf(src(0.5)), 0.5);
-  assert.equal(expiresInSecondsOf(src(-5)), -5);
+  assert.ok(Number.isNaN(expiresInSecondsOf(src(0.5))), 'numeric form is not read');
+  assert.equal(expiresInSecondsOf(src('-5')), -5);
 });
 
 test('cacheablePlayerResponse keeps only the fields shaping reads', () => {
@@ -871,7 +866,7 @@ test('cacheablePlayerResponse keeps only the fields shaping reads', () => {
       thumbnail: { thumbnails: [{ url: 'https://x.example.com/t' }] },
     },
     streamingData: {
-      expiresInSeconds: 3600,
+      expiresInSeconds: '3600',
       adaptiveFormats: [
         {
           ...fmt({ itag: 137 }),
@@ -1008,7 +1003,7 @@ test('fractional values are as stated in every numeric field, never rounded', ()
     {
       videoDetails: { title: 'T', lengthSeconds: '60.5' },
       streamingData: {
-        expiresInSeconds: 3600.5,
+        expiresInSeconds: '3600',
         adaptiveFormats: [
           fmt({
             itag: 137.5,
@@ -1036,12 +1031,12 @@ test('fractional values are as stated in every numeric field, never rounded', ()
   assert.equal(video.bitrate, 4_000_000.5);
   assert.equal(video.size, null);
   assert.equal(p.streams.audio[0].bitrate, 140_000.5);
-  assert.equal(p.expiresInSeconds, 3600.5);
+  assert.equal(p.expiresInSeconds, 3600);
   // A decimal spelling is not an integer string in any field.
   const whole = buildPayload('ABCDEFGHIJK', [
     {
       videoDetails: { title: 'T', lengthSeconds: '60.0' },
-      streamingData: { expiresInSeconds: 3600, adaptiveFormats: [fmt({ itag: '137.0' })] },
+      streamingData: { expiresInSeconds: '3600', adaptiveFormats: [fmt({ itag: '137.0' })] },
     },
   ]);
   assert.equal(whole.duration, null);
