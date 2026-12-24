@@ -6,10 +6,21 @@ const zlib = require('node:zlib');
 const { httpError, isHttpError } = require('./errors');
 const { entryCharge } = require('./cache');
 
-// The one accepted query shape, exactly. Kept with the routing
-// that judges it, not in config.js, so the handler does not
-// depend on startup configuration it never uses.
-const QUERY_RE = /^id=([A-Za-z0-9_-]{11})$/;
+// Unknown query parameters are ignored; exactly one id
+// parameter, spelled plainly, names the video. A duplicated
+// id is ambiguous and a percent-encoded id is not decoded:
+// both are 400.
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+function videoIdOf(query) {
+  let id = null;
+  for (const part of query.split('&')) {
+    const eq = part.indexOf('=');
+    if ((eq === -1 ? part : part.slice(0, eq)) !== 'id') continue;
+    if (id !== null) return null;
+    id = eq === -1 ? '' : part.slice(eq + 1);
+  }
+  return id !== null && VIDEO_ID_RE.test(id) ? id : null;
+}
 
 // Below this, gzip is not attempted (design choice). Level 1
 // likewise: speed over ratio (design choice).
@@ -304,8 +315,8 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
       if (pathname !== '/api/stream') throw httpError(404, 'not found');
       if (req.method !== 'GET') throw httpError(405, 'method not allowed', { Allow: 'GET' });
 
-      const idMatch = QUERY_RE.exec(query);
-      if (!idMatch) {
+      const id = videoIdOf(query);
+      if (id === null) {
         throw httpError(
           400,
           query === ''
@@ -313,7 +324,6 @@ function createHandler(service, { bodyCacheMaxEntries, bodyCacheMaxCharge }) {
             : 'invalid video id'
         );
       }
-      const id = idMatch[1];
       sendOptions.gzipAccepted = acceptsGzip(req.headers['accept-encoding']);
       const gzipAccepted = sendOptions.gzipAccepted;
 

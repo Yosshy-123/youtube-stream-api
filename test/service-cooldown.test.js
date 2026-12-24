@@ -47,7 +47,7 @@ const makeCooldownFreshnessService = ({ retryDelaysMs = [0, 0], refreshTo = 'v1'
         if (name === 'VISIONOS') {
           return refused();
         }
-        return okBothData(name, 0); // expired lifetime: a failed fetch, failure-recorded (150ms), no success cached
+        return okBothData(name, '0'); // expired lifetime: a failed fetch, failure-recorded (150ms), no success cached
       }
       if (session?.visitorId === 'v2') return okBothData(name);
       state.refuseMainRoutes++;
@@ -476,15 +476,15 @@ test('a fresh adaptive success in a round that then aborts clears the cooldown',
     const round = svc.getStreams('LMNOPQRSTUV', { signal: controller.signal });
     round.catch(() => {});
     await waitFor(() => visionosDone, 'the fresh VISIONOS success to land');
-    if (expiresInSeconds < 1) await sleep(90); // let that success expire
+    if (expiresInSeconds === '1') await sleep(1_100); // let that success expire
     controller.abort();
     await assert.rejects(round, (e) => e.name === 'AbortError');
     return svc.getStreams('MNOPQRSTUVW');
   };
-  const { payload } = await run(3600);
+  const { payload } = await run('3600');
   assert.equal(payload.streams.video[0].itag, 137, 'cooldown cleared: the probe retry ran');
   await assert.rejects(
-    () => run(0.05),
+    () => run('1'),
     (e) => e.code === 403,
     'an expired success does not clear the cooldown'
   );

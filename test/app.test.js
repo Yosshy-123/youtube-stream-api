@@ -334,18 +334,22 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
   assert.equal((await call('GET', '/api/stream?id=ABCDEFGHIJ')).code, 400); // 10 chars
   assert.equal((await call('GET', '/api/stream?id=ABCDEFGHIJKL')).code, 400); // 12 chars
 
-  // The query is exactly id=<11-character id>: extra parameters,
-  // a repeated id and a percent-encoded id are all 400.
+  // Unknown parameters are ignored; a repeated id and a
+  // percent-encoded id are 400.
   for (const url of [
     '/api/stream?foo=bar&id=ABCDEFGHIJK&quality=720p',
     '/api/stream?id=ABCDEFGHIJK&quality=720p',
+  ]) {
+    assert.equal((await call('GET', url)).code, 200, url);
+  }
+  for (const url of [
     '/api/stream?id=ABCDEFGHIJK&id=LMNOPQRSTUV',
     '/api/stream?id=%41BCDEFGHIJK',
     '/api/stream?id=ABCDEFGHIJK#frag',
   ]) {
     assert.equal((await call('GET', url)).code, 400, url);
   }
-  assert.deepEqual(seenIds, [], 'no malformed query reached the service');
+  assert.deepEqual(seenIds, ['ABCDEFGHIJK', 'ABCDEFGHIJK']);
 
   // The full header set on success, and no CORS headers anywhere.
   const ok = await call('GET', '/api/stream?id=ABCDEFGHIJK');

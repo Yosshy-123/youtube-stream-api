@@ -48,7 +48,7 @@ test('the body window requires each of the track source and ANDROID_VR to carry 
     playabilityStatus: { status: 'OK' },
     videoDetails: { title: 'T', lengthSeconds: '60' },
     streamingData: {
-      expiresInSeconds: 3600,
+      expiresInSeconds: '3600',
       adaptiveFormats: [
         {
         itag: 251, mimeType: 'audio/webm; codecs="opus"', url: 'https://x.example.com/a', bitrate: 140_000, audioSampleRate: '48000',
@@ -311,7 +311,7 @@ test('fetch-result cache TTL is capped at the stated URL lifetime', async () => 
   let fetches = 0;
   const svc = makeService(async (id, client) => {
     fetches++;
-    return okBothData(client.context.clientName, 1); // URLs live 1s
+    return okBothData(client.context.clientName, '1'); // URLs live 1s
   });
   await svc.getStreams('ABCDEFGHIJK');
   const afterFirst = fetches;
@@ -334,7 +334,7 @@ test('bodyCacheUntilAt is the earliest source bound, aged from fetch time', asyn
   const svc = makeService(
     async (id, client) => {
       const name = client.context.clientName;
-      return okBothData(name, name === 'ANDROID_VR' ? 100 : 10_000);
+      return okBothData(name, name === 'ANDROID_VR' ? '100' : '10000');
     },
     { cache: makeCache(200_000) }
   );
@@ -439,7 +439,7 @@ test('an OK answer for a different video is a failed fetch; format count has no 
         playabilityStatus: { status: 'OK' },
         videoDetails: { title: 'T', lengthSeconds: '60' },
         streamingData: {
-          expiresInSeconds: 3600,
+          expiresInSeconds: '3600',
           adaptiveFormats: Array.from({ length: 2_001 }, (_, i) => ({
             itag: i,
             mimeType: 'video/mp4',
@@ -496,7 +496,7 @@ test('a missing or malformed expiresInSeconds is a failed fetch; with a large st
   }
   // A large stated lifetime is valid as stated.
   const longLived = makeService(async (id, client) =>
-    okBothData(client.context.clientName, 999_999)
+    okBothData(client.context.clientName, '999999')
   );
   assert.equal((await longLived.getStreams('ABCDEFGHIJK')).payload.expiresInSeconds, 999_999);
 });
@@ -911,7 +911,7 @@ test('a source stating non-positive expiresInSeconds is a failed fetch', async (
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;
     called.push(name);
-    if (name === 'VISIONOS') return okBothData(name, 0); // URLs already dead
+    if (name === 'VISIONOS') return okBothData(name, '0'); // URLs already dead
     return okBothData(name);
   });
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
@@ -928,7 +928,7 @@ test('a source stating non-positive expiresInSeconds is a failed fetch', async (
   let fetches = 0;
   const allExpired = makeService(async (id, client) => {
     fetches++;
-    return okBothData(client.context.clientName, -10);
+    return okBothData(client.context.clientName, '-10');
   });
   await assert.rejects(() => allExpired.getStreams('ABCDEFGHIJK'), (e) => e.code === 502);
   const afterFail = fetches;

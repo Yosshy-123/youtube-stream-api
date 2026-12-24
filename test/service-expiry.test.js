@@ -152,11 +152,10 @@ test('unknown status mixed with 404: the outward status is 502 either way round'
   );
 });
 
-test('a sub-second expiresInSeconds is taken as stated; non-positive is expired', async () => {
+test('a numeric expiresInSeconds is invalid; a non-positive integer string is expired', async () => {
   const svc = makeService(async (id, client) => okBothData(client.context.clientName, 0.5));
-  const { payload } = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(payload.expiresInSeconds, 0.5);
-  const allDead = makeService(async (id, client) => okBothData(client.context.clientName, 0));
+  await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), (e) => e.code === 502);
+  const allDead = makeService(async (id, client) => okBothData(client.context.clientName, '0'));
   await assert.rejects(() => allDead.getStreams('ABCDEFGHIJK'), (e) => e.code === 502);
 });
 
@@ -209,7 +208,7 @@ test('a source expired by payload time is dropped from the merge, with no replac
   const cache = makeCache(60_000);
   // VISIONOS answered two seconds ago stating a one-second URL
   // lifetime: dead by the time this round builds its payload.
-  cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     called.push(client.context.clientName);
@@ -237,8 +236,8 @@ test('a source expired by payload time is dropped from the merge, with no replac
 
 test('every answered source expired by payload time fails 502, and the next request re-fetches', async () => {
   const cache = makeCache(60_000);
-  cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
-  cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('visionos:ABCDEFGHIJK', okBothData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okBothData('ANDROID_VR', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     called.push(client.context.clientName);
@@ -257,7 +256,7 @@ test('every answered source expired by payload time fails 502, and the next requ
 
 test('an expired IOS source is dropped without firing IOS_PRODUCER', async () => {
   const cache = makeCache(60_000);
-  cache.set('ios:ABCDEFGHIJK', okBothData('IOS', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('ios:ABCDEFGHIJK', okBothData('IOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;
@@ -272,7 +271,7 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
 
 test('an expired IOS_PRODUCER source beside refusals surfaces the refusal', async () => {
   const cache = makeCache(60_000);
-  cache.set('ios_producer:ABCDEFGHIJK', okBothData('IOS_PRODUCER', 1), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('ios_producer:ABCDEFGHIJK', okBothData('IOS_PRODUCER', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
   const called = [];
   const svc = makeService(async (id, client) => {
     const name = client.context.clientName;

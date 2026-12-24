@@ -6,23 +6,20 @@
 
 const { isWellFormedHostname } = require('./hostname');
 
-// Numeric parsing follows the arriving type, one rule per
-// arrival form: a finite JSON number is already a value and
-// is taken as stated, fraction and sign included (num). A
-// string is notation, read only where the field arrives as
-// an integer string -- size, sampleRate, duration and
-// expiresInSeconds -- and only in the integer spelling
-// stated there (numText). No other notation is interpreted,
-// and a non-finite result is null. expiresInSeconds uses
-// numText (expiresInSecondsOf), so service.js can tell an
-// expired fetch (a stated value under its floor) from an
-// invalid statement (null there, NaN from that helper).
+// Numeric fields arrive in one form each, measured upstream:
+// itag/width/height/fps/bitrate are JSON numbers (num), and
+// size/sampleRate/duration/expiresInSeconds are integer
+// strings (numText). The other arrival form is not read.
+// A finite JSON number is taken as stated, fraction and sign
+// included. An integer string is read only in that spelling,
+// sign included; a non-finite result is null.
+// expiresInSeconds uses numText, so a numeric statement there
+// is invalid (NaN from expiresInSecondsOf, failing the route
+// as 502), distinct from a stated expired value.
 const INTEGER_TEXT_RE = /^-?\d+$/;
 const num = (v) =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
 const numText = (v) => {
-  const n = num(v);
-  if (n !== null) return n;
   if (typeof v !== 'string' || !INTEGER_TEXT_RE.test(v)) return null;
   const parsed = Number(v);
   return Number.isFinite(parsed) ? parsed : null;
@@ -34,21 +31,14 @@ const str = (v) => (typeof v === 'string' ? v : null);
 
 // Only the parts this API returns are judged: the kind, the
 // subtype token immediately after it, and the codecs
-// parameter. Other parameters and any other trailing text
-// are not read, so a malformed unrelated parameter does not
-// drop a format whose kind, container and codecs are stated.
-// The subtype token excludes "*", so a wildcard is not a
-// subtype. Parameters are judged whole, segment by segment
-// (split on ";" outside double quotes, no escaping), so a
-// ";" inside another parameter's quoted value cannot forge
-// a codecs parameter, and an unreadable segment -- a bare
-// value with a comma, an unterminated quote -- states no
-// codecs rather than a truncated one.
+// parameter in the measured spelling `; codecs="..."`.
+// Other parameters and trailing text are not read, so a
+// malformed unrelated parameter does not drop a format whose
+// kind and container are stated. The subtype token excludes
+// "*", so a wildcard is not a subtype.
 const MIME_TOKEN = "[!#$%&'+.^_`|~0-9A-Za-z-]+";
 const MIME_HEAD_RE = new RegExp(`^(video|audio)/(${MIME_TOKEN})`, 'i');
-const MIME_PARAM_RE = new RegExp(
-  `^[ \t]*(${MIME_TOKEN})[ \t]*=[ \t]*(?:(${MIME_TOKEN})|"([^"]*)")[ \t]*$`
-);
+const MIME_CODECS_RE = /; codecs="([^"]*)"/;
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 
@@ -59,44 +49,17 @@ const IPV4_RE = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/;
 // format-count cap either: the response byte cap (player.js)
 // bounds what one source can state.
 // Null when the kind/subtype head is absent. The container
-// is lower-cased. codecs is the first readable non-empty
-// codecs parameter's value as stated; an empty readable
-// value does not settle it (empty states nothing, as with
-// title and track identity) and is returned only when no
-// non-empty readable codecs parameter is present. With no
-// readable codecs parameter at all, codecs is null.
+// is lower-cased. codecs is the measured parameter's value
+// as stated, or null when it is absent.
 function parseMime(mimeType) {
   const m = mimeType.match(MIME_HEAD_RE);
   if (!m) return null;
-  let codecs = null;
-  let quoted = false;
-  const rest = mimeType.slice(m[0].length);
-  // Segment boundaries only; slices, never per-character
-  // concatenation, so a huge stated mimeType stays linear.
-  const segments = [];
-  let start = 0;
-  for (let i = 0; i < rest.length; i++) {
-    const ch = rest[i];
-    if (ch === '"') quoted = !quoted;
-    if (ch === ';' && !quoted) {
-      segments.push(rest.slice(start, i));
-      start = i + 1;
-    }
-  }
-  segments.push(rest.slice(start));
-  for (const part of segments.slice(1)) {
-    const param = part.match(MIME_PARAM_RE);
-    if (!param || param[1].toLowerCase() !== 'codecs') continue;
-    const value = param[2] ?? param[3];
-    if (value !== '') {
-      codecs = value;
-      break;
-    }
-    codecs ??= '';
-  }
   return {
     kind: m[1].toLowerCase(),
-    mime: { container: m[2].toLowerCase(), codecs },
+    mime: {
+      container: m[2].toLowerCase(),
+      codecs: mimeType.match(MIME_CODECS_RE)?.[1] ?? null,
+    },
   };
 }
 
@@ -151,23 +114,16 @@ function audioEntry({ f, mime, itag, bitrateValue, track, trackId }) {
 
 // DRC copy: dropped only when the plain copy of the same
 // identity is present (shapeAudio); a DRC-only identity is
-// kept. A query parameter named exactly "xtags" whose value,
-// percent-decoded once and split on ":", has a segment exactly
-// "drc=1" (the spelling upstream states). The fragment is not
-// query, and "xtags=" inside another parameter's value is part
-// of that value, so parameters are judged whole, not searched
-// for. An undecodable value is not DRC.
+// kept. An xtags query parameter whose value, percent-decoded
+// once and split on ":", has a segment exactly "drc=1" (the
+// spelling upstream states). The fragment is not query. An
+// undecodable value is not DRC.
 function isDrc(url) {
-  const hash = url.indexOf('#');
-  const beforeFragment = hash === -1 ? url : url.slice(0, hash);
-  const question = beforeFragment.indexOf('?');
-  if (question === -1) return false;
-  for (const parameter of beforeFragment.slice(question + 1).split('&')) {
-    const eq = parameter.indexOf('=');
-    if (eq === -1 || parameter.slice(0, eq) !== 'xtags') continue;
+  const beforeFragment = url.split('#', 1)[0];
+  for (const m of beforeFragment.matchAll(/[?&]xtags=([^&]*)/g)) {
     let value;
     try {
-      value = decodeURIComponent(parameter.slice(eq + 1));
+      value = decodeURIComponent(m[1]);
     } catch {
       continue;
     }
@@ -457,7 +413,7 @@ const hasVideoAndAudio = (data) => {
   return groups.video && groups.audio;
 };
 
-// Stated URL lifetime: a finite value as stated, sub-second or
+// Stated URL lifetime: the integer-string value as stated,
 // non-positive included (service.js: expired fetch). Anything
 // else is NaN (invalid statement, failed fetch) — never
 // collapsed into a usable or merely-expired value.

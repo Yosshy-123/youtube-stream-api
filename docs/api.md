@@ -53,7 +53,7 @@ host in `https://youtu.be/<id>`, and after `/shorts/`, `/live/`, or
 #### Request validation
 
 - Only the origin form, `/api/stream?id=...`, is accepted as the request target. A request to an unknown path gets a 404 regardless of method (this includes a trailing slash, the absolute form (`http://host/api/stream?id=...`), and the asterisk form (`*`); CONNECT is the only exception and gets a 405, whatever the path). These outcomes apply to requests the HTTP parser accepts; a request the parser does not accept gets the parser's response instead (see the last two items in this list and [Errors](#errors)).
-- The query is accepted only as `id=<11-character video ID>`. Extra query parameters, a duplicated `id`, and a percent-encoded `id` result in a 400.
+- Unknown query parameters are ignored. Exactly one `id=<11-character video ID>` parameter is required; a duplicated `id` and a percent-encoded `id` result in a 400.
 - A method other than GET on the correct path (including HEAD and OPTIONS) gets a 405. A method other than GET on an unknown path gets a 404, not a 405 (CONNECT gets a 405, as above).
 - Anything the HTTP parser cannot interpret as a request, such as an unrecognized method name, gets a 400; the connection is closed and the body is not JSON.
 - For an `Expect` header the HTTP parser accepts as a `100-continue` expectation (letter case and following parameters or text do not by themselves cause rejection, and a duplicate header one of whose values is `100-continue` is also accepted), the server does not send a 100 response; it sends the final response (405, 200, etc.) directly and does not read the request body. CONNECT is answered 405 even with another `Expect` value.
@@ -107,7 +107,7 @@ The list above states whether individual formats are excluded or the whole route
 |---|---|---|
 | `id` | string | Video ID |
 | `title` | string \| null | Video title. Taken in [route priority order](architecture.md#terminology) (VISIONOS → IOS → ANDROID_VR → IOS_PRODUCER): among the routes still valid at assembly time, the first non-empty string is used unchanged (an empty, missing, or non-string value falls back to the next route; if no route states a non-empty title but one states an empty string, it is `""`; if all are missing or non-string, it is `null`) |
-| `duration` | number \| null | Length in seconds. Falls back in the same route priority order as `title`; the first value that reads as a finite number is used unchanged (negative values and fractions included. A value that is neither a finite number nor an integer string, and a form that overflows to a non-finite value, count as missing, so the next route's value is used instead. If all are missing, it is `null`) |
+| `duration` | number \| null | Length in seconds. Falls back in the same route priority order as `title`; the first integer string that reads as a finite number is used (negative values included. A value in any other form, and a form that overflows to a non-finite value, count as missing, so the next route's value is used instead. If all are missing, it is `null`) |
 | `expiresInSeconds` | number | The smallest validity period, in seconds, reported by the surviving routes, each at its own fetch time. Always a number in a successful response. See below for details |
 | `streams` | object | Stream list (the two groups below) |
 
@@ -377,7 +377,7 @@ If anything could be fetched, even partially, the response is a 200, and a route
 
 - A field upstream did not provide is returned as `null`, rather than the key being omitted. `url` is always present.
 - The string fields `title`, `quality`, `codecs`, and track `id` / `label` are returned as stated, empty values and values consisting only of whitespace of any kind included; only a value that is not a string becomes `null`. `container` is the lowercased MIME subtype, and `codecs` is extracted from the MIME type. A format whose `url` or MIME type does not meet the conditions in [Format URL conditions](format-selection.md#format-url-conditions) is excluded entirely instead.
-- Numeric reading follows the arriving type. A finite number is returned as-is in every numeric field, negative values and fractions included. A string is read only in `duration`, `expiresInSeconds`, `size`, and `sampleRate`, which arrive as integer strings, and only as an integer string (digits, with an optional leading `-`) whose result is finite. Anything else becomes `null`, except `expiresInSeconds`, which is never `null` in a successful response (see above).
+- Numeric fields arrive in one form each. `itag`, `width`, `height`, `fps`, and `bitrate` arrive as JSON numbers and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `expiresInSeconds`, `size`, and `sampleRate` arrive as integer strings and only an integer string (digits, with an optional leading `-`) whose result is finite is read; a JSON number there becomes `null`, except `expiresInSeconds`, which is never `null` in a successful response and whose numeric form fails that route as a 502 (see above).
   - In ordering, a `null` height, fps, or bitrate is treated as 0, and negative values come after 0 (see [The two `streams` groups](#the-two-streams-groups)).
 
 ## Compatibility and retries
