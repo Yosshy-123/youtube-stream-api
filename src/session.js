@@ -251,9 +251,13 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
     // The throttle time: the moment the background-refresh
     // interval runs from for this slot. Stamping a slot
     // sets this time and the stamp token below together;
-    // the two then end separately. The time stays until a
-    // later stamp replaces it or the stamping refresh
-    // refunds it (refresh()).
+    // the two then end separately. The one tokenless
+    // recording is a background landing's sweep of a slot
+    // that came to hold the refused id after the attempt
+    // began (installIntoRefusedIdSlots): the landing has
+    // happened, so there is no ownership to refund. The
+    // time stays until a later stamp replaces it or the
+    // stamping refresh refunds it (refresh()).
     backgroundRefreshAt: 0,
     // The stamp token: the identity of the background
     // refresh that stamped the throttle time above, while
@@ -375,12 +379,29 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
   // to it, or was discarded for the standing fresh. A
   // swept slot inherits the starter's current age origin,
   // so no renewal there unless the starter was replaced.
-  const installIntoRefusedIdSlots = (starter, fresh, refusedVisitorId) => {
+  // A background landing also records its attempt's
+  // throttle time on every slot it sweeps, without a
+  // stamp token: a swept slot that held a different id
+  // (or nothing) when the attempt began was not stamped
+  // then, and leaving its throttle time standing would
+  // let the next background refresh start on it at once,
+  // bypassing the throttle the starter is under. An
+  // existing later throttle time is never moved back.
+  // A foreground landing records nothing, as it stamps
+  // no slot at its start either.
+  const installIntoRefusedIdSlots = (
+    starter, fresh, refusedVisitorId, backgroundRefreshAt = null
+  ) => {
     for (const slot of slots) {
       if (slot === starter) continue;
       if (slot.value?.visitorId !== refusedVisitorId) continue;
       if (sameSession(slot.value, fresh)) continue;
       installReplacement(slot, fresh, slot.value, starter.bornAt);
+      if (backgroundRefreshAt !== null) {
+        slot.backgroundRefreshAt = Math.max(
+          slot.backgroundRefreshAt, backgroundRefreshAt
+        );
+      }
     }
   };
 
@@ -390,9 +411,13 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
   // success when the fetch failed.
   const isLanding = (fresh, starterPrevious) =>
     fresh !== null && !sameSession(fresh, starterPrevious);
-  const finishLanding = (starter, starterPrevious, fresh, old) => {
+  const finishLanding = (
+    starter, starterPrevious, fresh, old, backgroundRefreshAt = null
+  ) => {
     if (!isLanding(fresh, starterPrevious)) return old;
-    installIntoRefusedIdSlots(starter, fresh, old.visitorId);
+    installIntoRefusedIdSlots(
+      starter, fresh, old.visitorId, backgroundRefreshAt
+    );
     return fresh;
   };
 
@@ -658,11 +683,13 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
     // replacement while the earlier fill fails, the
     // throttle still runs from the earlier throttle time,
     // not from this landing. A slot that comes to hold
-    // the same id after this attempt begins is installed
-    // into at landing but is not stamped by this attempt:
-    // the stamp set is the matching slots at the
-    // attempt's start, as for a slot an ordinary fill
-    // later brings to the replacement id.
+    // the same id after this attempt begins is not in
+    // this stamp set; at landing the sweep records this
+    // attempt's throttle time on it without a token
+    // (installIntoRefusedIdSlots), so it cannot bypass
+    // the throttle either. A slot an ordinary fill later
+    // brings to the replacement id is not swept and
+    // records nothing.
     // This refresh's stamp token: ownership is this
     // identity, not the throttle time it sets.
     const stamp = {};
@@ -704,7 +731,7 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
         }
         slot.backgroundStamp = null;
       }
-      return finishLanding(starter, starterPrevious, fresh, old);
+      return finishLanding(starter, starterPrevious, fresh, old, now);
     });
   }
 

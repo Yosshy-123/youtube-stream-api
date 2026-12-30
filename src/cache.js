@@ -30,7 +30,11 @@
 // standing entry, and an equal order does not replace either.
 // The one exception is the standing value itself restated
 // with a different expiry (the failure cache's gone-window
-// judgment): it replaces, and moves to newest. The same
+// judgment): it replaces, and moves to newest. A
+// restatement never lowers the standing order: restated
+// at an older order, the entry keeps the order it already
+// passed with, so a different value ordered between the
+// two still does not replace it. The same
 // value restated at the same expiry with an order that does
 // not pass the standing entry's is reported as standing,
 // without churning recency; a charge stated with that
@@ -137,7 +141,13 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
       const charge = entryCharge(key, chargeValue ?? value);
       if (charge > maxCharge) return { expiresAt, stored: false };
       remove(key);
-      entries.set(key, { storedAt, expiresAt, order: entryOrder, value, charge });
+      entries.set(key, {
+        storedAt,
+        expiresAt,
+        order: Math.max(standing?.order ?? entryOrder, entryOrder),
+        value,
+        charge,
+      });
       totalCharge += charge;
       enforceBounds();
       return { expiresAt, stored: entries.get(key)?.value === value };

@@ -100,6 +100,7 @@ const service = createStreamService({
   cache,
   session,
   retryDelaysMs: config.retryDelaysMs,
+  foregroundRefreshWaitMs: config.upstreamTimeoutMs,
   refusalCooldownMs: config.refusalCooldownMs,
   failureCacheMs: config.failureCacheMs,
   longFailureCacheMs: config.longFailureCacheMs,

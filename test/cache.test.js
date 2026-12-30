@@ -409,6 +409,24 @@ test('restating the standing value: unchanged is a no-op, changed expiry replace
   assert.equal(cache.peekEntry('a').expiresAt, now + 9_000);
   cache.set('d', 4, { storedAt: now });
   assert.equal(get(cache, 'a'), record);
+  // A restatement at an older order does not lower the
+  // standing order: a different value ordered between the
+  // restatement and the standing entry still does not
+  // replace it, and only a passing order does.
+  cache.set('e', record, { storedAt: now, ttlMs: 5_000, order: 100 });
+  cache.set('e', record, { storedAt: now, ttlMs: 9_000, order: 50 });
+  assert.equal(cache.peekEntry('e').expiresAt, now + 9_000, 'the restated expiry stands');
+  assert.equal(
+    cache.set('e', { message: 'other' }, { storedAt: now, order: 75 }).stored,
+    false,
+    'order 75 does not pass the standing order 100'
+  );
+  assert.equal(get(cache, 'e'), record);
+  assert.equal(
+    cache.set('e', { message: 'other' }, { storedAt: now, order: 101 }).stored,
+    true,
+    'a passing order replaces as usual'
+  );
 });
 
 test('recharge and deleteIf act only on the standing value', () => {

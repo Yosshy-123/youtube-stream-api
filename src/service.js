@@ -245,18 +245,20 @@ function createStreamService({
   session: sessionProvider,
   retryDelaysMs,
   // How long one foreground session-replacement wait may
-  // hold the round (design choice, the player fetch's own
-  // deadline span): the homepage fetch behind it is capped
-  // far longer for background use, but no other foreground
-  // upstream wait runs past that span, and a replacement
-  // that has not landed by then is not waited for -- the
-  // fill runs on, lands in the pool, and the round's
-  // background ask joins it, while this round falls
-  // through to IOS/producer without waiting. A fallthrough
-  // fetch resolving its session after that landing adopts
-  // the replacement; one already resolved keeps the
-  // standing session it took (the retry loop below).
-  foregroundRefreshWaitMs = 3_000,
+  // hold the round: server.js injects the player fetch's
+  // own deadline span (config.js upstreamTimeoutMs), so
+  // the two waits share one stated value. The homepage
+  // fetch behind it is capped far longer for background
+  // use, but no other foreground upstream wait runs past
+  // that span, and a replacement that has not landed by
+  // then is not waited for -- the fill runs on, lands in
+  // the pool, and the round's background ask joins it,
+  // while this round falls through to IOS/producer
+  // without waiting. A fallthrough fetch resolving its
+  // session after that landing adopts the replacement;
+  // one already resolved keeps the standing session it
+  // took (the retry loop below).
+  foregroundRefreshWaitMs,
   refusalCooldownMs,
   failureCacheMs,
   longFailureCacheMs,

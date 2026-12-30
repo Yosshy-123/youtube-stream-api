@@ -47,7 +47,8 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 
 ## クイックスタート
 
-前提条件はNode.js 22以降（`node --version` で確認できます）に加え、
+前提条件はNode.js 22以降（`node --version` で確認できます。確認済みの
+バージョンは[動作環境](docs/ja/deployment.md#動作環境)を参照してください）に加え、
 リポジトリのcloneに `git`、以下のリクエスト例に `curl` 7.76以降、以下のPython例を
 実行する場合はPython 3.10以降、開発時（`npm test` 等）には `npm` が必要です
 （[開発](docs/ja/development.md)参照）。

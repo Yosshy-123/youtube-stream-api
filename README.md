@@ -47,7 +47,9 @@ or jump straight to the [API reference](docs/api.md).
 
 ## Quick start
 
-Prerequisites: Node.js 22 or later (`node --version`), plus `git` to clone
+Prerequisites: Node.js 22 or later (`node --version`; see
+[Runtime environment](docs/deployment.md#runtime-environment) for the
+versions verified), plus `git` to clone
 the repository, `curl` 7.76 or later for the request example below,
 Python 3.10 or later if you run the Python example below, and `npm` for
 development (`npm test` and the like; see

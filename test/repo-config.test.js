@@ -3,7 +3,8 @@
 // package.json, the .github YAML, the root tree shape, and
 // the documentation's links, tables, and bilingual parity.
 //
-// The .github YAML is pinned by its exact non-comment lines:
+// The .github YAML is pinned by its exact lines outside
+// comments and blank lines, block-scalar content whole:
 // triggers, permissions, credential handling, required-check
 // names, action SHA pins, and gate commands all stand in
 // those lines, so any casual edit to them fails here and an
@@ -188,9 +189,9 @@ test('package.json carries the load-bearing manifest fields and no dangerous one
 });
 
 // The guarded YAML files and the SHA-256 pins over their
-// non-comment lines, judged by the two tests below.
+// pinned lines, judged by the two tests below.
 const guardedYaml = [
-  ['.github/workflows/ci.yml', '74072301d41ef6cac4f0ffc8f8972a0e4567b1dbab17e72b0e8917a9a391935a'],
+  ['.github/workflows/ci.yml', '22be3f8faff41884e9c54f2cb2e950b6934878a487af1b99c6bdbd1fd1452eb9'],
   ['.github/workflows/codeql.yml', '36c6f82bd76ad726758e5faa4d4d4fe46bff140b8d4fce2f54a19858760d572b'],
   ['.github/dependabot.yml', '65bd69fc918c71e31866e0f9412b1a8926b1351f14f11c46097b4b96857aa9af'],
   ['.github/release.yml', '25b441f3ca2a30313915f85647293313190ca945cf370b739479944c8f93dc12'],
@@ -245,24 +246,58 @@ test('the root and .github tree shapes admit only what this tree carries', () =>
 // SHA-256 over their non-blank lines that are not full-line
 // comments, in order, inline comments included (an action
 // pin's version comment is part of its line), joined with
-// LF. Comment and blank-line edits are free; any other edit
-// is intentional and updates the hash in the same change
-// (the failure output carries the actual hash). No YAML
-// spelling is parsed or refused beyond this: a form not in
-// these lines is not tracked, and if one is actually
-// introduced and matters, add one representative case then.
-test('the guarded YAML files keep their exact non-comment lines', () => {
+// LF. Inside a block scalar (`run: |`, `if: >-`, the forms
+// these files use) every line is content -- a #-line there
+// is shell or expression text, not a YAML comment -- so
+// block-scalar lines are pinned whole, #-lines and interior
+// blank lines included, until a non-blank line dedents to
+// the key's indent or less (blank lines before that dedent
+// are separators, not content, and stay free). Comment
+// and blank-line edits outside a block scalar are free;
+// any other edit is intentional and updates the hash in
+// the same change (the failure output carries the actual
+// hash). No YAML spelling is parsed or refused beyond
+// this: a form not in these lines is not tracked, and if
+// one is actually introduced and matters, add one
+// representative case then.
+const yamlPinnedLines = (text) => {
+  const kept = [];
+  let blockIndent = null;
+  let pendingBlanks = 0;
+  for (const line of rawLinesOf(text)) {
+    if (blockIndent !== null) {
+      if (line.trim() === '') {
+        pendingBlanks++;
+        continue;
+      }
+      const indent = line.length - line.trimStart().length;
+      if (indent > blockIndent) {
+        for (; pendingBlanks > 0; pendingBlanks--) kept.push('');
+        kept.push(line);
+        continue;
+      }
+      blockIndent = null;
+      pendingBlanks = 0;
+    }
+    if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+    kept.push(line);
+    if (/:\s*[|>][+-]?\s*$/.test(line)) {
+      blockIndent = line.length - line.trimStart().length;
+    }
+  }
+  return kept;
+};
+test('the guarded YAML files keep their exact pinned lines', () => {
   for (const [rel, hash] of guardedYaml) {
-    const lines = rawLinesOf(read(rel))
-      .filter((line) => line.trim() !== '' && !/^[ \t]*#/.test(line));
-    const actual = createHash('sha256').update(lines.join('\n')).digest('hex');
-    assert.equal(actual, hash, `${rel} non-comment lines are pinned exact`);
+    const actual = createHash('sha256')
+      .update(yamlPinnedLines(read(rel)).join('\n')).digest('hex');
+    assert.equal(actual, hash, `${rel} pinned lines are exact`);
   }
 });
 
 test('the development docs state the gate timeout, coverage thresholds and matrix', () => {
   // The values themselves are pinned where they live:
-  // package.json and the workflow non-comment lines
+  // package.json and the workflow pinned lines
   // above. This test only keeps the development docs'
   // statements of them from drifting.
   for (const [rel, local, timeout, matrix] of [
@@ -318,6 +353,29 @@ const countOf = (text, pattern) =>
 // pinned spellings stand on their own lines.
 const codeOnly = (source) =>
   source.split('\n').filter((line) => !line.trimStart().startsWith('//')).join('\n');
+// The text of the one call to a factory in a source, from
+// its name through the closing parenthesis balancing the
+// opening one, so an injection is counted inside its
+// destination call and not anywhere in the file: a line
+// moved into another factory's object is absent here. The
+// calls read this way in server.js carry no string or
+// regex literal, so parenthesis counting reads them whole;
+// a call that grows one updates this reading in the same
+// change.
+const callText = (source, factory) => {
+  const starts = [...source.matchAll(new RegExp(`\\b${factory}\\(`, 'g'))];
+  assert.equal(starts.length, 1,
+    `server.js must call ${factory} exactly once`);
+  const start = starts[0].index;
+  let depth = 0;
+  for (let i = start + factory.length; i < source.length; i++) {
+    if (source[i] === '(') depth++;
+    else if (source[i] === ')' && --depth === 0) {
+      return source.slice(start, i + 1);
+    }
+  }
+  assert.fail(`server.js ${factory} call is unterminated`);
+};
 const assertNoIndirectLoader = (source, label) => {
   assert.doesNotMatch(source, /\b(?:createRequire|mainModule|_load)\b/,
     `${label}: indirect loader spellings are refused`);
@@ -358,37 +416,72 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
       `${rel} must pin maxHeaderSize exactly once`);
   }
   const server = codeOnly(read('server.js'));
-  assert.equal(countOf(server, /\bmaxHeaderSizeBytes: config\.maxHeaderSizeBytes,/), 1,
+  assert.equal(
+    countOf(callText(server, 'createPlayerClient'),
+      /\bmaxHeaderSizeBytes: config\.maxHeaderSizeBytes,/), 1,
     'player site injects exactly once');
-  assert.equal(countOf(server, /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/), 1,
+  assert.equal(
+    countOf(callText(server, 'createSessionProvider'),
+      /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/), 1,
     'session site injects exactly once');
-  assert.equal(countOf(server, /\bmaxHeaderSize: config\.maxHeaderSizeBytes,/), 1,
+  assert.equal(
+    countOf(callText(server, 'createServer'),
+      /\bmaxHeaderSize: config\.maxHeaderSizeBytes,/), 1,
     'inbound server injects exactly once');
 });
 
-// server.js is the one wiring site: a swapped or dropped
-// injection (failure windows, budgets, retry/cooldown values,
-// concurrency) changes upstream load or classification with no
-// runtime test observing it, so each injected line is pinned
-// exactly once in the spelling server.js uses, on code lines
-// only (codeOnly): the original line kept as a comment beside
-// a swapped injection does not satisfy the pin.
+// server.js is the one wiring site: a swapped, dropped or
+// moved injection (failure windows, budgets, retry/cooldown
+// values, concurrency) changes upstream load or
+// classification with no runtime test observing it, so each
+// injected line is pinned exactly once inside its
+// destination factory call (callText), in the spelling
+// server.js uses, on code lines only (codeOnly): the
+// original line kept as a comment beside a swapped
+// injection does not satisfy the pin, and the same line
+// standing in another factory's object does not either.
+// The whole-file count beside it refuses a second copy
+// standing in a wrong destination next to the right one.
 test('server wiring injects each config value into its one site', () => {
   const server = codeOnly(read('server.js'));
-  const identity = [
-    'apiKey', 'maxInFlightDecodedBytes', 'retryDelaysMs',
-    'refusalCooldownMs', 'failureCacheMs', 'longFailureCacheMs',
-    'failureCacheMaxEntries', 'failureCacheMaxCharge',
-    'bodyCacheMaxEntries', 'bodyCacheMaxCharge',
+  const wiring = [
+    ['createPlayerClient', [
+      ['apiKey', 'apiKey'],
+      ['timeoutMs', 'upstreamTimeoutMs'],
+      ['maxInFlightDecodedBytes', 'maxInFlightDecodedBytes'],
+    ]],
+    ['createTtlCache', [
+      ['ttlMs', 'cacheTtlMs'],
+      ['maxEntries', 'cacheMaxEntries'],
+      ['maxCharge', 'cacheMaxCharge'],
+    ]],
+    ['createSessionProvider', [
+      ['poolSize', 'sessionPoolSize'],
+      ['maxAgeMs', 'sessionMaxAgeMs'],
+    ]],
+    ['createStreamService', [
+      ['foregroundRefreshWaitMs', 'upstreamTimeoutMs'],
+      ['retryDelaysMs', 'retryDelaysMs'],
+      ['refusalCooldownMs', 'refusalCooldownMs'],
+      ['failureCacheMs', 'failureCacheMs'],
+      ['longFailureCacheMs', 'longFailureCacheMs'],
+      ['failureCacheMaxEntries', 'failureCacheMaxEntries'],
+      ['failureCacheMaxCharge', 'failureCacheMaxCharge'],
+    ]],
+    ['createHandler', [
+      ['bodyCacheMaxEntries', 'bodyCacheMaxEntries'],
+      ['bodyCacheMaxCharge', 'bodyCacheMaxCharge'],
+    ]],
   ];
-  const renamed = [
-    ['timeoutMs', 'upstreamTimeoutMs'], ['ttlMs', 'cacheTtlMs'],
-    ['maxEntries', 'cacheMaxEntries'], ['maxCharge', 'cacheMaxCharge'],
-    ['poolSize', 'sessionPoolSize'], ['maxAgeMs', 'sessionMaxAgeMs'],
-  ];
-  for (const [name, key] of [...identity.map((name) => [name, name]), ...renamed]) {
-    assert.equal(countOf(server, new RegExp(`\\b${name}: config\\.${key},`)), 1,
-      `${name} injects config.${key} exactly once`);
+  for (const [factory, injections] of wiring) {
+    const destination = callText(server, factory);
+    for (const [name, key] of injections) {
+      const line = new RegExp(`\\b${name}: config\\.${key},`);
+      assert.equal(countOf(destination, line), 1,
+        `${factory} receives ${name}: config.${key} exactly once`);
+      assert.equal(countOf(server, line), 1,
+        `${name}: config.${key} stands exactly once in server.js`);
+    }
   }
   assert.ok(server.includes(
     'createAgent(\n  config.httpsProxy,\n  config.upstreamConcurrency,\n  config.sessionPoolSize\n)'),
@@ -397,8 +490,12 @@ test('server wiring injects each config value into its one site', () => {
     'the limiter receives the upstream cap');
   assert.ok(server.includes('createPlayerClient({\n    agent,'),
     'the player receives the agent');
-  assert.ok(server.includes('requestImpl: https.request,'),
-    'the player receives https.request');
+  assert.equal(
+    countOf(callText(server, 'createPlayerClient'),
+      /requestImpl: https\.request,/), 1,
+    'the player receives https.request exactly once');
+  assert.equal(countOf(server, /requestImpl: https\.request,/), 1,
+    'requestImpl: https.request stands exactly once in server.js');
   assert.ok(server.includes(
     'createStreamService({\n  fetchPlayer,\n  cache,\n  session,'),
     'the service receives player, cache and session in order');
@@ -1174,13 +1271,22 @@ test('repeated documentation examples and benchmarks agree', () => {
       `the ${field} example figures must agree between their copies`);
   }
   // The example video ID, in the forms the documents use
-  // (id=<11 characters> and the JSON "id" field), is one
-  // example in every copy.
+  // (id=<characters> and the JSON "id" field), is one
+  // example in every copy. The value is read whole and
+  // its length asserted, so a copy lengthened past the
+  // stated 11 characters is read and refused instead of
+  // falling out of an 11-character match unseen. The
+  // track example's "id": "en.4" is not this form: its
+  // value carries a dot the ID alphabet does not.
   const exampleIds = docFiles.flatMap((rel) => {
     const found = [
-      ...read(rel).matchAll(/[?&]id=([A-Za-z0-9_-]{11})\b/g),
-      ...read(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]{11})"/g),
+      ...read(rel).matchAll(/[?&]id=([A-Za-z0-9_-]+)/g),
+      ...read(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]+)"/g),
     ].map((match) => match[1]);
+    for (const id of found) {
+      assert.equal(id.length, 11,
+        `${rel}: example video ID must be 11 characters: ${id}`);
+    }
     if (fieldFigureRels.includes(rel)) {
       assert.ok(found.length > 0, `${rel} must state the example video ID`);
     }
@@ -1228,11 +1334,15 @@ test('the contract tables state their structured cells', () => {
     '400', '403', '404', '405', '408', '417', '431', '500', '501', '502', '503',
   ];
   // A header row's stated values are its description
-  // cell's code spans, exact in order.
+  // cell's code spans, exact in order. The Connection
+  // row's spans stand in a different order in each
+  // language's sentence, so its list is per language
+  // below; every other row's list is shared.
   const headerValues = {
     'Content-Type': ['application/json; charset=utf-8'],
     'Cache-Control': ['no-store'],
     'X-Cache': ['HIT', 'MISS'],
+    'Content-Encoding': ['gzip'],
     Vary: ['Accept-Encoding'],
     'X-Content-Type-Options': ['nosniff'],
     Allow: ['GET'],
@@ -1259,20 +1369,24 @@ test('the contract tables state their structured cells', () => {
       ['track', 'object | null'], ['url', 'string']],
   ];
   for (const [
-    rel, headings, required, lengthPattern, trackTypes,
+    rel, headings, required, lengthPattern, trackTypes, connectionValues,
   ] of [
     ['docs/api.md',
       ['## Errors', '## Response headers', '### GET /api/stream',
         '### Top-level fields', '### Video fields (video)',
         '### Audio fields (audio)', '#### track'],
       'Yes', /(\d+) characters\b/g,
-      '`id` and `label` are strings, `isDefault` is a boolean'],
+      '`id` and `label` are strings, `isDefault` is a boolean',
+      ['keep-alive', 'close', 'close', 'Expect', '100-continue',
+        'Keep-Alive: timeout=75, max=128']],
     ['docs/ja/api.md',
       ['## エラー', '## レスポンスヘッダー', '### GET /api/stream',
         '### トップレベルフィールド', '### 映像フィールド（video）',
         '### 音声フィールド（audio）', '#### track'],
       '○', /(\d+)文字/g,
-      '`id` と `label` は文字列、`isDefault` は真偽値'],
+      '`id` と `label` は文字列、`isDefault` は真偽値',
+      ['keep-alive', 'close', 'Expect', '100-continue', 'close',
+        'Keep-Alive: timeout=75, max=128']],
   ]) {
     // The error table's status column, exact in set and
     // order; the meaning prose beside it is not fixed.
@@ -1287,8 +1401,11 @@ test('the contract tables state their structured cells', () => {
     assert.deepEqual(headers.map((row) => row[0]), headerNames,
       `${rel} header table must state the headers in order`);
     for (const row of headers) {
-      if (headerValues[row[0]] !== undefined) {
-        assert.deepEqual(codeSpansOf(row[1] ?? ''), headerValues[row[0]],
+      const values = row[0] === 'Connection'
+        ? connectionValues
+        : headerValues[row[0]];
+      if (values !== undefined) {
+        assert.deepEqual(codeSpansOf(row[1] ?? ''), values,
           `${rel} ${row[0]} row must state its values as its code spans`);
       }
     }
@@ -1418,14 +1535,18 @@ test('every stated endpoint names the one path and parameter', () => {
   for (const rel of docFiles) {
     // Every /api/stream spelling is judged, including a
     // longer path built on it (/api/stream/extra,
-    // /api/stream2): excluding those from the match would
-    // let a stated second endpoint pass unseen, so the
-    // boundary after the one path is asserted, not assumed
-    // by the pattern.
+    // /api/stream2, /api/stream%2Fextra, /api/stream.json,
+    // /api/stream~extra): excluding those from the match
+    // would let a stated second endpoint pass unseen, so
+    // the boundary after the one path is asserted, not
+    // assumed by the pattern. A dot continues the path
+    // only before a letter or digit; a sentence-final dot
+    // after the path is prose punctuation, not a suffix.
     for (const match of read(rel).matchAll(/\/api\/stream/g)) {
       occurrences++;
       const rest = read(rel).slice(match.index + match[0].length);
-      assert.ok(!/^[A-Za-z0-9/_-]/.test(rest),
+      assert.ok(!/^[A-Za-z0-9/_~%-]/.test(rest) &&
+        !/^\.[A-Za-z0-9]/.test(rest),
         `${rel}: stated endpoint continues past /api/stream: ${rest.slice(0, 20)}`);
       if (!rest.startsWith('?')) continue;
       const query = /^\?([^\s`'"()[\]{}<>|*]+)/.exec(rest);
@@ -1584,9 +1705,17 @@ test('the stated numeric constants agree with their sources', () => {
         proxyQueue:
           'Proxy pending-connection queue (only when `HTTPS_PROXY` is set)',
         decoded: 'Decoded-byte reservations during fetching (player fetches only)',
+        inProgressRounds: 'In-progress rounds',
+        recordsReceived:
+          'Records of received connections and in-progress responses',
+        architecture: 'docs/architecture.md',
         limits: '## Fetch and connection limits',
         playerDeadline: 'Overall deadline for one player fetch',
         retry: 'Session-replacement retry',
+        foregroundWait: 'Foreground session-replacement wait',
+        handlerExecutions: 'Handler executions at once',
+        inboundConnections: 'Inbound connections at once',
+        responseSettle: 'Response settle (queue wait and flush included)',
         cooldownLength: 'Cooldown window length',
         backgroundInterval:
           'Background session replacement throttle',
@@ -1607,6 +1736,13 @@ test('the stated numeric constants agree with their sources', () => {
         tcpKeepAlive:
           /probing starts after (\d+) seconds\b/g,
         perNode: /(?<![0-9.,_-])(\d+) per node\b/g,
+        inProgressCount: /At most (\d+) handler executions\b/g,
+        recordsCount: /(\d+) connections\b/g,
+        leadingCount: /^(\d+)[,;]/g,
+        firstHeaders: /first ([\d,]+) headers\b/g,
+        expiry: '## How cache expiries are decided',
+        postDisconnectionWait: 'Post-disconnection wait',
+        waitAbout: /about (\d+) second\b/g,
         errorHeading: '## Errors',
         concurrencyHeading: '## Concurrency and wait time',
         cachingHeading: '## Caching and state',
@@ -1647,9 +1783,16 @@ test('the stated numeric constants agree with their sources', () => {
         socketPool: '上流ソケットプール',
         proxyQueue: 'プロキシ接続待ちキュー（`HTTPS_PROXY` 設定時のみ）',
         decoded: '取得中の復号済みバイトの予約（player取得のみ）',
+        inProgressRounds: '進行中のラウンド',
+        recordsReceived: '受信接続・処理中応答の記録',
+        architecture: 'docs/ja/architecture.md',
         limits: '## 取得・接続の上限',
         playerDeadline: 'player取得1回の全体の期限',
         retry: 'セッション差し替えを伴うリトライ',
+        foregroundWait: '応答前のセッション差し替え待ち',
+        handlerExecutions: '同時ハンドラー実行',
+        inboundConnections: '同時受信接続',
+        responseSettle: '応答完了（順番待ちと送信待ちを含む）',
         cooldownLength: 'クールダウン期間の長さ',
         backgroundInterval: '背景でのセッション差し替えのスロットル',
         sessionExpiry: 'セッションの期限',
@@ -1667,6 +1810,13 @@ test('the stated numeric constants agree with their sources', () => {
         idleRetention: /保持は最大(\d+)秒/g,
         tcpKeepAlive: /プローブは(\d+)秒/g,
         perNode: /ノードごとに(\d+)/g,
+        inProgressCount: /最大(\d+)件のハンドラー実行/g,
+        recordsCount: /(\d+)接続/g,
+        leadingCount: /^(\d+)件/g,
+        firstHeaders: /最初の([\d,]+)ヘッダー/g,
+        expiry: '## キャッシュ期限の決め方',
+        postDisconnectionWait: '切断後の待機',
+        waitAbout: /約(\d+)秒/g,
         errorHeading: '## エラー',
         concurrencyHeading: '## 同時実行と待ち時間',
         cachingHeading: '## キャッシュと状態',
@@ -1697,6 +1847,19 @@ test('the stated numeric constants agree with their sources', () => {
       .map((cells) => cells.join(' '))
       .join('\n');
     const limitCell = (label) => labelledCell(rel, labels.limits, label);
+    // The three tables' row counts stand exact, so a row
+    // added to either language cannot stand with its
+    // figure unjudged below: adding a row updates the
+    // count and adds its figure judgment in the same
+    // change. Every numeric row of the three tables is
+    // judged in this loop; the rows without a figure
+    // state a bound by reference or no limit.
+    assert.equal(sectionTableCells(rel, state).length, 15,
+      `${rel} state inventory row count must stand as judged`);
+    assert.equal(sectionTableCells(rel, labels.limits).length, 19,
+      `${rel} limits row count must stand as judged`);
+    assert.equal(sectionTableCells(rel, labels.expiry).length, 7,
+      `${rel} expiry row count must stand as judged`);
     // The state inventory's limits, row by row: the
     // caches' entry caps and counted-size budgets, the
     // wait records, the single cooldown records, the
@@ -1736,6 +1899,12 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} proxy queue combined cap must stand as stated`);
     assertFigures(stateRowsText(labels.decoded), unit.mib, decodedMiB,
       `${rel} decoded-byte reservation must agree with the code`);
+    assertFigures(
+      stateCell(labels.inProgressRounds), labels.inProgressCount, 128,
+      `${rel} in-progress round cap must stand as stated`);
+    assertFigures(
+      stateCell(labels.recordsReceived), labels.recordsCount, 512,
+      `${rel} received-connection record cap must stand as stated`);
     // The third-cell figures of the priority-queue and
     // socket-pool rows, read from the whole row in
     // their labelled forms, and the counted-size charge
@@ -1752,6 +1921,8 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} TCP keep-alive start must stand as stated`);
     assertFigures(read(rel), labels.perNode, 128,
       `${rel} counted-size charge per node must stand as stated`);
+    assertFigures(read(labels.architecture), labels.perNode, 128,
+      `${labels.architecture} counted-size charge per node must stand as stated`);
     // The limits table's limit cells, row by row.
     assertFigures(limitCell(labels.playerDeadline), unit.seconds,
       upstreamTimeoutMs / 1000,
@@ -1760,6 +1931,16 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} retry count must agree with the code`);
     assertFigures(limitCell(labels.retry), unit.ms, retryDelays,
       `${rel} retry backoff must agree with the code`);
+    assertFigures(limitCell(labels.foregroundWait), unit.seconds, 3,
+      `${rel} foreground replacement wait must stand as stated`);
+    assertFigures(
+      limitCell(labels.handlerExecutions), labels.leadingCount, 128,
+      `${rel} handler execution cap must stand as stated`);
+    assertFigures(
+      limitCell(labels.inboundConnections), labels.leadingCount, 512,
+      `${rel} inbound connection cap must stand as stated`);
+    assertFigures(limitCell(labels.responseSettle), unit.seconds, 90,
+      `${rel} response settle bound must stand as stated`);
     assertFigures(limitCell(labels.cooldownLength), unit.seconds,
       cooldownMs / 1000,
       `${rel} cooldown window length must agree with the code`);
@@ -1778,6 +1959,8 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} player response body limit must stand as stated`);
     assertFigures(limitCell(labels.header), unit.kib, headerKiB,
       `${rel} header limit must agree with the code`);
+    assertFigures(limitCell(labels.header), labels.firstHeaders, 1000,
+      `${rel} header count read must stand as stated`);
     assertFigures(limitCell(labels.connectHeaders), unit.kib, 128,
       `${rel} CONNECT header limit must stand as stated`);
     assertFigures(limitCell(labels.connectTls), unit.seconds, 10,
@@ -1786,6 +1969,10 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} drain byte limit must stand as stated`);
     assertFigures(limitCell(labels.drain), unit.ms, 100,
       `${rel} drain time limit must stand as stated`);
+    assertFigures(
+      labelledCell(rel, labels.expiry, labels.postDisconnectionWait),
+      labels.waitAbout, 1,
+      `${rel} post-disconnection wait must stand as stated`);
     // The 431 row restates the same header limit in
     // both units, every figure of either unit there.
     const row431 = labelledCell(api, labels.errorHeading, '431');

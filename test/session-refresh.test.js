@@ -653,7 +653,12 @@ test('a background landing replaces an empty slot that landed the refused id mea
   // nothing when the attempt began, so it was not a
   // matching slot then; the landing must still replace
   // it, or the pool keeps serving the refused id after
-  // the landing deleted its failure records.
+  // the landing deleted its failure records. The sweep
+  // also records the attempt's throttle time on it: it
+  // was not stamped at the attempt's start, and without
+  // that recording the next background refresh could
+  // start on it at once, bypassing the starter's
+  // throttle.
   await withEmptySlotFillRacingRefresh(async ({ provider, deferreds, refresh }) => {
     deferreds[1]({ visitorId: 'X' }); // slot 1 lands the refused id first
     await flush();
@@ -667,6 +672,9 @@ test('a background landing replaces an empty slot that landed the refused id mea
     assert.equal(slot1.generation, fresh.generation);
     assert.equal((await provider.get()).generation, fresh.generation, 'slot 0 holds it too');
     assert.equal(deferreds.length, 3, 'no further homepage fetch');
+    const throttled = await provider.refresh(fresh, { background: true });
+    assert.equal(throttled.generation, fresh.generation, 'both slots throttled: fresh itself back');
+    assert.equal(deferreds.length, 3, 'the swept slot does not bypass the throttle');
   });
 });
 

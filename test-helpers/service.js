@@ -175,6 +175,7 @@ const makeRawService = (fetchPlayer, extra = {}) =>
     cache: makeCache(60_000),
     session: makeSession(),
     retryDelaysMs: [0, 0], // no real backoff in tests
+    foregroundRefreshWaitMs: testConfig.upstreamTimeoutMs,
     refusalCooldownMs: 0,
     failureCacheMs: testConfig.failureCacheMs,
     longFailureCacheMs: testConfig.longFailureCacheMs,
