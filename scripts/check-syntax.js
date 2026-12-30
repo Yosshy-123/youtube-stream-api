@@ -1,110 +1,169 @@
 'use strict';
-// Syntax-check every .js file in a tree, including ones no
-// test loads. Usage: node scripts/check-syntax.js [root]
+// Syntax-check every .js file in a tree, including ones no test loads.
 //
-// The walk refuses node_modules, .gitmodules, any symlink,
-// .mjs/.cjs/.node files, and any package.json other than the
-// root one: this tree carries none of them by policy, and
-// each could smuggle code past the checks or change how a
-// .js file is interpreted. Names are judged without regard
-// to letter case, because a case-insensitive filesystem (the
-// Windows legs) and Node's own require resolve those spellings
-// as the same files; .js files are collected in any case for
-// the same reason. The root .git is
-// not entered; a deeper .git is ordinary content. A tree with
-// nothing to check is an error, not a pass: it means the root
-// is not the tree this checker was pointed at.
+// Only the placements this tree carries are admitted:
+// .js at the root or under src/, scripts/, test/ or
+// test-helpers/, with Node test-discovery names
+// (test.js, test-*.js, *.test.js, *-test.js, *_test.js,
+// or any .js under a test directory segment) only
+// directly under test/ as *.test.js whose stem does not
+// start with a dot (discovery skips a dot-leading name,
+// so such a test would never run); .md at the root or
+// under docs/; .yml under .github/; and at the root only
+// package.json (parsed here), LICENSE, .gitignore and
+// .gitattributes, in that exact spelling. Anything else could smuggle
+// code or configuration past the checks or sit where no
+// guard reads it; a nested .gitignore could hide files
+// from git. node_modules and .gitmodules (any letter
+// case), symlinks, and non-regular files are refused.
+// The root .git is git's own -- directory, worktree file
+// or symlink -- and is neither entered nor judged.
 //
-// YAML under .github/ is not checked here: GitHub parses it
-// itself, and an unparseable workflow simply never reports
-// the required checks, so a local approximation of the YAML
-// grammar would only duplicate that verdict worse.
+// Two names in one directory
+// whose lowercased NFC forms match collide on a
+// case-insensitive filesystem and are refused. Windows
+// reserved device names (CON, PRN, AUX, NUL, COM1-9,
+// LPT1-9, COM¹-³, LPT¹-³, CONIN$, CONOUT$, any
+// extension, any letter case), names with characters
+// Windows forbids
+// (<>:"\|?*, C0 controls,
+// DEL), and names ending in a dot or space, which
+// Windows strips, cannot be checked out as written on
+// the Windows legs and are refused too.
+//
+// YAML is not parsed here (GitHub parses it; an
+// unparseable workflow reports no required checks), and
+// module loading is not judged by scanning require/import
+// spellings -- that would be a partial parser. The tests
+// load the modules for real instead.
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-// Shared helpers live in check-version-bump.js (see there).
 const { sanitizeForLog } = require('./check-version-bump');
+
+// The one admitted test-file form, on the repository-
+// relative path; exported for the guard tests.
+const TEST_FILE_RE = /^test\/(?!\.)[^/]+\.test\.js$/;
+
+const WINDOWS_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)$/;
+
+function readTextFile(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    throw new Error(`cannot read file ${file}: ${err.message}`);
+  }
+}
 
 function scanTree(root) {
   const jsFiles = [];
-  const visit = (dir, isRoot) => {
+  const visit = (dir, segments) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (err) {
       throw new Error(`cannot read directory ${dir}: ${err.message}`);
     }
+    const seen = new Map();
     for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      const shown = path.relative(root, full).split(path.sep).join('/');
-      if (entry.isSymbolicLink()) {
+      if (segments.length === 0 && entry.name === '.git') continue;
+      const shown = [...segments, entry.name].join('/');
+      const collisionKey = entry.name.toLowerCase().normalize('NFC');
+      if (seen.has(collisionKey)) {
         throw new Error(
-          `${shown} is a symlink; this tree carries no symlinks, so nothing it names can bypass the checks`
+          `${shown} collides with ${seen.get(collisionKey)} on a case-insensitive filesystem`
         );
       }
-      const lowerName = entry.name.toLowerCase();
-      if (lowerName === 'node_modules') {
-        throw new Error(
-          `${shown} is present; this tree has no dependencies, and node_modules content is never syntax-checked`
-        );
-      }
-      if (lowerName === '.gitmodules') {
-        throw new Error(
-          `${shown} is present; this tree has no submodules, whose content would bypass the checks`
-        );
-      }
-      if (entry.isFile() && /\.(mjs|cjs|node)$/i.test(entry.name)) {
-        throw new Error(
-          `${shown} is present; only .js files are syntax-checked, so this extension would bypass the checks`
-        );
-      }
+      seen.set(collisionKey, entry.name);
+      const stem = entry.name.split('.')[0].replace(/ +$/, '').toUpperCase();
       if (
-        entry.isFile() &&
-        lowerName === 'package.json' &&
-        !(isRoot && entry.name === 'package.json')
+        WINDOWS_RESERVED_RE.test(stem) ||
+        /[. ]$/.test(entry.name) ||
+        /[<>:"\\|?*\u0000-\u001f\u007f]/.test(entry.name)
       ) {
         throw new Error(
-          `${shown} is present; a package.json other than the root one could change how the .js files under it are interpreted`
+          `${shown} is a Windows reserved name, carries a character Windows forbids, or ends in a dot or space, so it cannot be checked out as written on Windows`
         );
       }
+      if (entry.isSymbolicLink()) {
+        throw new Error(`${shown} is a symlink; this tree carries no symlinks`);
+      }
+      const lowerName = entry.name.toLowerCase();
+      if (lowerName === 'node_modules' || lowerName === '.gitmodules') {
+        throw new Error(
+          `${shown} is present; this tree has no dependencies or submodules, whose content would bypass the checks`
+        );
+      }
+      const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (isRoot && entry.name === '.git') continue;
-        visit(full, false);
-      } else if (entry.isFile() && lowerName.endsWith('.js')) {
+        visit(full, [...segments, entry.name]);
+        continue;
+      }
+      if (!entry.isFile()) {
+        throw new Error(
+          `${shown} is not a regular file; this tree carries only regular files and directories`
+        );
+      }
+      const atRoot = segments.length === 0;
+      const codeDir =
+        atRoot || ['src', 'scripts', 'test', 'test-helpers'].includes(segments[0]);
+      const admitted =
+        (entry.name.endsWith('.md') && (atRoot || segments[0] === 'docs')) ||
+        (entry.name.endsWith('.yml') && segments[0] === '.github') ||
+        (atRoot &&
+          ['LICENSE', '.gitignore', '.gitattributes'].includes(entry.name));
+      if (entry.name.endsWith('.js') && codeDir) {
+        const discovery =
+          entry.name === 'test.js' ||
+          entry.name.startsWith('test-') ||
+          entry.name.endsWith('.test.js') ||
+          entry.name.endsWith('-test.js') ||
+          entry.name.endsWith('_test.js') ||
+          segments.includes('test');
+        if (discovery && !TEST_FILE_RE.test(shown)) {
+          throw new Error(
+            `${shown} is a Node test-discovery name outside test/*.test.js; test files live only directly under test/ as *.test.js whose stem does not start with a dot`
+          );
+        }
         jsFiles.push(full);
+      } else if (atRoot && entry.name === 'package.json') {
+        const text = readTextFile(full);
+        try {
+          JSON.parse(text);
+        } catch (err) {
+          throw new Error(`${shown} is not valid JSON: ${err.message}`);
+        }
+      } else if (!admitted) {
+        throw new Error(
+          `${shown} is present; this tree carries .js at the root or under src/, scripts/, test/ and test-helpers/ (test-discovery names only as test/*.test.js), .md at the root or under docs/, .yml under .github/, and, apart from those, only package.json, LICENSE, .gitignore and .gitattributes at the root, so this file would bypass the checks`
+        );
       }
     }
   };
-  visit(root, true);
+  visit(root, []);
+  // Sorted, so the check order does not depend on the
+  // order the filesystem lists a directory in.
   return jsFiles.sort();
 }
 
 // vm.compileFunction parses without executing, as a function
-// body: that is the shape Node loads a CommonJS .js file in,
-// so a top-level return parses and import/export declarations
-// or top-level await fail exactly as they would at load. It
-// resolves nothing and runs nothing. First failure in the
-// given order is thrown; the error keeps the position block
-// (file:line, source line, caret) that Node puts at the head
-// of the stack, since err.message alone carries no position.
+// body with the CommonJS wrapper's parameters: the shape
+// Node loads a CommonJS .js file in, so a top-level return
+// parses and import/export declarations, top-level await
+// and a lexical redeclaration of a wrapper name fail, as
+// they would at load. First failure in the given order is
+// thrown with the compiler's own report (position block
+// included for a SyntaxError).
 function checkFiles(files) {
   for (const file of files) {
-    let code;
+    const code = readTextFile(file);
     try {
-      code = fs.readFileSync(file, 'utf8');
+      vm.compileFunction(
+        code,
+        ['exports', 'require', 'module', '__filename', '__dirname'],
+        { filename: file });
     } catch (err) {
-      throw new Error(`cannot read file ${file}: ${err.message}`);
-    }
-    try {
-      vm.compileFunction(code, [], { filename: file });
-    } catch (err) {
-      const head = [];
-      for (const line of String(err.stack || '').split('\n')) {
-        if (/^ {4}at /.test(line)) break;
-        head.push(line);
-      }
-      const detail = head.join('\n').trim() || err.message;
-      throw new Error(`syntax check failed: ${file}\n${detail}`);
+      throw new Error(`syntax check failed: ${file}\n${err.stack}`);
     }
   }
 }
@@ -124,12 +183,9 @@ if (require.main === module) {
     checkFiles(jsFiles);
     console.log(`${jsFiles.length} JavaScript files OK`);
   } catch (err) {
-    // One readable reason, never a stack trace. Diagnostics
-    // are multi-line (file:line, source, caret) and flattening
-    // them would lose the position, so each line is sanitized
-    // on its own and indented: unverified text (a file name, a
-    // source line) never starts a log line, so it cannot start
-    // a workflow command either.
+    // The diagnostic (a syntax error's compiler report,
+    // stack included) with each line sanitized and
+    // indented.
     for (const line of String(err.message).split('\n')) {
       console.error(line === '' ? '' : `  ${sanitizeForLog(line)}`);
     }
@@ -137,6 +193,4 @@ if (require.main === module) {
   }
 }
 
-// Exported for the unit tests; the command above is the
-// production entry.
-module.exports = { scanTree, checkFiles };
+module.exports = { scanTree, checkFiles, TEST_FILE_RE };

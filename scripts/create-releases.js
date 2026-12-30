@@ -1,36 +1,67 @@
 'use strict';
 // Create a GitHub Release for every version main has carried
-// that lacks one, oldest first. Operation/recovery:
+// that lacks one, in first-appearance order. Operation/recovery:
 // docs/development.md.
 //
 // Invariants: the scan covers package.json's whole
-// first-parent history; a shallow clone stops the run rather
-// than reading truncated history as absent versions. A missed
-// run's releases, intermediates included, are created by the
-// next. A version's target is the first commit carrying it.
-// Only the highest stable version may be "Latest". A historical
-// commit with no usable version is skipped with a warning and
-// must not block later versions; at HEAD it fails the run.
+// first-parent history (a shallow clone stops the run), a
+// version's target is the first commit carrying it, and only
+// the highest stable version may be "Latest". A historical
+// commit with no usable version is warned about and skipped;
+// at HEAD it fails the run.
 //
-// Only a run whose HEAD is main's tip when verified — after
-// the history scan, before anything is created — may set
-// Latest: a stale run would otherwise demote the newer
+// HEAD is verified against main's tip only when a stable
+// version exists — after the history scan, before anything
+// is created — and only a run whose HEAD is that tip may
+// set Latest: a stale run would otherwise demote the newer
 // release. It still creates missing releases with
-// --latest=false. Failing to verify HEAD stops the run before
-// anything is created.
+// --latest=false. Failing to verify HEAD then stops the
+// run before anything is created. A prerelease-only
+// history verifies nothing: no version there can become
+// Latest, so there is no demotion to guard against.
+//
+// There is no cap on the total scan: the commits touching
+// package.json, the versions found, the releases and tags
+// listed, and the releases created are all unbounded here.
+// Each subprocess is bounded on its own (timeout and output
+// cap, below), and the caller's job timeout bounds the run
+// as a whole; a run stopped that way leaves the releases it
+// already created in place, and a re-run re-scans and
+// creates only what is still missing. A count cap would
+// wedge a legitimate backfill instead of bounding a
+// resource the per-subprocess bounds do not already bound.
 //
 // State wedges stop the scan instead of guessing: draft naming
 // the tag, prerelease-flag disagreement, tag without release,
-// or failing to read Latest back when repair may apply. Fix
-// manually and re-run. Operational failures stop the run too.
+// duplicate releases for one tag, or a published release
+// naming no tag or another unreadable release-listing
+// entry. Fix manually and re-run. Operational failures
+// stop the run too, including failing to read Latest back
+// when repair may apply; that read follows creation, so
+// missing releases may already have been created.
+//
+// The repository is named by GITHUB_REPOSITORY alone,
+// required and validated before anything runs: gh operates
+// on it via GH_REPO, and tags are read from its explicit
+// https://github.com/<owner>/<repo>.git URL, never from a
+// configured remote, so the two cannot disagree. That
+// ls-remote runs with GIT_DIR at the null device and the
+// https protocol only, so the checkout's local git
+// configuration — url.*.insteadOf rewriting the destination,
+// a credential helper or ssh/proxy command to execute — is
+// not read by the one subprocess carrying the token, and no
+// rewrite to another transport is honoured. Local git (the
+// history scan) still reads local configuration; it carries
+// no token, system/global configuration is disabled for it,
+// and its log call disables signature verification, the
+// config-driven command that call could otherwise run.
 //
 // Subprocesses get an allowlisted environment plus explicit
 // overrides, never the whole ambient one: GIT_*/GH_* variables
 // could otherwise redirect git/gh or inject configuration.
-// gh's token and GH_REPO are explicit; git never receives a
-// token variable — ls-remote authenticates via a sole
-// GIT_CONFIG_* extraheader, keeping the token out of argv.
-// System/global git config is disabled.
+// gh's token override is explicit when present; git never
+// receives a token variable — ls-remote authenticates via a
+// sole GIT_CONFIG_* extraheader, keeping the token out of argv.
 //
 // The runner is injectable for unit tests: it resolves to
 // { code, stdout, stderr }, never rejecting on non-zero exit.
@@ -42,27 +73,22 @@
 // shape this script cannot read stops the run rather than
 // reading as absence. Output that only enumerates candidates
 // — tag lines, history commit lines, the current Latest tag
-// — is read leniently: a malformed line creates no false
-// presence, and the step that would act on it (release
-// creation, git show, the Latest edit) fails or warns on its
-// own. Historical package.json contents are likewise lenient
+// — is read leniently: a tag line naming a missing version
+// wedges before any creation, a malformed history line
+// warns and skips at git show, and a Latest tag read as
+// anything else triggers the corrective edit.
+// Historical package.json contents are likewise lenient
 // (warned and skipped); HEAD's is strict, per above.
-const { execFile } = require('node:child_process');
-const os = require('node:os');
-// Shared helpers from the version-bump checker (see there).
+const { spawn } = require('node:child_process');
 const { parseSemver, compareSemver, sanitizeForLog } = require('./check-version-bump');
-
-// Bounds each subprocess as a whole, so a hung call fails the
-// run instead of eating the job timeout. Design choices.
-const SUBPROCESS_TIMEOUT_MS = 60_000;
-const SUBPROCESS_MAX_BUFFER = 16 * 1_024 * 1_024;
-const SHA_RE = /^[0-9a-f]{40}$/;
 
 // Only what a child needs to start; everything else reaches a
 // subprocess only as an explicit override. Windows startup keys
 // and the locale gh/git messages are read in are included.
-// Exported: the test helper's childEnv takes this same list
-// instead of keeping a second copy.
+// Exported for the tests that judge the builder against
+// this list; childEnv below is exported for the test helper
+// and the server test, which build their child environments
+// with the same builder instead of keeping a second copy.
 const CHILD_ENV_KEYS = [
   'PATH',
   'HOME',
@@ -71,72 +97,244 @@ const CHILD_ENV_KEYS = [
   'TMP',
   'SystemRoot',
   'windir',
+  'SystemDrive',
+  'PATHEXT',
+  'ComSpec',
+  'USERPROFILE',
+  'APPDATA',
   'LANG',
   'LC_ALL',
 ];
 
-function defaultRun(
-  command,
-  args,
-  envOverrides = {},
-  { timeoutMs = SUBPROCESS_TIMEOUT_MS, maxBuffer = SUBPROCESS_MAX_BUFFER } = {}
-) {
+function childEnv(overrides = {}) {
   const env = {};
   for (const key of CHILD_ENV_KEYS) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
-  for (const [key, value] of Object.entries(envOverrides)) env[key] = value;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+// The timeout and buffer bounds each subprocess as a whole,
+// so a hung call fails the run instead of eating the job
+// timeout. Design choices.
+function defaultRun(
+  command,
+  args,
+  envOverrides = {},
+  { timeoutMs = 60_000, maxBuffer = 16 * 1_024 * 1_024 } = {}
+) {
+  const env = childEnv(envOverrides);
   return new Promise((resolve) => {
-    execFile(command, args, { maxBuffer, timeout: timeoutMs, env }, (err, stdout, stderr) => {
-      // Overflow is told apart from timeout first: the fixes
-      // differ.
-      const overflowed = err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-      const timedOut = !overflowed && err && err.killed && err.signal;
-      // The overflow/timeout verdict is appended, never
-      // replaced by whatever the child wrote to stderr: the
-      // two failures need different fixes, and the child's own
-      // words do not say which one happened.
+    // The timeout is this function's own timer: a child
+    // killed by something else (the OOM killer's SIGKILL,
+    // say) also dies by signal, and calling that a timeout
+    // would send the fix to the wrong place. Only the timer
+    // firing names a timeout.
+    // The timer must bound the promise, not merely signal
+    // the child: a child that traps SIGTERM, or a grandchild
+    // holding the output pipes open after the child dies,
+    // would otherwise keep the close event (which waits for
+    // the pipes) from ever firing. So the child runs in its
+    // own process group where the platform has them -- spawn,
+    // not execFile, whose options carry no detached and
+    // would leave the child in this process's group, beyond
+    // the group signal's reach -- the timeout signals the
+    // whole group, and a short grace later it SIGKILLs the
+    // group and destroys the pipes: the close event then
+    // fires even if a grandchild that escaped the group
+    // still holds the pipes' far ends.
+    let timedOut = false;
+    let overflowed = false;
+    let spawnError = null;
+    let graceTimer = null;
+    let pendingSignal = null;
+    const killGroup = (signal) => {
+      if (process.platform !== 'win32' && child.pid) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // The group is already gone; fall through to the
+          // direct child, which may still be there.
+        }
+      }
+      child.kill(signal);
+    };
+    const child = spawn(command, args, {
+      env,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    // One stop procedure for timeout, overflow and a
+    // signal to this process alike: the signal, a short
+    // grace (a design choice), then SIGKILL and pipe
+    // destruction, so none can hang on a trapping child
+    // or a pipe-holding grandchild. The child runs in
+    // its own group, so a Ctrl+C or a job cancellation
+    // aimed at this process would otherwise leave it
+    // orphaned and still creating releases; forwarding
+    // the signal and dying by it once the group is down
+    // keeps the stop whole.
+    const stop = (signal = 'SIGTERM') => {
+      killGroup(signal);
+      if (graceTimer) return;
+      graceTimer = setTimeout(() => {
+        killGroup('SIGKILL');
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1_000);
+    };
+    // Output is collected up to the byte limit per stream;
+    // past it the group is signalled and the rest drained
+    // and discarded, so a verbose child cannot grow memory
+    // without bound while it is being stopped.
+    const collect = (stream) => {
+      const chunks = [];
+      let bytes = 0;
+      stream.on('data', (chunk) => {
+        if (bytes < maxBuffer) {
+          chunks.push(chunk.subarray(0, maxBuffer - bytes));
+        }
+        bytes += chunk.length;
+        if (bytes > maxBuffer && !overflowed) {
+          overflowed = true;
+          stop();
+        }
+      });
+      return () => Buffer.concat(chunks).toString('utf8');
+    };
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    child.on('error', (err) => {
+      spawnError = err;
+    });
+    const forwardSignal = (signal) => {
+      if (pendingSignal) return;
+      pendingSignal = signal;
+      stop(signal);
+    };
+    process.on('SIGINT', forwardSignal);
+    process.on('SIGTERM', forwardSignal);
+    child.on('close', (closeCode, signal) => {
+      process.removeListener('SIGINT', forwardSignal);
+      process.removeListener('SIGTERM', forwardSignal);
+      if (pendingSignal) {
+        // The group is down; die by the same signal
+        // instead of resolving into the next release.
+        process.kill(process.pid, pendingSignal);
+        return;
+      }
+      clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      // Overflow is told apart from timeout first: the
+      // fixes differ. The overflow/timeout verdict is
+      // appended, never replaced by whatever the child
+      // wrote to stderr: the two failures need different
+      // fixes, and the child's own words do not say
+      // which one happened.
       const verdict = overflowed
         ? `${command} output exceeded the ${maxBuffer}-byte limit`
         : timedOut
           ? `${command} timed out after ${timeoutMs}ms`
           : '';
+      const errText = stderr();
+      // A failed spawn, a signal death and a non-zero exit
+      // with nothing on stderr still name themselves, as
+      // the runner's caller tails this text in its error.
+      const fallback = spawnError
+        ? spawnError.message
+        : closeCode || signal
+          ? `Command failed: ${command} ${args.join(' ')}\n`
+          : '';
+      const code = typeof closeCode === 'number' && closeCode >= 0 ? closeCode : 1;
       resolve({
-        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-        stdout: stdout || '',
+        code: (overflowed || timedOut) && code === 0 ? 1 : code,
+        stdout: stdout(),
         stderr: verdict
-          ? stderr
-            ? `${stderr}\n${verdict}`
+          ? errText
+            ? `${errText}\n${verdict}`
             : verdict
-          : stderr || (err ? err.message : ''),
+          : errText || fallback,
       });
     });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeoutMs);
   });
 }
 
+// GITHUB_REPOSITORY is the one repository identity, for
+// gh and for the tag check alike. It is required, and its
+// shape is validated before it is interpolated into the
+// tag check's URL: exactly an owner and a repository name
+// of the characters GitHub names use, neither of them a
+// dot segment. Anything else stops the run before any
+// subprocess starts.
+function repositoryFromEnv(env) {
+  const repository = env.GITHUB_REPOSITORY;
+  if (
+    typeof repository !== 'string' ||
+    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+    repository.split('/').some((segment) => segment === '.' || segment === '..')
+  ) {
+    throw new Error('GITHUB_REPOSITORY must be set to <owner>/<repo>');
+  }
+  return repository;
+}
+
 // Nothing else gh-shaped is passed, so ambient GH_HOST /
-// GH_CONFIG_DIR cannot redirect it.
-function ghEnv(env) {
-  const overrides = {};
+// GH_CONFIG_DIR cannot redirect it. GH_HOST is pinned to
+// github.com, the host the tag check names, so a default
+// host in gh's own config under HOME cannot split the
+// two; that config otherwise still applies, with GH_TOKEN
+// explicit when present and GH_REPO naming the validated
+// repository.
+function ghEnvOverrides(env) {
+  const overrides = { GH_REPO: env.GITHUB_REPOSITORY, GH_HOST: 'github.com' };
   if (env.GH_TOKEN) overrides.GH_TOKEN = env.GH_TOKEN;
-  if (env.GITHUB_REPOSITORY) overrides.GH_REPO = env.GITHUB_REPOSITORY;
   return overrides;
 }
 
-// The extraheader is the sole GIT_CONFIG_* entry; an ambient
-// set is never appended to.
-function gitEnv(env, authenticate = false) {
-  const overrides = {
+// The null device is spelled /dev/null on every platform:
+// Git for Windows rejects the Windows spelling Node's
+// os.devNull gives (\\.\nul) as a config path, and accepts
+// this one, as POSIX git does.
+function gitEnvOverrides() {
+  return {
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  };
+}
+
+// The tag check is the one subprocess carrying the token,
+// and the one whose destination must be the validated
+// repository: GIT_DIR at the null device keeps it out of
+// the checkout, so no local git configuration is read for
+// it, and the https protocol is the only transport.
+function remoteGitEnvOverrides(env) {
+  const overrides = {
+    ...gitEnvOverrides(),
+    GIT_DIR: '/dev/null',
+    GIT_ALLOW_PROTOCOL: 'https',
   };
   const token = env.GH_TOKEN;
-  if (!authenticate || !token) return overrides;
+  if (!token) return overrides;
   overrides.GIT_CONFIG_COUNT = '1';
   overrides.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader';
   overrides.GIT_CONFIG_VALUE_0 =
     `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
   return overrides;
+}
+
+function mustSucceed(result, message) {
+  if (result.code === 0) return;
+  const detail = result.stderr.trim();
+  throw new Error(detail ? `${message}: ${detail}` : message);
 }
 
 // One paginated listing, not one lookup per version. A failed
@@ -154,42 +352,33 @@ async function fetchExistingReleases(run, env) {
       '--jq',
       '.[] | {tagName: .tag_name, isDraft: .draft, isPrerelease: .prerelease}',
     ],
-    ghEnv(env)
+    ghEnvOverrides(env)
   );
-  if (list.code !== 0) {
-    throw new Error(`could not list releases: ${list.stderr.trim()}`);
-  }
+  mustSucceed(list, 'could not list releases');
   const releases = new Map();
   for (const line of list.stdout.split('\n')) {
     if (line.trim() === '') continue;
-    let entry;
+    let entry = null;
     try {
       entry = JSON.parse(line);
     } catch {
-      throw new Error(`could not list releases: unexpected entry ${line}`);
     }
     // The jq projection above states these types; anything
     // else is a listing this script cannot read as absence,
     // presence, draft or prerelease, so it stops the run.
     if (
       !entry ||
-      typeof entry !== 'object' ||
-      Array.isArray(entry) ||
       (entry.tagName !== null && typeof entry.tagName !== 'string') ||
       typeof entry.isDraft !== 'boolean' ||
-      typeof entry.isPrerelease !== 'boolean'
+      typeof entry.isPrerelease !== 'boolean' ||
+      ((entry.tagName === null || entry.tagName === '') && !entry.isDraft)
     ) {
       throw new Error(`could not list releases: unexpected entry ${line}`);
     }
-    // A draft naming no tag cannot wedge a version; a
-    // published release naming none is a listing whose
-    // identity cannot be read, so it stops like any other
-    // unreadable entry rather than passing as absence once
-    // and wedging as a duplicate twice.
-    if (entry.tagName === null || entry.tagName === '') {
-      if (entry.isDraft) continue;
-      throw new Error(`could not list releases: unexpected entry ${line}`);
-    }
+    // A draft naming no tag cannot wedge a version and is
+    // skipped; a published release naming none was refused
+    // by the shape check above.
+    if (entry.tagName === null || entry.tagName === '') continue;
     if (releases.has(entry.tagName)) {
       throw new Error(`duplicate release for tag ${entry.tagName}`);
     }
@@ -201,21 +390,30 @@ async function fetchExistingReleases(run, env) {
   return releases;
 }
 
-// Fetched lazily on the first missing release, so a run
-// creating nothing cannot fail on it. Peeled annotated-tag
-// lines ("^{}") collapse into their tag.
-async function fetchExistingTags(run, env) {
-  const lsRemote = await run('git', ['ls-remote', '--tags', 'origin'], gitEnv(env, true));
-  if (lsRemote.code !== 0) {
-    throw new Error(`could not list tags: ${lsRemote.stderr.trim()}`);
-  }
-  const tags = new Set();
+// Fetched before creating, on every run: an existing
+// release whose tag is missing or points elsewhere is a
+// wedged state, not a success, and a stray tag wedges
+// before any creation. An annotated tag also lists a
+// peeled line naming "<tag>^{}"; the peel names the
+// commit the tag resolves to, so it wins over the tag
+// object's own line.
+async function fetchExistingTags(run, env, repository) {
+  const lsRemote = await run(
+    'git',
+    ['ls-remote', '--tags', `https://github.com/${repository}.git`],
+    remoteGitEnvOverrides(env)
+  );
+  mustSucceed(lsRemote, 'could not list tags');
+  const tags = new Map();
   for (const line of lsRemote.stdout.split('\n')) {
-    if (line === '') continue;
-    const ref = line.split('\t')[1] || '';
-    let tag = ref.startsWith('refs/tags/') ? ref.slice('refs/tags/'.length) : '';
-    if (tag.endsWith('^{}')) tag = tag.slice(0, -3);
-    if (tag !== '') tags.add(tag);
+    const [sha, ref] = line.split('\t');
+    if (!ref || !ref.startsWith('refs/tags/')) continue;
+    const name = ref.slice('refs/tags/'.length);
+    if (name.endsWith('^{}')) {
+      tags.set(name.slice(0, -3), sha);
+    } else if (!tags.has(name)) {
+      tags.set(name, sha);
+    }
   }
   return tags;
 }
@@ -228,21 +426,10 @@ function versionFromPackageJson(text) {
   }
 }
 
-// Distinct valid versions in first-appearance order.
-// Unusable historical entries are warned and skipped; HEAD
-// throws (see header).
-async function collectVersions(run, warn, env = {}) {
-  // Refuse a shallow clone rather than scan partial history.
-  const shallow = await run(
-    'git',
-    ['rev-parse', '--is-shallow-repository'],
-    gitEnv(env)
-  );
-  if (shallow.code !== 0) {
-    throw new Error(
-      `could not check whether the repository is shallow: ${shallow.stderr.trim()}`
-    );
-  }
+async function collectVersions(run, warn) {
+  const gitEnv = gitEnvOverrides();
+  const shallow = await run('git', ['rev-parse', '--is-shallow-repository'], gitEnv);
+  mustSucceed(shallow, 'could not check whether the repository is shallow');
   if (shallow.stdout.trim() !== 'false') {
     throw new Error(
       shallow.stdout.trim() === 'true'
@@ -252,21 +439,21 @@ async function collectVersions(run, warn, env = {}) {
   }
   const log = await run(
     'git',
-    ['log', '--first-parent', '--reverse', '--format=%H', '--', 'package.json'],
-    gitEnv(env)
+    ['log', '--first-parent', '--no-show-signature', '--reverse', '--format=%H', '--', ':(top)package.json'],
+    gitEnv
   );
-  if (log.code !== 0) throw new Error(`git log failed: ${log.stderr.trim()}`);
+  mustSucceed(log, 'git log failed');
   const commits = log.stdout.split('\n').filter(Boolean);
   // HEAD's own package.json decides validity: the last commit
   // touching it is not HEAD if the file was later deleted or
   // renamed. Any git show failure is the same invalid-version
   // throw, cause undistinguished.
-  const headCommit = commits[commits.length - 1];
-  const headShow = await run('git', ['show', 'HEAD:package.json'], gitEnv(env));
+  const lastPackageCommit = commits[commits.length - 1];
+  const headShow = await run('git', ['show', 'HEAD:package.json'], gitEnv);
   const headVersion =
     headShow.code === 0 ? versionFromPackageJson(headShow.stdout) : null;
   if (!parseSemver(headVersion)) {
-    throw new Error(`package.json version at HEAD is not valid semver: ${headVersion}`);
+    throw new Error('package.json version at HEAD is not valid semver.');
   }
   const versions = [];
   const seen = new Set();
@@ -276,9 +463,9 @@ async function collectVersions(run, warn, env = {}) {
   // runner and a second output grammar to judge.
   for (const commit of commits) {
     const show =
-      commit === headCommit
+      commit === lastPackageCommit
         ? headShow
-        : await run('git', ['show', `${commit}:package.json`], gitEnv(env));
+        : await run('git', ['show', `${commit}:package.json`], gitEnv);
     const version = show.code === 0 ? versionFromPackageJson(show.stdout) : null;
     const parsed = parseSemver(version);
     if (!parsed) {
@@ -292,11 +479,10 @@ async function collectVersions(run, warn, env = {}) {
   return versions;
 }
 
-// A run that cannot verify freshness must not guess.
 async function readSha(run, command, args, envOverrides, description) {
   const result = await run(command, args, envOverrides);
   const sha = result.stdout.trim();
-  if (result.code !== 0 || !SHA_RE.test(sha)) {
+  if (result.code !== 0 || !/^[0-9a-f]{40}$/.test(sha)) {
     throw new Error(
       `could not check ${description}: ${
         result.code !== 0 ? result.stderr.trim() : `unexpected ${command} output`
@@ -306,20 +492,19 @@ async function readSha(run, command, args, envOverrides, description) {
   return sha;
 }
 
-// A mismatch is a stale run: warned, allowed to create.
 async function verifyHeadIsMainTip(run, env, warn) {
   const headSha = await readSha(
     run,
     'git',
     ['rev-parse', 'HEAD'],
-    gitEnv(env),
+    gitEnvOverrides(),
     'HEAD against the tip of main'
   );
   const mainSha = await readSha(
     run,
     'gh',
     ['api', 'repos/:owner/:repo/git/ref/heads/main', '--jq', '.object.sha'],
-    ghEnv(env),
+    ghEnvOverrides(env),
     'the tip of main'
   );
   if (headSha === mainSha) return true;
@@ -333,59 +518,74 @@ async function verifyHeadIsMainTip(run, env, warn) {
 async function createReleases({
   run = defaultRun,
   env = process.env,
-  // Defaults sanitize unverified strings for the log.
   log = (message) => console.log(sanitizeForLog(message)),
   warn = (message) => console.error(sanitizeForLog(message)),
 } = {}) {
-  const versions = await collectVersions(run, warn, env);
-  // Computed once so creation and repair agree.
-  const stable = versions.filter((v) => !v.prerelease);
-  const highestStable = stable.reduce(
+  const repository = repositoryFromEnv(env);
+  const versions = await collectVersions(run, warn);
+  const highestStable = versions.filter((v) => !v.prerelease).reduce(
     (a, b) => (a === null || compareSemver(b.parsed, a.parsed) > 0 ? b : a),
     null
   );
-  // Verified before creating, only if a stable version exists.
   const latestAllowed = highestStable
     ? await verifyHeadIsMainTip(run, env, warn)
     : false;
   const existingReleases = await fetchExistingReleases(run, env);
-  let existingTags = null;
+  // Every wedge the listing and the tag list can show is
+  // checked before anything is created: a draft or a
+  // prerelease-flag disagreement on a later version, or a
+  // stray tag naming a later missing version, must stop
+  // the run with nothing created, not after the earlier
+  // missing releases have already gone out.
+  for (const entry of versions) {
+    const tag = `v${entry.version}`;
+    const existing = existingReleases.get(tag);
+    if (!existing) continue;
+    if (existing.isDraft) {
+      throw new Error(`release ${tag} exists as a draft; publish or delete it manually`);
+    }
+    if (existing.isPrerelease !== entry.prerelease) {
+      throw new Error(
+        `release ${tag} exists with isPrerelease=${existing.isPrerelease}, ` +
+          `expected ${entry.prerelease}; fix or delete it manually`
+      );
+    }
+  }
+  const existingTags = await fetchExistingTags(run, env, repository);
+  for (const entry of versions) {
+    const tag = `v${entry.version}`;
+    const target = existingTags.get(tag);
+    if (!existingReleases.has(tag)) {
+      if (target !== undefined) {
+        throw new Error(`tag ${tag} already exists without a release; refusing to reuse it`);
+      }
+    } else if (target === undefined) {
+      throw new Error(`release ${tag} exists but its tag is missing; restore it manually`);
+    } else if (target !== entry.commit) {
+      throw new Error(
+        `tag ${tag} points at ${target}, not the first commit stating ` +
+          `${entry.version} (${entry.commit}); fix or delete it manually`
+      );
+    }
+  }
   let previous = null;
-  let createdLatest = false;
   for (const entry of versions) {
     const { version, commit, prerelease } = entry;
     const tag = `v${version}`;
-    const existing = existingReleases.get(tag);
-    if (existing) {
-      if (existing.isDraft) {
-        throw new Error(`release ${tag} exists as a draft; publish or delete it manually`);
-      }
-      // targetCommitish is not verified: its spelling (branch
-      // vs commit) depends on how the release was created, so
-      // comparing would wedge on spelling, not substance.
-      if (existing.isPrerelease !== prerelease) {
-        throw new Error(
-          `release ${tag} exists with isPrerelease=${existing.isPrerelease}, ` +
-            `expected ${prerelease}; fix or delete it manually`
-        );
-      }
+    if (existingReleases.has(tag)) {
+      // Draft, prerelease-flag and tag-target wedges were
+      // checked for every version before the loop.
       log(`release ${tag} already exists`);
     } else {
-      if (existingTags === null) existingTags = await fetchExistingTags(run, env);
-      if (existingTags.has(tag)) {
-        throw new Error(`tag ${tag} already exists without a release; refusing to reuse it`);
-      }
-      const notesArgs = [];
       // Generated notes only from a strictly lower immediate
       // predecessor. Otherwise GitHub's own starting point can
       // be a later tag covering changes this release lacks, so
       // explicit notes are used. Judged against the immediate
       // predecessor alone.
-      if (previous && compareSemver(previous.parsed, entry.parsed) < 0) {
-        notesArgs.push('--generate-notes', '--notes-start-tag', `v${previous.version}`);
-      } else {
-        notesArgs.push('--notes', `Release ${tag}.`);
-      }
+      const notesArgs =
+        previous && compareSemver(previous.parsed, entry.parsed) < 0
+          ? ['--generate-notes', '--notes-start-tag', `v${previous.version}`]
+          : ['--notes', `Release ${tag}.`];
       const markLatest = latestAllowed && version === highestStable.version;
       const args = [
         'release',
@@ -397,40 +597,36 @@ async function createReleases({
         tag,
         markLatest ? '--latest' : '--latest=false',
         ...notesArgs,
+        ...(prerelease ? ['--prerelease'] : []),
       ];
-      if (prerelease) args.push('--prerelease');
-      const created = await run('gh', args, ghEnv(env));
-      if (created.code !== 0) {
-        throw new Error(`could not create release ${tag}: ${created.stderr.trim()}`);
-      }
+      const created = await run('gh', args, ghEnvOverrides(env));
+      mustSucceed(created, `could not create release ${tag}`);
       log(`created release ${tag}`);
-      if (markLatest) createdLatest = true;
     }
     previous = entry;
   }
   // Repair Latest only for a pre-existing highest-stable
-  // release; one created above already carries it. A stale run
+  // release; one created above already carries it, and
+  // one whose creation failed threw above, so the
+  // pre-existing check is that distinction. A stale run
   // skips both.
-  if (highestStable && latestAllowed && !createdLatest) {
+  if (
+    latestAllowed &&
+    existingReleases.has(`v${highestStable.version}`)
+  ) {
     const latest = await run(
       'gh',
       ['api', 'repos/:owner/:repo/releases/latest', '--jq', '.tag_name'],
-      ghEnv(env)
+      ghEnvOverrides(env)
     );
-    if (latest.code !== 0) {
-      throw new Error(`could not check the latest release: ${latest.stderr.trim()}`);
-    }
+    mustSucceed(latest, 'could not check the latest release');
     if (latest.stdout.trim() !== `v${highestStable.version}`) {
       const edit = await run(
         'gh',
         ['release', 'edit', `v${highestStable.version}`, '--latest'],
-        ghEnv(env)
+        ghEnvOverrides(env)
       );
-      if (edit.code !== 0) {
-        throw new Error(
-          `could not mark v${highestStable.version} as latest: ${edit.stderr.trim()}`
-        );
-      }
+      mustSucceed(edit, `could not mark v${highestStable.version} as latest`);
       log(`marked v${highestStable.version} as latest`);
     }
   }
@@ -442,12 +638,9 @@ if (require.main === module) {
     process.exit(1);
   }
   createReleases().catch((err) => {
-    console.error(sanitizeForLog(err.message));
+    console.error(sanitizeForLog(`create-releases failed: ${err.message}`));
     process.exit(1);
   });
 }
 
-// collectVersions and defaultRun are exported for the unit
-// tests; CHILD_ENV_KEYS for the test helper's childEnv (see
-// its definition). The command above is the production entry.
-module.exports = { CHILD_ENV_KEYS, collectVersions, createReleases, defaultRun };
+module.exports = { CHILD_ENV_KEYS, childEnv, collectVersions, createReleases, defaultRun };

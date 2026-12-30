@@ -1,6 +1,6 @@
 {
   "name": "youtube-stream-api",
-  "version": "1.8.2",
+  "version": "1.9.0",
   "private": true,
   "description": "Speed-first API: video ID in, adaptive stream URLs out (JSON)",
   "main": "server.js",
@@ -14,15 +14,6 @@
   "bugs": {
     "url": "https://github.com/Yosshy-123/youtube-stream-api/issues"
   },
-  "keywords": [
-    "youtube",
-    "stream",
-    "api",
-    "innertube",
-    "googlevideo",
-    "video",
-    "audio"
-  ],
   "engines": {
     "node": ">=22"
   },

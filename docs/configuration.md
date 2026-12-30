@@ -2,11 +2,15 @@
 
 [Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/configuration.md)
 
-This API's own settings are the three environment variables in the table below. Node.js runtime environment variables are not application settings and are not restored by this server (see [Security](security-notes.md)). Values are read at startup, so changing them requires a restart. Values are read exactly as written; leading and trailing whitespace is not stripped (for `HTTPS_PROXY`, everything from the first `/`, `?`, or `#` after the authority onward is ignored, so whitespace there is not checked; whitespace before any such delimiter is part of the authority and is checked as described below). An unset variable and an empty string both mean the default value (the default for `HTTPS_PROXY` is "no proxy"). The server listens on all interfaces (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
+This API's own settings are the three environment variables below, read at startup; changing them requires a restart. Command-line arguments are not accepted: passing any is an error at startup. No `.env` file is read, and Node.js runtime environment variables are not application settings. An unset variable and an empty string both mean the default value (for `HTTPS_PROXY`, "no proxy"), and values are read exactly as written, without trimming whitespace. Only the uppercase `HTTPS_PROXY` is read as the setting: if it is unset or empty and the lowercase `https_proxy` is set to a non-empty value, startup fails with an error (see `HTTPS_PROXY` below). The server listens on all interfaces (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
+
+> **Warning**: Proxy credentials are sent to the proxy as plaintext HTTP. For details, see [Proxy authentication](security-notes.md#proxy-authentication). Do not type real credentials into a command line as in the example below: the command itself is kept in shell history and terminal logs. Set the variable through your service manager or secret store instead.
 
 ```bash
+# Run one of these; each starts the server. The second line shows
+# the shape only: set real credentials through your service
+# manager or secret store, not on the command line (see above).
 PORT=18080 CACHE_TTL_MS=3600000 node server.js
-HTTPS_PROXY=http://proxy.example.com:3128 node server.js
 HTTPS_PROXY=http://user:pass@proxy.example.com:3128 node server.js
 ```
 
@@ -20,28 +24,17 @@ HTTPS_PROXY=http://user:pass@proxy.example.com:3128 node server.js
 
 ### PORT
 
-- Digits only (leading zeros are allowed), from 1 to 65,535. A sign, decimal point, exponent notation, surrounding whitespace of any kind, or any other form causes an error at startup. Example: `PORT=18080 node server.js`.
-- For which addresses the server listens on, and the note about plaintext HTTP/1.x, see [Before exposing it publicly](deployment.md#before-exposing-it-publicly).
+- Digits only (leading zeros are allowed), from 1 to 65,535. Any other form causes an error at startup.
 
 ### CACHE_TTL_MS
 
-- Digits only (leading zeros are allowed), 1 or more. **0, a sign, a decimal point, exponent notation, surrounding whitespace of any kind, or any other form causes an error at startup**, as does a value that overflows to a non-finite number.
-- There is no upper bound.
-- The actual retention period is counted from the fetch time, and if the URL validity period reported by upstream (`expiresInSeconds`) is shorter than this, it is capped at that. A cache hit does not extend the expiry. The failure-cache period is not affected by this setting (see [Caching and state](api.md#caching-and-state)).
-- The body cache's expiry (for the shaped response body) is likewise capped at the fetch-result cache's remaining period (see [How cache expiries are decided](state-and-limits.md#how-cache-expiries-are-decided) for how it is worked out).
+- Digits only (leading zeros are allowed), 1 or more, with no upper bound. **0 or any other form causes an error at startup**, as does a value that overflows to a non-finite number.
+- Actual retention is capped by the URL validity period reported by upstream (`expiresInSeconds`) when that is shorter (see [Caching and state](api.md#caching-and-state)).
 
 ### HTTPS_PROXY
 
-When set, connections to YouTube go through that proxy.
+An invalid value is an error at startup.
 
-- The form is `http://[username[:password]@]host:port`; the `http` scheme and an explicit port are required; the number of slashes after the scheme does not matter (`http:host:port` reads the same authority). An IPv6 literal uses brackets (`http://[::1]:8080`). An explicit `:80` is also valid. An uppercase scheme, `HTTP://`, and a single-label hostname or a hostname containing underscores are also valid. Anything from the first `/`, `?`, or `#` after the authority onward is ignored, including any whitespace, control characters, or backslashes in that part. A backslash inside the authority causes an error wherever it appears, including one delimiting a path (`http://host:port\path`).
-- How spaces and tabs are handled depends on their position. In this section, "control character" means a C0 control character (U+0000–U+001F) or DEL (U+007F). A space or tab at the start of the value, a space immediately after the port, and control characters (tabs and newlines included) inside the authority, in the hostname and the credentials alike, cause an error. Spaces and non-ASCII characters inside the credentials are accepted, and Basic authentication is sent in UTF-8. Whitespace in the ignored part after the authority (from the first `/`, `?`, or `#` onward, as above) is ignored.
-- The following cause an error at startup.
-  - A scheme other than `http` (including `https://`)
-  - A malformed hostname (empty; longer than 253 characters, or with a label longer than 63 characters, measured excluding a single trailing dot; a label starting or ending with a hyphen; two trailing dots; and so on. Length is measured on the name after normalization by the URL parser (after punycode conversion for internationalized domain names). A single label, underscores (even at the edge of a label or on their own), and a single trailing dot are valid. IPv4 forms that the URL parser normalizes, such as `010.0.0.1`, and percent-encoded hostnames are accepted in their parser-normalized form; a backslash before the authority, and a space inside the hostname or port, are errors)
-  - A missing port, a non-numeric port, or a port outside 1 to 65,535 (a port with leading zeros is accepted)
-  - Credentials without a username (`:pass@`, or `@` alone)
-  - Credentials that fail percent-decoding, or whose decoded username contains `:` (`a%3Ab@`, and so on). Unlike the username, the password may contain a `:` after decoding, and control characters in either decoded credential are accepted as stated, since Basic authentication carries them base64-encoded. A raw `@` or `:` in the password is also accepted, and the last `@` is the delimiter. With an empty password (`user@`, `user:@`), Basic authentication is sent as `user:`
-- Only the uppercase `HTTPS_PROXY` is read as the setting. If `HTTPS_PROXY` is unset or empty and the lowercase `https_proxy` is set to a non-empty value, startup fails with an error instead of silently connecting directly. In an environment where environment variable names are case-insensitive (Windows), a value set in lowercase is the same variable as `HTTPS_PROXY` and is read as such, so this error cannot arise there.
-
-> **Warning**: Proxy credentials are sent to the proxy as plaintext HTTP. For details, see [Proxy authentication](security-notes.md#proxy-authentication).
+- The form is `http://[username[:password]@]host:port`: the lowercase `http` scheme spelled literally and an explicit port (1 to 65,535) are required, and credentials, when present, need a username. Percent-encoding in the credentials is decoded; malformed percent-encoding, or a decoded username containing a colon, is an error, as is a control character or backslash in the authority. An IPv6 literal uses brackets (`http://[::1]:8080`). A single-label hostname and a hostname containing underscores are valid; an uppercase host and a single trailing dot are accepted, an internationalized name is written in punycode, an IPv4 literal in canonical dotted-decimal form, an IPv6 literal in canonical form, and percent-encoding in the host is not accepted. Anything from the first `/`, `?`, or `#` after the authority onward is ignored by this server, so write only the authority; a backslash before any of those delimiters is an error, not an ignored suffix.
+- A malformed hostname is an error: for example, an empty hostname, a hostname longer than 253 characters, or a label longer than 63 characters (measured on the name as written, excluding a single trailing dot). Each label consists of ASCII letters, digits, underscores, and hyphens, and does not start or end with a hyphen; underscores may start or end a label.
+- Only the uppercase `HTTPS_PROXY` is read as the setting. If it is unset or empty and the lowercase `https_proxy` is set to a non-empty value, startup fails with an error instead of silently connecting directly. Where environment variable names are case-insensitive (Windows), a value set in lowercase is the same variable, so this error cannot arise there.
