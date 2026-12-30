@@ -28,6 +28,7 @@ const {
   countedSession,
   throttledBackgroundSession,
   countedThrottledBackgroundSession,
+  countedEvictedBackgroundSession,
   sessionOf,
   recordingService,
   makeService,
@@ -412,6 +413,26 @@ test('partial refusal: a throttled background replacement deletes nothing', asyn
   await svc.getStreams('ABCDEFGHIJK');
   await waitFor(() => refreshes.background === 1, 'the throttled background replacement to be asked');
   await flush(); // its (non-)landing settles
+  fetches.length = 0;
+  const second = await svc.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(fetches, [], 'failure entry stands until its window lapses');
+  assert.equal(second.cached, true);
+});
+
+test('partial refusal: a background replacement answering null deletes nothing', async () => {
+  // The real provider answers null when the refused
+  // session was already replaced and its replacement has
+  // been evicted from the replacement history: no landing
+  // is known for this refusal, so the failure entry
+  // stands for its window, as with a throttled ask.
+  const { refreshes, session } = countedEvictedBackgroundSession();
+  const { svc, called: fetches } = recordingService(
+    visionosRefusedOthersOk,
+    { session }
+  );
+  await svc.getStreams('ABCDEFGHIJK');
+  await waitFor(() => refreshes.background === 1, 'the evicted background replacement to be asked');
+  await flush(); // its null answer settles
   fetches.length = 0;
   const second = await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(fetches, [], 'failure entry stands until its window lapses');

@@ -2,7 +2,7 @@
 
 [Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/state-and-limits.md)
 
-Source of truth for documented internal state, limit, and expiry numbers. Caller-facing numbers are in the [API reference](api.md), environment defaults in [Configuration](configuration.md), operations numbers in [Deployment and operations](deployment.md), and mechanisms in [Architecture](architecture.md). Cache budgets are MiB of counted units at 128 per node ([Counts and counted-size budgets](architecture.md#counts-and-counted-size-budgets)), not retained-heap measurements.
+Source of truth for documented internal state, limit, and expiry numbers. Caller-facing numbers are in the [API reference](api.md), environment defaults in [Configuration](configuration.md), operations numbers in [Deployment and operations](deployment.md), and mechanisms in [Architecture](architecture.md). Cache budgets are MiB of counted units at 128 per node ([Counts and counted-size budgets](architecture.md#counts-and-counted-size-budgets)), not retained-heap measurements. The fixed caps and deadlines in the tables below are design choices, not values optimized by measurement; values taken from an operator setting, an upstream-stated lifetime, or the parser, and values derived from other values in the tables, are not separate design choices.
 
 ## Main state inventory
 

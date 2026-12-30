@@ -75,19 +75,29 @@ const sessionOf = (visitorId, generation) => {
 // a get() after a landed refresh serves the replacement, so
 // a bug that keeps fetching with the stale session is not
 // masked by the stub; refreshing an already-replaced
-// session returns the replacement, minting nothing.
+// session returns the replacement, minting nothing. With
+// evictedBackgroundRefresh, a background refresh answers
+// null instead, as the real provider does when the refused
+// session was already replaced and its replacement has
+// been evicted from the replacement history; the stub does
+// not model that history, so the current session stands.
 // onRefresh runs first, so a counting test can derive
 // the next visitor id from its count.
 // Both callbacks receive the refresh options, so a test can
 // tell a foreground retry replacement from a background one
 // (options.background) and throttle either separately.
-const sessionStub = ({ refreshVisitorId = () => 'v2', onRefresh } = {}) => {
+const sessionStub = ({
+  refreshVisitorId = () => 'v2',
+  onRefresh,
+  evictedBackgroundRefresh = false,
+} = {}) => {
   let generation = 1;
   let current = sessionOf('v1');
   return {
     get: async () => current,
     refresh: async (old, options) => {
       if (onRefresh) onRefresh(old, options);
+      if (options?.background && evictedBackgroundRefresh) return null;
       if (old.generation < current.generation) return current;
       const visitorId = refreshVisitorId(old, options);
       if (visitorId === null) return old;
@@ -111,7 +121,7 @@ const makeSession = () => {
 // tally first (to derive the next id from the foreground
 // count the assertions judge), then old/options, and
 // answers as sessionStub's does; omitted, v2 stands.
-const countedSession = (refreshVisitorId) => {
+const countedSession = (refreshVisitorId, stubOptions = {}) => {
   const refreshes = { foreground: 0, background: 0 };
   const session = sessionStub({
     onRefresh: (old, options) => {
@@ -121,6 +131,7 @@ const countedSession = (refreshVisitorId) => {
     ...(refreshVisitorId
       ? { refreshVisitorId: (old, options) => refreshVisitorId(refreshes, old, options) }
       : {}),
+    ...stubOptions,
   });
   return { refreshes, session };
 };
@@ -136,6 +147,13 @@ const throttledBackgroundSession = () =>
 // The same session, with its refreshes counted apart.
 const countedThrottledBackgroundSession = () =>
   countedSession((_, old, options) => (options?.background ? null : 'v2'));
+
+// A session whose background replacement answers null --
+// the refused session's replacement already evicted from
+// the provider's history -- with its refreshes counted
+// apart; the foreground retry replacement lands on v2.
+const countedEvictedBackgroundSession = () =>
+  countedSession(undefined, { evictedBackgroundRefresh: true });
 
 // Wrap a fetchPlayer handler so every call is recorded as
 // { name, session, priorityLane } before the handler runs;
@@ -231,6 +249,7 @@ module.exports = {
   countedSession,
   throttledBackgroundSession,
   countedThrottledBackgroundSession,
+  countedEvictedBackgroundSession,
   recordingPlayer,
   recordingService,
   makeService,

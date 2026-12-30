@@ -432,24 +432,49 @@ test('the docs state the required checks in one table', () => {
   }
 });
 
-// Literal requires in the declaration forms: a const, let
-// or var binding (the tree writes const; the other two are
-// the same reading under another keyword, not a spelling
-// family to enumerate), a destructuring close, or a bare
-// call, each with require('...'), require("...") or the
-// require.resolve spellings of both. Other spellings are
-// not tracked; if one is introduced and matters, add one
-// representative case then.
+// Literal requires anywhere in a line, not only in a
+// top-level declaration: an indented, conditional or
+// function-local require('...') loads the same module, so
+// the bans below read every require('...'), require("...")
+// and require.resolve spelling of both, wherever it
+// stands. In the files those bans read (src/ and the
+// checker) no comment or string carries such a spelling,
+// so none is mistaken for a load; a trailing comment or
+// string that grows one there is refused with the load it
+// spells. Concatenated, template-literal and aliased
+// specifiers are not tracked; if one is introduced and
+// matters, add one representative case then.
 const literalRequire =
-  /^(?:(?:const|let|var) [^\n]*=|}\s*=|\s*)\s*require(\.resolve)?\((?:'([^']+)'|"([^"]+)")\);?/gm;
+  /\brequire(\.resolve)?\(\s*(?:'([^']+)'|"([^"]+)")\s*\)/g;
 const literalRequires = (source) => [...source.matchAll(literalRequire)];
+// Reachability below reads the declaration forms only: a
+// const, let or var binding (the tree writes const; the
+// other two are the same reading under another keyword,
+// not a spelling family to enumerate), a destructuring
+// close, or a bare call. Test fixtures embed require
+// spellings as string data for child processes; those are
+// not loads of this tree and create no edge here.
+const declaredRequire =
+  /^(?:(?:const|let|var) [^\n]*=|}\s*=|\s*)\s*require(\.resolve)?\((?:'([^']+)'|"([^"]+)")\);?/gm;
+const declaredRequires = (source) => [...source.matchAll(declaredRequire)];
 const countOf = (text, pattern) =>
   [...text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))].length;
+// How often a key name itself is stated in a text, with
+// its colon: a pinned injection line beside a duplicate
+// key, a spread override, or the same spelling faked in
+// a trailing comment or a string states the name twice,
+// so counting the name beside the pinned line refuses
+// each of those swaps. Computed keys, getters and
+// post-call mutation state no such spelling and are not
+// tracked.
+const keyCountOf = (text, name) =>
+  countOf(text, new RegExp(`\\b${name}\\s*:`));
 // The code lines of a source, full-line comments removed:
 // a wiring line left behind as a comment beside a swapped
 // injection is not wiring, and counting it would bless the
 // swap. Inline trailing comments are not stripped; the
-// pinned spellings stand on their own lines.
+// key-name counts above are what refuse a pinned spelling
+// faked in one, or in a string.
 const codeOnly = (source) =>
   source.split('\n').filter((line) => !line.trimStart().startsWith('//')).join('\n');
 // The text of the one call to a factory in a source, from
@@ -487,7 +512,7 @@ const assertNoConfigRead = (rel, source) => {
     fs.realpathSync(path.join(root, 'src', 'config.js')),
   ]);
   const resolve = createRequire(path.join(root, rel)).resolve;
-  for (const match of literalRequires(source)) {
+  for (const match of literalRequires(codeOnly(source))) {
     if (match[1]) continue;
     let target;
     try {
@@ -498,6 +523,23 @@ const assertNoConfigRead = (rel, source) => {
     assert.ok(!configPaths.has(target), `${rel} must not read config`);
   }
 };
+// The spelling pins below count lines in server.js and
+// src/; a block comment could carry a pinned spelling
+// beside a swapped value and satisfy the count, and
+// telling comment from code would take a parser. The
+// tree writes no block comments there, so the opening
+// spelling itself is refused in those files -- in a
+// string or regex too, which this reading does not tell
+// apart from a comment.
+test('server.js and src/ carry no block comments', () => {
+  const rels = ['server.js',
+    ...walkFiles('src').filter((file) => file.endsWith('.js'))];
+  for (const rel of rels) {
+    assert.ok(!read(rel).includes('/*'),
+      `${rel}: block comments are refused`);
+  }
+});
+
 test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
   const config = codeOnly(read('src/config.js'));
   assert.equal(countOf(config, /\bmaxHeaderSizeBytes:/), 1,
@@ -513,20 +555,31 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
     const source = codeOnly(read(rel));
     assert.equal(countOf(source, /\bmaxHeaderSize: maxHeaderSizeBytes,/), 1,
       `${rel} must pin maxHeaderSize exactly once`);
+    assert.equal(keyCountOf(source, 'maxHeaderSize'), 1,
+      `${rel} must state maxHeaderSize exactly once`);
   }
   const server = codeOnly(read('server.js'));
+  const playerSite = callText(server, 'createPlayerClient');
   assert.equal(
-    countOf(callText(server, 'createPlayerClient'),
+    countOf(playerSite,
       /\bmaxHeaderSizeBytes: config\.maxHeaderSizeBytes,/), 1,
     'player site injects exactly once');
+  assert.equal(keyCountOf(playerSite, 'maxHeaderSizeBytes'), 1,
+    'player site states maxHeaderSizeBytes exactly once');
+  const sessionSite = callText(server, 'createSessionProvider');
   assert.equal(
-    countOf(callText(server, 'createSessionProvider'),
+    countOf(sessionSite,
       /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/), 1,
     'session site injects exactly once');
+  assert.equal(keyCountOf(sessionSite, 'fetchImpl'), 1,
+    'session site states fetchImpl exactly once');
+  const serverSite = callText(server, 'createServer');
   assert.equal(
-    countOf(callText(server, 'createServer'),
+    countOf(serverSite,
       /\bmaxHeaderSize: config\.maxHeaderSizeBytes,/), 1,
     'inbound server injects exactly once');
+  assert.equal(keyCountOf(serverSite, 'maxHeaderSize'), 1,
+    'inbound server states maxHeaderSize exactly once');
 });
 
 // server.js is the one wiring site: a swapped, dropped or
@@ -540,7 +593,11 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
 // injection does not satisfy the pin, and the same line
 // standing in another factory's object does not either.
 // The whole-file count beside it refuses a second copy
-// standing in a wrong destination next to the right one.
+// standing in a wrong destination next to the right one,
+// and the key-name count (keyCountOf) refuses a duplicate
+// key, a spread override, or the pinned spelling faked in
+// a trailing comment or a string beside the swapped
+// value; block comments are refused whole above.
 test('server wiring injects each config value into its one site', () => {
   const server = codeOnly(read('server.js'));
   const wiring = [
@@ -578,26 +635,51 @@ test('server wiring injects each config value into its one site', () => {
       const line = new RegExp(`\\b${name}: config\\.${key},`);
       assert.equal(countOf(destination, line), 1,
         `${factory} receives ${name}: config.${key} exactly once`);
+      assert.equal(keyCountOf(destination, name), 1,
+        `${factory} states ${name} exactly once`);
       assert.equal(countOf(server, line), 1,
         `${name}: config.${key} stands exactly once in server.js`);
     }
   }
+  // The positional and shorthand pins below stand beside
+  // a count of the factory call or the shorthand name in
+  // its destination, so the pinned spelling faked in a
+  // string beside a swapped argument states it twice.
+  assert.equal(countOf(server, /\bcreateAgent\(/), 1,
+    'server.js calls createAgent exactly once');
   assert.ok(server.includes(
     'createAgent(\n  config.httpsProxy,\n  config.upstreamConcurrency,\n  config.sessionPoolSize\n)'),
     'agent receives proxy, upstream cap and session pool in order');
+  assert.equal(countOf(server, /\blimitConcurrency\(/), 1,
+    'server.js calls limitConcurrency exactly once');
   assert.ok(server.includes('}),\n  config.upstreamConcurrency\n);'),
     'the limiter receives the upstream cap');
   assert.ok(server.includes('createPlayerClient({\n    agent,'),
     'the player receives the agent');
   assert.equal(
+    countOf(callText(server, 'createPlayerClient'), /\bagent\b/), 1,
+    'the player call states agent exactly once');
+  assert.equal(
     countOf(callText(server, 'createPlayerClient'),
       /requestImpl: https\.request,/), 1,
     'the player receives https.request exactly once');
+  assert.equal(
+    keyCountOf(callText(server, 'createPlayerClient'), 'requestImpl'), 1,
+    'the player call states requestImpl exactly once');
   assert.equal(countOf(server, /requestImpl: https\.request,/), 1,
     'requestImpl: https.request stands exactly once in server.js');
   assert.ok(server.includes(
     'createStreamService({\n  fetchPlayer,\n  cache,\n  session,'),
     'the service receives player, cache and session in order');
+  for (const name of ['fetchPlayer', 'cache', 'session']) {
+    assert.equal(
+      countOf(callText(server, 'createStreamService'),
+        new RegExp(`\\b${name}\\b`)), 1,
+      `the service call states ${name} exactly once`);
+  }
+  assert.equal(
+    countOf(callText(server, 'createHandler'), /\bservice\b/), 1,
+    'the handler call states service exactly once');
   // The shutdown grace is stated in deployment.md as 10
   // seconds; no behavior test waits it out, so the constant
   // itself is pinned here against a silent change.
@@ -605,22 +687,32 @@ test('server wiring injects each config value into its one site', () => {
     'the shutdown grace stays at the documented 10 seconds');
   assert.equal(countOf(server, /setTimeout\(forceShutdown, SHUTDOWN_GRACE_MS\)\.unref\(\);/), 1,
     'the grace constant is wired to the force-shutdown timer');
+  // Stated once and used once: the pinned spelling faked
+  // in a trailing comment or a string beside a changed
+  // value states the name a third time.
+  assert.equal(countOf(server, /\bSHUTDOWN_GRACE_MS\b/), 2,
+    'the grace constant is stated and used exactly once each');
   // api.md promises 408 when receiving runs past the
   // request timeout; reaching it in a behavior test
   // would wait out the real 90 seconds, so the mapping
   // itself is pinned here against a silent change to
-  // the generic 400.
+  // the generic 400. The key name stands once, so a
+  // duplicate key, a spread override, or the pinned
+  // spelling faked beside a changed mapping states it
+  // twice.
   assert.equal(countOf(server,
     /ERR_HTTP_REQUEST_TIMEOUT: \[408, 'request timeout'\],/), 1,
     'the documented 408 answer stays mapped');
+  assert.equal(countOf(server, /\bERR_HTTP_REQUEST_TIMEOUT\b/), 1,
+    'the 408 key is stated exactly once');
 });
 
 test('the base-branch checker is one self-contained file', () => {
   // The version job extracts this single file from the base branch
-  // and runs it alone, so every literal require in the tracked
-  // forms must be a builtin.
+  // and runs it alone, so every literal require, wherever it
+  // stands in the file, must be a builtin.
   const checker = read('scripts/check-version-bump.js');
-  const literals = literalRequires(checker);
+  const literals = literalRequires(codeOnly(checker));
   assert.ok(literals.length > 0, 'the checker requires its builtin');
   for (const match of literals) {
     const specifier = match[2] ?? match[3];
@@ -1011,15 +1103,33 @@ test('inline documentation links, anchors and file tables resolve', () => {
     );
   }
 });
-// The environment names src/config.js reads, in the
-// process.env.NAME form used there. https_proxy is read
-// only to reject it, so the operator variables the docs
-// state are the rest. Derived here so a name added to or
-// renamed in config.js leaves every restatement below
-// failing until it is updated in the same change.
-const configEnvNames = [...new Set(
-  [...read('src/config.js').matchAll(/\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)/g)]
-    .map((match) => match[1]))];
+// The environment names src/config.js reads: the
+// process.env.NAME form used there, the bracket forms
+// process.env['NAME'] and process.env["NAME"], and a
+// destructuring { NAME, OTHER: alias } = process.env.
+// https_proxy is read only to reject it, so the operator
+// variables the docs state are the rest. Derived here so
+// a name added to or renamed in config.js, in any of
+// those forms, leaves every restatement below failing
+// until it is updated in the same change. An alias
+// (const env = process.env), a rest binding, and a
+// computed or template-literal name state no name in
+// this reading and are not tracked.
+const envNamesOf = (source) => {
+  const names = [];
+  for (const match of source.matchAll(
+    /\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*\])/g)) {
+    names.push(match[1] ?? match[2] ?? match[3]);
+  }
+  for (const match of source.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b/g)) {
+    for (const entry of match[1].split(',')) {
+      const name = /^\s*([A-Za-z_]\w*)\s*(?::|=|$)/.exec(entry);
+      if (name) names.push(name[1]);
+    }
+  }
+  return names;
+};
+const configEnvNames = [...new Set(envNamesOf(read('src/config.js')))];
 const operatorEnvNames = configEnvNames.filter((name) => name !== 'https_proxy');
 
 test('the configuration tables state the environment variables and defaults', () => {
@@ -2475,10 +2585,13 @@ test('config, export and testConfig key sets stand as enumerated', () => {
   // test-helpers/, its exported names exact, and
   // testConfig's keys exact -- so adding or dropping a
   // key or a file updates this enumeration in the same
-  // change. Modules load for real, as load-all.test.js
-  // loads them; src/config.js loads with the names it
-  // reads cleared, so the ambient environment can
-  // neither move nor fail the load.
+  // change. Names are read with getOwnPropertyNames, so
+  // a non-enumerable property stands in the set beside
+  // the enumerable ones; a Symbol-keyed export states no
+  // name and is not tracked. Modules load for real, as
+  // load-all.test.js loads them; src/config.js loads
+  // with the names it reads cleared, so the ambient
+  // environment can neither move nor fail the load.
   const configPath = path.join(root, 'src/config.js');
   const savedEnv = configEnvNames.map((key) => [key, process.env[key]]);
   for (const [key] of savedEnv) delete process.env[key];
@@ -2486,7 +2599,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
   delete require.cache[configPath];
   let configKeys;
   try {
-    configKeys = Object.keys(require(configPath)).sort();
+    configKeys = Object.getOwnPropertyNames(require(configPath)).sort();
   } finally {
     delete require.cache[configPath];
     if (cachedModule) require.cache[configPath] = cachedModule;
@@ -2501,7 +2614,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       .filter((file) => file.endsWith('.js')).sort()) {
       actual[rel] = rel === 'src/config.js'
         ? configKeys
-        : Object.keys(require(path.join(root, rel))).sort();
+        : Object.getOwnPropertyNames(require(path.join(root, rel))).sort();
     }
   }
   assert.deepEqual(actual, {
@@ -2565,9 +2678,9 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       'withEnv', 'withFixedNow',
     ],
     'test-helpers/service.js': [
-      'ageRestricted', 'audioFormat', 'countedSession',
-      'countedThrottledBackgroundSession', 'gone', 'makeCache',
-      'makeRawService', 'makeService', 'okAnswer', 'okData',
+      'ageRestricted', 'audioFormat', 'countedEvictedBackgroundSession',
+      'countedSession', 'countedThrottledBackgroundSession', 'gone',
+      'makeCache', 'makeRawService', 'makeService', 'okAnswer', 'okData',
       'recordingPlayer', 'recordingService', 'refused', 'sessionOf',
       'sessionStub', 'throttledBackgroundSession', 'videoOnlyData',
       'visionosRefusedOthersOk',
@@ -2579,7 +2692,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       'makeProvider', 'queuedProvider', 'stubFetch',
     ],
   }, 'exported names must stand as enumerated');
-  assert.deepEqual(Object.keys(testConfig).sort(), [
+  assert.deepEqual(Object.getOwnPropertyNames(testConfig).sort(), [
     'bodyCacheMaxCharge', 'bodyCacheMaxEntries', 'cacheMaxCharge',
     'cacheMaxEntries', 'cacheTtlMs', 'failureCacheMaxCharge',
     'failureCacheMaxEntries', 'failureCacheMs', 'longFailureCacheMs',
@@ -2590,8 +2703,9 @@ test('config, export and testConfig key sets stand as enumerated', () => {
 });
 
 test('every collected JavaScript file is reachable from a test', () => {
-  // Reachability follows literal relative require('...') specifiers
-  // in the form this tree uses; require.resolve creates no edge.
+  // Reachability follows literal relative require specifiers
+  // in the declaration forms this tree uses (declaredRequires);
+  // require.resolve creates no edge.
   const jsFiles = scanTree(root).map((file) =>
     path.relative(root, file).split(path.sep).join('/'));
   const reached = new Set(jsFiles.filter((rel) => TEST_FILE_RE.test(rel)));
@@ -2599,7 +2713,7 @@ test('every collected JavaScript file is reachable from a test', () => {
   while (queue.length > 0) {
     const rel = queue.pop();
     const resolve = createRequire(path.join(root, rel)).resolve;
-    for (const match of literalRequires(read(rel))) {
+    for (const match of declaredRequires(read(rel))) {
       const specifier = match[2] ?? match[3];
       if (match[1] || !/^\.\.?\//.test(specifier)) continue;
       let target;
