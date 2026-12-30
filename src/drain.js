@@ -9,33 +9,29 @@ const DRAIN_GRACE_MS = 100;
 
 function drainErrorBody(res, req) {
   let total = 0;
-  let settled = false;
-  const finish = (destroy) => {
-    if (settled) return;
-    settled = true;
+  const finish = () => {
     clearTimeout(timer);
     res.removeListener('data', onData);
-    res.removeListener('end', onEnd);
-    res.removeListener('error', onError);
-    // Destroying the request, or a late reset after a clean
-    // drain, can surface here; swallow it (unlistened 'error'
-    // would crash the process).
-    res.on('error', () => {});
-    if (destroy) req.destroy(new Error('upstream error body not drained'));
+    res.removeListener('end', finish);
+    res.removeListener('error', destroy);
+  };
+  const destroy = () => {
+    finish();
+    req.destroy();
   };
   const onData = (chunk) => {
     total += chunk.length;
-    if (total > MAX_ERROR_BODY_BYTES) finish(true);
+    if (total > MAX_ERROR_BODY_BYTES) destroy();
   };
-  const onEnd = () => finish(false);
-  const onError = () => finish(true);
-  const timer = setTimeout(() => finish(true), DRAIN_GRACE_MS);
+  const timer = setTimeout(destroy, DRAIN_GRACE_MS);
   // Unref'd: the socket being drained holds the process.
   timer.unref();
   res.on('data', onData);
-  res.on('end', onEnd);
-  res.on('error', onError);
-  res.resume();
+  res.on('end', finish);
+  // Swallow a late 'error' after finish (destroying the
+  // request or a reset after a clean drain would crash).
+  res.on('error', () => {});
+  res.on('error', destroy);
 }
 
 module.exports = { drainErrorBody };

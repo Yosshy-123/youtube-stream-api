@@ -1,596 +1,664 @@
 'use strict';
 // Textual guards for configuration no runtime code exercises:
-// package.json, the workflows, Dependabot and release
-// notes, and the documentation's links and bilingual parity.
-// The core a casual edit could silently break is pinned:
-// check names, permission ceilings, token destinations, action
-// SHA pins, the pull_request_target and continue-on-error
-// bans, and fail-closed conditions. Around it, completeness
-// guards pin the matrix breadth, the load-bearing shell lines,
-// and the documentation's bilingual shape within the range
-// the textual reader judges (ATX heading parity, inline
-// links, index and file tables, anchors), so a casual edit that
-// shrinks any of them fails here instead of passing silently.
-// The schedule events' presence is pinned; cron values and
-// job timeouts are left to review. Values stated in two
-// places are checked for agreement rather than pinned to a
-// third copy here, except the deliberate pins named at their
-// sites (check names, the engines floor, permission blocks).
-// These guards run
-// from the PR head, so they stop casual edits, not a change
-// that rewrites the guard itself; that boundary is branch
-// protection and the required check names.
+// package.json, the .github YAML, the root tree shape, and
+// the documentation's links, tables, and bilingual parity.
+//
+// The .github YAML is pinned by its exact non-comment lines:
+// triggers, permissions, credential handling, required-check
+// names, action SHA pins, and gate commands all stand in
+// those lines, so any casual edit to them fails here and an
+// intentional edit updates the pin in the same change. The
+// manifest's load-bearing fields and the canonical statements
+// of duplicated values are pinned likewise. Documentation
+// prose wording is not tracked beyond those canonical
+// statements; structured values, table-row counts and the
+// spellings the real files use are compared below, and
+// forms that would hide content or break a link on GitHub
+// are refused. Other unobserved spellings are not refused
+// or collected. If such a form is actually introduced and
+// matters, add one representative case then.
+//
+// These guards run from the PR head, so they stop casual edits,
+// not a change that rewrites the guard or a workflow itself —
+// a rewritten workflow can report the required check names
+// without running the checks they name. That boundary is the
+// maintainer reviewing workflow and guard diffs, together with
+// branch protection; docs/development.md states it.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
+const { createRequire } = require('node:module');
+const { parseSemver } = require('../scripts/check-version-bump');
+const { TEST_FILE_RE, scanTree } = require('../scripts/check-syntax');
+const { testConfig } = require('../test-helpers/common');
 
 const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
-// Guards judge configuration lines, not comments: a banned
-// or pinned word in a full-line comment changes nothing
-// that runs, so full-line comments are excluded uniformly
-// from every YAML and guarded-JS scan below (docs and
-// package.json keep their own reading). Quoted-key
-// spellings are not enumerated either; the guards stop
-// casual edits in the plain spelling the files use, not
-// deliberate evasion (see header).
-const withoutComments = (text, marker) =>
-  text
-    .split('\n')
-    .filter((line) => !new RegExp(`^\\s*${marker}`).test(line))
-    .join('\n');
-const readYaml = (rel) => withoutComments(read(rel), '#');
-const readJs = (rel) => withoutComments(read(rel), '//');
-
-// The YAML block starting at `indent + name + ':'`, up to the
-// next key at the same indent (blank lines at that indent do
-// not end it; comments are already excluded). Slicing by a
-// fixed following key would
-// break when blocks are reordered or another block is added.
-const block = (text, indent, name) => {
-  const start = text.indexOf(`\n${indent}${name}:`);
-  assert.notEqual(start, -1, `${name} block must exist`);
-  const rest = text.slice(start + 1);
-  const next = rest.search(new RegExp(`\\n${indent}(?![\\s#])\\S`));
-  return next === -1 ? rest : rest.slice(0, next);
+// The one raw line view: CRLF is judged as LF, with the
+// line count unchanged so ranges map between views.
+const rawLinesOf = (text) =>
+  text.split('\n').map((line) => line.replace(/\r$/, ''));
+// Headings in the form the documents use; other spellings
+// are not tracked.
+const headingOf = (line) => {
+  const heading = /^(#{1,6}) (.+)$/.exec(line);
+  return heading ? { level: heading[1].length, text: heading[2].trim() } : null;
+};
+const isHeading = (line, wanted) => {
+  const heading = headingOf(line);
+  return heading !== null && heading.level === wanted.level && heading.text === wanted.text;
+};
+// A heading section's range, located in the fence-stripped
+// view so callers can read the same lines raw. A located
+// heading must be unique, or it would shadow the section.
+const sectionRange = (lines, start, level) => {
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => (headingOf(line)?.level ?? 7) <= level);
+  return [start + 1, end === -1 ? lines.length : start + 1 + end];
+};
+const headingSectionRange = (lines, heading) => {
+  const wanted = headingOf(heading);
+  const starts = lines.flatMap((line, index) =>
+    isHeading(line, wanted) ? [index] : []);
+  const sameText = lines.filter(
+    (line) => headingOf(line)?.text === wanted.text).length;
+  assert.ok(sameText <= 1,
+    `heading ${heading} must occur at most once, found ${sameText}`);
+  return starts.length === 0
+    ? null
+    : sectionRange(lines, starts[0], wanted.level);
+};
+// The index of the one line satisfying the predicate:
+// a second occurrence would shadow the first, and none
+// leaves the judged block absent.
+const onlyIndexAt = (lines, predicate, message) => {
+  const starts = lines.flatMap((line, index) =>
+    predicate(line) ? [index] : []);
+  assert.equal(starts.length, 1, message);
+  return starts[0];
+};
+// Every file under a directory, repository-relative,
+// excluding root .git and node_modules at every level. A symlink or FIFO
+// is refused rather than skipped, so content cannot sit
+// outside the guards that walk the tree.
+const walkFiles = (dir) => {
+  const files = [];
+  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+    if (entry.name === 'node_modules') continue;
+    if (dir === '.' && entry.name === '.git') continue;
+    const rel = dir === '.' ? entry.name : `${dir}/${entry.name}`;
+    if (entry.isDirectory()) files.push(...walkFiles(rel));
+    else if (entry.isFile()) files.push(rel);
+    else assert.fail(`${rel} is neither a regular file nor a directory`);
+  }
+  return files;
 };
 
-test('package.json is private and carries no dependencies at all', () => {
+// The LICENSE hash is taken over the CRLF-normalized
+// text: .gitattributes pins eol=lf, and a checkout that
+// still carries CRLF is the same license, not a
+// different text. A lone CR is not a line ending that
+// checkout produces, so it is not normalized away and
+// changes the hash.
+const licenseHashOf = (text) =>
+  createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex');
+
+test('package.json carries the load-bearing manifest fields and no dangerous ones', () => {
+  // What runs or installs is pinned: private, type, main,
+  // the node engine, the known scripts' values, and the
+  // license. Dependency blocks, loading redirects,
+  // packageManager, platform restrictions, and lifecycle
+  // script names npm or pnpm would run unasked are refused.
+  // An additional ordinary script is inert unless invoked
+  // and is allowed.
   const pkg = JSON.parse(read('package.json'));
+  assert.ok(parseSemver(pkg.version), 'package.json version must be valid semver');
   assert.equal(pkg.private, true);
-  // Main names the real entry point. The module type decides
-  // how every .js file is interpreted, the same reason a
-  // nested package.json is refused by the tree check.
-  assert.equal(pkg.main, 'server.js');
   assert.equal(pkg.type, 'commonjs');
-  // The stated Node floor is pinned: lowering it would promise
-  // a runtime the code and gates are not checked on.
-  assert.deepEqual(pkg.engines, { node: '>=22' });
-  for (const field of [
+  assert.equal(pkg.main, 'server.js');
+  assert.equal(pkg.license, 'AGPL-3.0-only');
+  assert.equal(pkg.engines?.node, '>=22');
+  for (const [name, command] of Object.entries({
+    start: 'node server.js',
+    test: 'node --test --test-timeout=60000',
+    'test:coverage':
+      'node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=90',
+    check: 'node scripts/check-syntax.js',
+  })) {
+    assert.equal(pkg.scripts?.[name], command, `script ${name} is pinned`);
+  }
+  for (const name of [
+    'preinstall', 'install', 'postinstall',
+    'prepublish', 'publish', 'postpublish', 'prepublishOnly',
+    'prepack', 'postpack',
+    'preprepare', 'prepare', 'postprepare',
+    'predependencies', 'dependencies', 'postdependencies',
+    'prestart', 'poststart', 'pretest', 'posttest',
+    'prestop', 'stop', 'poststop',
+    'prerestart', 'restart', 'postrestart',
+    'preversion', 'version', 'postversion',
+    'preuninstall', 'uninstall', 'postuninstall',
+    'preshrinkwrap', 'shrinkwrap', 'postshrinkwrap',
+    'pnpm:devPreinstall',
+    'precheck', 'postcheck',
+    'pretest:coverage', 'posttest:coverage',
+  ]) {
+    assert.ok(!(name in (pkg.scripts ?? {})), `package.json must not carry lifecycle script ${name}`);
+  }
+  for (const key of [
     'dependencies',
     'devDependencies',
     'peerDependencies',
     'optionalDependencies',
     'bundledDependencies',
     'bundleDependencies',
+    'bin',
+    'directories',
+    'exports',
+    'imports',
+    'module',
+    'browser',
+    'unpkg',
+    'jsdelivr',
+    'workspaces',
+    'packageManager',
+    'os',
+    'cpu',
+    'libc',
+    'devEngines',
+    'pnpm',
+    'overrides',
+    'publishConfig',
   ]) {
-    assert.equal(pkg[field], undefined, `package.json must not declare ${field}`);
+    assert.ok(!(key in pkg), `package.json must not carry ${key}`);
   }
-});
-
-test('release notes exclude Dependabot pull requests', () => {
-  const release = readYaml('.github/release.yml');
-  // Dependabot's pin bumps are not release content, and the
-  // catch-all category keeps unlabeled pull requests in the
-  // notes instead of dropping them.
-  assert.match(release, /exclude:\s*\n\s+authors:\s*\n\s+- dependabot\[bot\]/);
-  assert.match(release, /- '\*'/);
-});
-
-test('the version job fails closed and keeps the token out of the checker step', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  // The checker step that follows the fetch must not receive
-  // GH_TOKEN.
-  const version = block(ci, '  ', 'version');
-  // Located by what the step runs, not by its name: renaming
-  // the step must not make this guard slice from -1 and pass
-  // on the file's last character.
-  const steps = version.split(/^ {6}- /m).slice(1);
-  const checkerStep = steps.find((step) => step.includes('node "$RUNNER_TEMP/check-version-bump.js"'));
-  assert.ok(checkerStep, 'version job must run the extracted base-branch checker');
-  assert.doesNotMatch(checkerStep, /GH_TOKEN/);
-  const fetchStep = steps.find((step) =>
-    step.includes('git show FETCH_HEAD:scripts/check-version-bump.js')
-  );
-  assert.ok(fetchStep, 'version job must extract the checker from the base branch');
-  assert.match(fetchStep, /GH_TOKEN: \$\{\{ github\.token \}\}/);
-});
-
-test('the release job runs on push, dispatch and schedule, serialized', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  const release = block(ci, '  ', 'release');
-  // The folded condition is pinned whole, continuation lines
-  // and operators included, and the lookahead refuses a
-  // further continuation line: substring pins would let an
-  // added '|| ...' widen when releases run (a pull request,
-  // another branch) while every pinned substring stayed.
-  assert.match(
-    release,
-    /^ {4}if: >-\n {6}github\.ref == 'refs\/heads\/main' &&\n {6}\(github\.event_name == 'push' \|\|\n {7}github\.event_name == 'workflow_dispatch' \|\|\n {7}github\.event_name == 'schedule'\)\n(?= {0,4}\S)/m
-  );
-  // Job-level concurrency serializes the release step across
-  // the three events without cancelling one in progress, while
-  // the workflow-level schedule group stays separate.
-  assert.match(release, /concurrency:\s*\n\s+group:.*-release-/);
-  assert.match(release, /cancel-in-progress: false/);
-  // Releases wait for the whole matrix, not for whichever job
-  // happens to finish first.
-  assert.match(release, /^ {4}needs: \[test\]$/m);
-  // The release script scans the whole version history, so the
-  // checkout must not be shallow.
-  assert.match(release, /^ {10}fetch-depth: 0$/m);
-});
-
-test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
-  // The value is config's to choose: what is pinned is that a
-  // value exists, server.js injects it into the player,
-  // session and inbound-server sites, and those two modules
-  // do not read config themselves. Other modules' config
-  // reading is not judged here.
-  assert.match(readJs('src/config.js'), /maxHeaderSizeBytes: [\d_]+/);
-  for (const rel of ['src/player.js', 'src/session.js']) {
-    assert.match(readJs(rel), /maxHeaderSize: maxHeaderSizeBytes/, `${rel} must pin maxHeaderSize`);
-    assert.doesNotMatch(readJs(rel), /require[(]'[.]\/config'[)]/, `${rel} must not read config`);
-  }
-  const server = readJs('server.js');
-  assert.match(server, /maxHeaderSize: config\.maxHeaderSizeBytes/);
+  // The license field names AGPL-3.0-only; the LICENSE file
+  // beside it must be that license's whole text, not
+  // another text under the pinned name and not a truncated
+  // or edited copy of it, so the whole text is pinned by
+  // hash over its CRLF-normalized form (licenseHashOf).
+  const licenseHash = licenseHashOf(read('LICENSE'));
   assert.equal(
-    server.split('config.maxHeaderSizeBytes').length - 1,
-    3,
-    'server.js injects the bound into player, session and the inbound server'
+    licenseHash,
+    '8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef',
+    'LICENSE must be the whole AGPL-3.0 text the manifest names'
   );
 });
 
+// The guarded YAML files and the SHA-256 pins over their
+// non-comment lines, judged by the two tests below.
+const guardedYaml = [
+  ['.github/workflows/ci.yml', '74072301d41ef6cac4f0ffc8f8972a0e4567b1dbab17e72b0e8917a9a391935a'],
+  ['.github/workflows/codeql.yml', '36c6f82bd76ad726758e5faa4d4d4fe46bff140b8d4fce2f54a19858760d572b'],
+  ['.github/dependabot.yml', '65bd69fc918c71e31866e0f9412b1a8926b1351f14f11c46097b4b96857aa9af'],
+  ['.github/release.yml', '25b441f3ca2a30313915f85647293313190ca945cf370b739479944c8f93dc12'],
+];
 
-test('dependabot updates actions and no listed key can silently stop it', () => {
-  // Reading the file is itself the guard against the config
-  // being moved or deleted: read() throws, and the test goes
-  // red instead of Dependabot silently stopping. The cadence,
-  // cooldown and the exact open-PR limit are deliberate
-  // choices left to review; the codeql-action grouping below
-  // is pinned because the pair must move together.
-  const dependabot = readYaml('.github/dependabot.yml');
-  assert.match(dependabot, /^version: 2$/m);
-  assert.equal(dependabot.split('package-ecosystem:').length - 1, 1);
-  assert.match(dependabot, /package-ecosystem: github-actions/);
-  // No ignore list, allow list or exclude patterns: each stops
-  // an action receiving updates silently, pin and all, while
-  // every check stays green.
-  assert.doesNotMatch(dependabot, /^\s+ignore:/m, 'dependabot must not ignore any update');
-  assert.doesNotMatch(
-    dependabot,
-    /^\s+allow:/m,
-    'dependabot must not narrow updates to an allow list'
-  );
-  assert.doesNotMatch(
-    dependabot,
-    /^\s+exclude-patterns:/m,
-    'dependabot must not exclude patterns from a group'
-  );
-  // codeql-action's init and analyze are versioned together;
-  // a group naming them must exist for version updates and for
-  // security updates (groups default to version updates only).
-  assert.ok(
-    dependabot.split("'github/codeql-action/*'").length - 1 >= 2,
-    'codeql-action is grouped for version and security updates'
-  );
-  assert.match(dependabot, /applies-to: security-updates/);
-  assert.match(dependabot, /^ {4}directory: \/$/m);
-  // A limit of 0 disables Dependabot silently, every check
-  // still green; the exact positive value is review's to
-  // choose, and a duplicate key must not shadow the pinned
-  // one.
-  assert.match(dependabot, /^ {4}open-pull-requests-limit: [1-9]\d*$/m);
-  assert.equal(dependabot.split('open-pull-requests-limit:').length - 1, 1);
-});
-
-test('job-level permissions are pinned for every job', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  // The test job carries no job-level permissions: it inherits
-  // the workflow's contents: read, and a job-level block added
-  // there could only widen what a test run's token may do.
-  assert.doesNotMatch(
-    block(ci, '  ', 'test'),
-    /^ {4}permissions:/m,
-    'test must not carry job-level permissions'
-  );
-  // The gate only reads the needs results; it holds none.
-  assert.match(block(ci, '  ', 'gate'), /^ {4}permissions: \{\}$/m);
-  // version reads the base branch and the pull request's file
-  // list, nothing more; release writes contents, nothing
-  // more. Each block is pinned whole, steps line included, so
-  // an added permission cannot hide under the pinned one.
-  assert.match(
-    block(ci, '  ', 'version'),
-    /^ {4}permissions:\n {6}contents: read\n {6}pull-requests: read\n {4}steps:$/m
-  );
-  assert.match(
-    block(ci, '  ', 'release'),
-    /^ {4}permissions:\n {6}contents: write\n {4}steps:$/m
-  );
-  // Exactly those three job-level blocks exist in the file.
-  assert.equal((ci.match(/^ {4}permissions:/gm) || []).length, 3);
-  // The CodeQL job likewise inherits its workflow-level block.
-  assert.doesNotMatch(
-    block(readYaml('.github/workflows/codeql.yml'), '  ', 'analyze'),
-    /^ {4}permissions:/m,
-    'analyze must not carry job-level permissions'
-  );
-});
-
-test('package.json gate scripts and CI agree, and CI runs node directly', () => {
-  const pkg = JSON.parse(read('package.json'));
-  const ci = readYaml('.github/workflows/ci.yml');
-  // The workflow must run the gates through node directly --
-  // never through package.json scripts, which a pull request
-  // could otherwise redefine to pass itself -- and the two
-  // statements of each command must agree, so the local and CI
-  // gates cannot drift apart. The command text itself is
-  // stated once in each place and not pinned to a copy here.
-  assert.equal(pkg.scripts.start, 'node server.js');
-  for (const name of ['test', 'test:coverage', 'check']) {
-    assert.ok(pkg.scripts[name]?.startsWith('node '), `script ${name} runs node directly`);
-    assert.equal(
-      ci.split(`run: ${pkg.scripts[name]}\n`).length - 1,
-      1,
-      `ci.yml runs the ${name} command exactly once`
+test('the root and .github tree shapes admit only what this tree carries', () => {
+  // A new root entry that is not a document -- an .npmrc
+  // redirecting local npm runs, a lockfile, an editor or
+  // tool config directory, CODEOWNERS, .env.example -- is a
+  // deliberate addition and updates this guard in the same
+  // change. Documents are the bilingual guard's to judge,
+  // so .md names are not listed here.
+  const rootEntries = fs.readdirSync(root).filter((name) => name !== '.git');
+  const requiredRootEntries = [
+    '.gitattributes', '.github', '.gitignore', 'LICENSE', 'docs',
+    'package.json', 'scripts', 'server.js', 'src', 'test',
+    'test-helpers',
+  ];
+  for (const required of requiredRootEntries) {
+    assert.ok(rootEntries.includes(required), `root must carry ${required}`);
+  }
+  for (const name of rootEntries) {
+    assert.ok(
+      name.endsWith('.md') || requiredRootEntries.includes(name),
+      `root entry ${name} is not a document or a known file`
     );
   }
-  // The per-test timeout is part of the test command, so a hung
-  // test fails by name instead of eating the job timeout.
-  assert.match(pkg.scripts.test, /--test-timeout=\d+/);
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    assert.doesNotMatch(readYaml(rel), /\bnpm (run|test)\b/, `${rel} must not gate through npm scripts`);
-  }
-  // Exactly one matrix leg carries the coverage flags (the
-  // matrix test pins which leg; the if test pins the step
-  // conditions).
-  assert.equal(ci.split('coverage: true').length - 1, 1);
-  // The development docs state the same thresholds the script
-  // enforces; a gate raised in one place only would leave the
-  // documented numbers quietly wrong.
-  const thresholds =
-    /--test-coverage-lines=(\S+) --test-coverage-branches=(\S+) --test-coverage-functions=(\S+)/
-      .exec(pkg.scripts['test:coverage']);
-  assert.ok(thresholds, 'coverage script states its three thresholds');
-  // What must agree is the numbers, in line/branch/function
-  // order, on the line that runs the coverage gate; the words
-  // around them are each language's to choose, so the exact
-  // phrasing is not pinned here.
-  for (const rel of ['docs/development.md', 'docs/ja/development.md']) {
-    const gateLine = readYaml(rel)
-      .split('\n')
-      .find((line) => line.includes('npm run test:coverage') && line.includes('%'));
-    assert.ok(gateLine, `${rel} must state the coverage thresholds`);
-    assert.deepEqual(
-      [...gateLine.matchAll(/(\d+(?:\.\d+)?)%/g)].map((match) => match[1]),
-      [thresholds[1], thresholds[2], thresholds[3]],
-      `${rel} must state the coverage thresholds package.json enforces`
-    );
+  // The .github tree carries exactly the four known .yml
+  // files. Anything else -- an extra workflow (new code
+  // execution), a template, CODEOWNERS, FUNDING -- is a
+  // deliberate addition and updates this guard in the same
+  // change.
+  assert.deepEqual(walkFiles('.github').sort(),
+    guardedYaml.map(([rel]) => rel).sort());
+  // .gitignore and .gitattributes stand exactly as pinned:
+  // every non-blank, non-comment line, in order. A pattern
+  // that hides tracked source, or a further attributes rule
+  // overriding eol, is a casual edit this stops; an
+  // intentional edit updates the pin in the same change.
+  const pinnedLines = (rel) => rawLinesOf(read(rel))
+    .filter((line) => line.trim() !== '' && !line.startsWith('#'));
+  assert.deepEqual(pinnedLines('.gitignore'), [
+    'node_modules/', '*.log', '.DS_Store', 'Thumbs.db',
+    '.env*',
+  ], '.gitignore lines are pinned exact');
+  assert.deepEqual(pinnedLines('.gitattributes'),
+    ['* text=auto eol=lf'],
+    '.gitattributes must carry exactly the text=auto eol=lf rule');
+});
+
+// The guarded YAML files stand exactly as pinned below, by
+// SHA-256 over their non-blank lines that are not full-line
+// comments, in order, inline comments included (an action
+// pin's version comment is part of its line), joined with
+// LF. Comment and blank-line edits are free; any other edit
+// is intentional and updates the hash in the same change
+// (the failure output carries the actual hash). No YAML
+// spelling is parsed or refused beyond this: a form not in
+// these lines is not tracked, and if one is actually
+// introduced and matters, add one representative case then.
+test('the guarded YAML files keep their exact non-comment lines', () => {
+  for (const [rel, hash] of guardedYaml) {
+    const lines = rawLinesOf(read(rel))
+      .filter((line) => line.trim() !== '' && !/^[ \t]*#/.test(line));
+    const actual = createHash('sha256').update(lines.join('\n')).digest('hex');
+    assert.equal(actual, hash, `${rel} non-comment lines are pinned exact`);
   }
 });
 
-test('the workflow file set, triggers and top-level permissions are pinned', () => {
-  // A new workflow file is a deliberate addition, never a
-  // drive-by: the set is exactly these two.
-  assert.deepEqual(fs.readdirSync(path.join(root, '.github', 'workflows')).sort(), [
-    'ci.yml',
-    'codeql.yml',
-  ]);
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    const text = readYaml(rel);
-    // pull_request_target would run with the base repository's
-    // token and secrets; nothing here may switch to it.
-    assert.doesNotMatch(text, /pull_request_target/, rel);
-    // edited covers retargeting the base branch; without it a
-    // retargeted pull request keeps checks from its old base.
-    assert.match(
-      text,
-      /^ {4}types: \[opened, synchronize, reopened, edited\]$/m,
-      `${rel} must keep the edited trigger`
-    );
-    // No trigger filter beyond the pinned push branches and
-    // pull-request types: a paths/branches/tags filter added
-    // to either event would stop the required checks from
-    // starting at all, silently.
-    assert.doesNotMatch(
-      text,
-      /^\s+(paths|paths-ignore|branches-ignore|tags|tags-ignore):/m,
-      `${rel} must not filter triggers`
-    );
-    assert.equal(
-      (text.match(/^\s+branches:/gm) || []).length,
-      1,
-      `${rel} states branches only for push`
-    );
-    // One top-level permissions block, at column zero.
-    assert.equal((text.match(/^permissions:/gm) || []).length, 1, rel);
-  }
-  // Each block is pinned whole, following blank line and next
-  // key included, mirroring the job-level pin: a prefix match
-  // would let an added permission hide under the pinned ones.
-  assert.match(
-    readYaml('.github/workflows/ci.yml'),
-    /^permissions:\n {2}contents: read\n\nconcurrency:$/m
-  );
-  assert.match(
-    readYaml('.github/workflows/codeql.yml'),
-    /^permissions:\n {2}contents: read\n {2}security-events: write\n {2}actions: read\n\nconcurrency:$/m
-  );
-});
-
-test('every checkout drops credentials and every action is SHA-pinned', () => {
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    const text = readYaml(rel);
-    const checkouts = (text.match(/uses: actions\/checkout@/g) || []).length;
-    assert.ok(checkouts > 0, rel);
-    // Each checkout, and only a checkout, carries the setting,
-    // always false: a persisted credential would sit in the
-    // workspace for every later step to use.
-    assert.equal((text.match(/persist-credentials:/g) || []).length, checkouts, rel);
-    assert.equal(
-      (text.match(/^ {10}persist-credentials: false$/gm) || []).length,
-      checkouts,
-      rel
-    );
-    const uses = text
-      .split('\n')
-      .filter((line) => /(^|[\s-{])uses\s*:/.test(line));
-    assert.ok(uses.length > 0, rel);
-    for (const line of uses) {
-      // The value rides on the same line as a step item: a bare
-      // "uses:" with the value on the next line, or a job-level
-      // uses (a reusable workflow call, whose steps this file
-      // would no longer describe), must not slip past the pin.
-      assert.match(
-        line,
-        /^ {6}- uses: [\w.-]+\/[\w./-]+@[0-9a-f]{40}( # \S+)?$/,
-        `${rel}: uses must be a pinned step action: ${line.trim()}`
-      );
+test('the development docs state the gate timeout, coverage thresholds and matrix', () => {
+  // The values themselves are pinned where they live:
+  // package.json and the workflow non-comment lines
+  // above. This test only keeps the development docs'
+  // statements of them from drifting.
+  for (const [rel, local, timeout, matrix] of [
+    ['docs/development.md',
+      'npm run test:coverage  # coverage gate (line 95% / branch 90% / function 90%)',
+      'each test has a timeout of 60 seconds (`--test-timeout=60000`)',
+      'in a 7-way matrix (Ubuntu × Node 22/24/26, Windows × Node 22/26, macOS × Node 22/26)'],
+    ['docs/ja/development.md',
+      'npm run test:coverage  # カバレッジゲート（行95% / 分岐90% / 関数90%）',
+      'テスト1件あたり60秒のタイムアウトが設定されます（`--test-timeout=60000`）',
+      '7通りの組み合わせ（Ubuntu×Node.js 22/24/26、Windows×Node.js 22/26、macOS×Node.js 22/26）'],
+  ]) {
+    const text = read(rel);
+    for (const statement of [local, timeout, matrix]) {
+      assert.ok(text.includes(statement), `${rel} must state: ${statement}`);
     }
+    assert.ok(text.includes('22.8'), `${rel} must state the coverage-flag floor`);
   }
 });
 
-test('the required check names and job conditions are pinned', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  // Branch protection requires these names; renaming a job
-  // would silently un-require it.
-  assert.match(block(ci, '  ', 'gate'), /^ {4}name: all tests$/m);
-  assert.match(block(ci, '  ', 'version'), /^ {4}name: version bump$/m);
-  assert.match(
-    block(readYaml('.github/workflows/codeql.yml'), '  ', 'analyze'),
-    /^ {4}name: analyze \(javascript-typescript\)$/m
-  );
-  // The gate must run even when the matrix failed; without
-  // always() a failed matrix would skip it and the required
-  // check would never report failure.
-  assert.match(block(ci, '  ', 'gate'), /^ {4}needs: \[test\]$/m);
-  // The version check judges pull requests only; on push it
-  // would compare main against itself.
-  assert.match(block(ci, '  ', 'version'), /^ {4}if: github\.event_name == 'pull_request'$/m);
-});
-
-test('the fields the matrix and jobs actually run on are pinned', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  const codeql = readYaml('.github/workflows/codeql.yml');
-  // The matrix values are pinned as legs; these are the fields
-  // that consume them. Retargeting runs-on or node-version
-  // would keep every check name while changing what ran.
-  assert.match(block(ci, '  ', 'test'), /^ {4}runs-on: \$\{\{ matrix\.os \}\}$/m);
-  assert.match(ci, /^ {10}node-version: \$\{\{ matrix\.node \}\}$/m);
-  // The version and release jobs run the engines floor.
-  assert.equal((ci.match(/^ {10}node-version: 22$/gm) || []).length, 2);
-  // Both workflows trigger on main pushes; another branch
-  // would stop CI, releases and CodeQL on merge.
-  for (const [rel, text] of [['ci.yml', ci], ['codeql.yml', codeql]]) {
-    assert.match(text, /^ {2}push:\n {4}branches: \[main\]$/m, `${rel} pushes trigger on main`);
+test('the docs state the required checks in one table', () => {
+  const expected = ['all tests', 'version bump', 'analyze (javascript-typescript)'];
+  for (const [rel, heading] of [
+    ['docs/development.md', '### Required checks'],
+    ['docs/ja/development.md', '### 必須チェック'],
+  ]) {
+    const lines = proseLines(rel);
+    const range = headingSectionRange(lines, heading);
+    assert.ok(range, `${rel} must keep its required-checks section`);
+    const rows = tableBodyRows(lines.slice(...range), `${rel} required checks`)
+      .map((line) => splitTableRow(line)[0].trim().replace(/^`|`$/g, ''));
+    assert.deepEqual(rows, expected, `${rel} required-check table`);
   }
-  // The analysis itself: language and query suite, not just
-  // the check name they report under.
-  assert.match(codeql, /^ {10}languages: javascript-typescript$/m);
-  assert.match(codeql, /^ {10}queries: security-extended$/m);
 });
 
-test('the version fetch authenticates through the environment, not argv', () => {
-  const version = block(readYaml('.github/workflows/ci.yml'), '  ', 'version');
-  assert.match(version, /export GIT_CONFIG_KEY_0="http\.https:\/\/github\.com\/\.extraheader"/);
-  assert.match(
-    version,
-    /export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic \$\(printf 'x-access-token:%s' "\$GH_TOKEN"/
-  );
-  assert.match(version, /export GIT_CONFIG_COUNT="1"/);
-  const fetchLine = version.split('\n').find((line) => line.includes('git fetch'));
-  assert.ok(fetchLine, 'version job must fetch the base branch');
-  assert.doesNotMatch(fetchLine, /GH_TOKEN|extraheader|AUTHORIZATION/);
-});
-
-test('no job or step may continue on error, and only the gate runs always', () => {
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    // continue-on-error at either level turns a failing gate
-    // green without changing its name; there is no legitimate
-    // use for it in these workflows.
-    assert.doesNotMatch(readYaml(rel), /continue-on-error/, `${rel} must not continue on error`);
+// Literal requires in the forms this tree uses: require('...'),
+// require("...") and the require.resolve spellings of both. Other
+// spellings are not tracked; if one is introduced and matters, add
+// one representative case then.
+const literalRequire =
+  /^(?:const [^\n]*=|}\s*=|\s*)\s*require(\.resolve)?\((?:'([^']+)'|"([^"]+)")\);?/gm;
+const literalRequires = (source) => [...source.matchAll(literalRequire)];
+const countOf = (text, pattern) =>
+  [...text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))].length;
+const assertNoIndirectLoader = (source, label) => {
+  assert.doesNotMatch(source, /\b(?:createRequire|mainModule|_load)\b/,
+    `${label}: indirect loader spellings are refused`);
+  assert.doesNotMatch(source, /\bimport\s*\(/,
+    `${label}: dynamic import is refused`);
+};
+const assertNoConfigRead = (rel, source) => {
+  const configPaths = new Set([
+    path.join(root, 'src', 'config.js'),
+    fs.realpathSync(path.join(root, 'src', 'config.js')),
+  ]);
+  const resolve = createRequire(path.join(root, rel)).resolve;
+  for (const match of literalRequires(source)) {
+    if (match[1]) continue;
+    let target;
+    try {
+      target = resolve(match[2] ?? match[3]);
+    } catch {
+      continue;
+    }
+    assert.ok(!configPaths.has(target), `${rel} must not read config`);
   }
-  const ci = readYaml('.github/workflows/ci.yml');
-  // always() belongs to the gate alone, so it reports failure
-  // when a needed job failed. Anywhere else -- the release
-  // job's condition included -- it would run a job whose
-  // prerequisites did not pass.
-  assert.equal((ci.match(/always\(\)/g) || []).length, 1, 'exactly one always() in ci.yml');
-  assert.match(block(ci, '  ', 'gate'), /^ {4}if: always\(\)$/m);
-  assert.doesNotMatch(block(ci, '  ', 'release'), /always\(\)/);
-  assert.doesNotMatch(readYaml('.github/workflows/codeql.yml'), /always\(\)/);
+};
+test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
+  const config = read('src/config.js');
+  assert.equal(countOf(config, /\bmaxHeaderSizeBytes:/), 1,
+    'config carries exactly one maxHeaderSizeBytes site');
+  const configBanRels = walkFiles('src')
+    .filter((file) => file.endsWith('.js') && file !== 'src/config.js');
+  for (const rel of configBanRels) {
+    const source = read(rel);
+    assertNoIndirectLoader(source, rel);
+    assertNoConfigRead(rel, source);
+  }
+  for (const rel of ['src/player.js', 'src/session.js']) {
+    const source = read(rel);
+    assert.equal(countOf(source, /\bmaxHeaderSize: maxHeaderSizeBytes,/), 1,
+      `${rel} must pin maxHeaderSize exactly once`);
+  }
+  const server = read('server.js');
+  assert.equal(countOf(server, /\bmaxHeaderSizeBytes: config\.maxHeaderSizeBytes,/), 1,
+    'player site injects exactly once');
+  assert.equal(countOf(server, /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/), 1,
+    'session site injects exactly once');
+  assert.equal(countOf(server, /\bmaxHeaderSize: config\.maxHeaderSizeBytes,/), 1,
+    'inbound server injects exactly once');
 });
 
-test('the test matrix covers the platforms and node lines it proves', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  const testJob = block(ci, '  ', 'test');
-  // The exact legs are a deliberate choice; what the gate
-  // stands on is breadth: every platform, the engines floor
-  // and a newer line, and exactly one coverage leg, on Ubuntu.
-  // Dropping a platform or the coverage leg would change what
-  // "all tests" proves without renaming any check.
-  const legs = [...testJob.matchAll(/^ {10}- os: (\S+)\n {12}node: (\d+)(\n {12}coverage: true)?$/gm)].map(
-    (m) => [m[1], Number(m[2]), Boolean(m[3])]
-  );
-  assert.ok(legs.length > 0, 'the matrix states its legs');
-  const platforms = new Set(legs.map(([os]) => os.split('-')[0]));
-  assert.deepEqual([...platforms].sort(), ['macos', 'ubuntu', 'windows']);
-  const nodes = new Set(legs.map(([, node]) => node));
-  assert.ok(nodes.has(22), 'the engines floor is tested');
-  assert.ok([...nodes].some((node) => node > 22), 'a newer node line is tested');
-  const coverage = legs.filter(([, , flag]) => flag);
-  assert.equal(coverage.length, 1, 'exactly one coverage leg');
-  assert.equal(coverage[0][0].split('-')[0], 'ubuntu');
+// server.js is the one wiring site: a swapped or dropped
+// injection (failure windows, budgets, retry/cooldown values,
+// concurrency) changes upstream load or classification with no
+// runtime test observing it, so each injected line is pinned
+// exactly once in the spelling server.js uses.
+test('server wiring injects each config value into its one site', () => {
+  const server = read('server.js');
+  const identity = [
+    'apiKey', 'maxInFlightDecodedBytes', 'retryDelaysMs',
+    'refusalCooldownMs', 'failureCacheMs', 'longFailureCacheMs',
+    'failureCacheMaxEntries', 'failureCacheMaxCharge',
+    'bodyCacheMaxEntries', 'bodyCacheMaxCharge',
+  ];
+  const renamed = [
+    ['timeoutMs', 'upstreamTimeoutMs'], ['ttlMs', 'cacheTtlMs'],
+    ['maxEntries', 'cacheMaxEntries'], ['maxCharge', 'cacheMaxCharge'],
+    ['poolSize', 'sessionPoolSize'], ['maxAgeMs', 'sessionMaxAgeMs'],
+  ];
+  for (const [name, key] of [...identity.map((name) => [name, name]), ...renamed]) {
+    assert.equal(countOf(server, new RegExp(`\\b${name}: config\\.${key},`)), 1,
+      `${name} injects config.${key} exactly once`);
+  }
+  assert.ok(server.includes(
+    'createAgent(\n  config.httpsProxy,\n  config.upstreamConcurrency,\n  config.sessionPoolSize\n)'),
+    'agent receives proxy, upstream cap and session pool in order');
+  assert.ok(server.includes('}),\n  config.upstreamConcurrency\n);'),
+    'the limiter receives the upstream cap');
+  assert.ok(server.includes('createPlayerClient({\n    agent,'),
+    'the player receives the agent');
+  assert.ok(server.includes('requestImpl: https.request,'),
+    'the player receives https.request');
+  assert.ok(server.includes(
+    'createStreamService({\n  fetchPlayer,\n  cache,\n  session,'),
+    'the service receives player, cache and session in order');
+  // The shutdown grace is stated in deployment.md as 10
+  // seconds; no behavior test waits it out, so the constant
+  // itself is pinned here against a silent change.
+  assert.equal(countOf(server, /const SHUTDOWN_GRACE_MS = 10_000;/), 1,
+    'the shutdown grace stays at the documented 10 seconds');
+  assert.equal(countOf(server, /setTimeout\(forceShutdown, SHUTDOWN_GRACE_MS\)\.unref\(\);/), 1,
+    'the grace constant is wired to the force-shutdown timer');
+  // api.md promises 408 when receiving runs past the
+  // request timeout; reaching it in a behavior test
+  // would wait out the real 90 seconds, so the mapping
+  // itself is pinned here against a silent change to
+  // the generic 400.
+  assert.equal(countOf(server,
+    /ERR_HTTP_REQUEST_TIMEOUT: \[408, 'request timeout'\],/), 1,
+    'the documented 408 answer stays mapped');
 });
 
 test('the base-branch checker is one self-contained file', () => {
-  // The version job extracts scripts/check-version-bump.js from
-  // the base branch and runs that single file alone, so a
-  // sibling require would not be there to load — and a pull
-  // request adding one would break its own gate in a way no
-  // local test run (where the sibling exists) would show. The
-  // shared helpers therefore live in that file, and its only
-  // require is the node:fs builtin.
-  const checker = readJs('scripts/check-version-bump.js');
-  const requires = [...checker.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)].map(
-    (match) => match[1]
-  );
-  assert.deepEqual(requires, ['node:fs']);
-  // A computed require would evade the list above.
-  assert.equal((checker.match(/require\(/g) || []).length, 1);
+  // The version job extracts this single file from the base branch
+  // and runs it alone, so every literal require in the tracked
+  // forms must be a builtin.
+  const checker = read('scripts/check-version-bump.js');
+  const literals = literalRequires(checker);
+  assert.ok(literals.length > 0, 'the checker requires its builtin');
+  for (const match of literals) {
+    const specifier = match[2] ?? match[3];
+    assert.ok(specifier.startsWith('node:'),
+      `checker must require only builtins: ${specifier}`);
+  }
+  assertNoIndirectLoader(checker, 'scripts/check-version-bump.js');
 });
 
 // The documentation guards share one scan of the tree: every
 // Markdown file that exists is link-checked, so a new root
-// document, a docs subdirectory or a .github template cannot
-// sit outside the check by not being listed here. The root
-// .git and node_modules are not repository content (the tree
-// check refuses the latter); everything else is walked.
-const walkFiles = (dir) => {
-  const files = [];
-  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
-    if (dir === '.' && (entry.name === '.git' || entry.name === 'node_modules')) continue;
-    const rel = dir === '.' ? entry.name : `${dir}/${entry.name}`;
-    if (entry.isDirectory()) files.push(...walkFiles(rel));
-    else if (entry.isFile()) files.push(rel);
-  }
-  return files;
-};
-const docFiles = walkFiles('.').filter((rel) => rel.endsWith('.md')).sort();
-// Outside .github (templates are GitHub UI text, not part of
-// the translated set), every document is one half of an
-// English/Japanese pair: docs/<path> pairs with
-// docs/ja/<path>, and any other <name>.md pairs with
-// <name>.ja.md beside it. A document added without its
-// counterpart, or a Japanese document with no English
-// original, is drift the parity test reports.
+// document or a docs subdirectory cannot sit outside the
+// check by not being listed here.
+const docFiles = walkFiles('.')
+  .filter((rel) => rel.endsWith('.md'))
+  .sort();
+// A lone CR is a line ending to CommonMark but not to the
+// split('\n') scans below, so it is refused in the raw text
+// of every guarded Markdown file. A CRLF pair stands:
+// rawLinesOf reads it as the LF it pairs into.
+for (const rel of docFiles) {
+  assert.ok(!/\r(?!\n)/.test(read(rel)),
+    `${rel}: a lone CR line break is refused`);
+}
+
+// Every document is one half of an English/Japanese pair:
+// docs/<path> pairs with docs/ja/<path>, and any other
+// <name>.md pairs with <name>.ja.md beside it.
 const isJapaneseDoc = (rel) => rel.endsWith('.ja.md') || rel.startsWith('docs/ja/');
 const japaneseCounterpart = (rel) =>
   rel.startsWith('docs/') ? `docs/ja/${rel.slice('docs/'.length)}` : rel.replace(/\.md$/, '.ja.md');
-const englishDocs = docFiles.filter((rel) => !rel.startsWith('.github/') && !isJapaneseDoc(rel));
+const englishDocs = docFiles.filter((rel) => !isJapaneseDoc(rel));
 const docPairs = englishDocs.map((en) => [en, japaneseCounterpart(en)]);
-// Fenced code is example text, not prose: its #-comments are
-// not headings and its bracketed text is not links. Every
-// extraction below goes through this, headings included.
-const stripFences = (text) => {
-  let fenced = false;
-  return text
-    .split(/\r?\n/)
-    .filter((line) => {
-      if (/^\s*(```|~~~)/.test(line)) {
-        fenced = !fenced;
-        return false;
-      }
-      return !fenced;
-    })
-    .join('\n');
+// Fences in the form the documents use: a ``` run indented
+// by at most three spaces (list indentation), an info
+// string on the opening line, and a closing ``` alone.
+// Other fence spellings are not tracked.
+const fenceScan = function* (lines) {
+  let inside = false;
+  for (const line of lines) {
+    const marker = /^ {0,3}```(.*)$/.exec(line);
+    if (!inside && marker) {
+      inside = true;
+      yield { line, kind: 'open', info: marker[1].trim() };
+    } else if (inside && marker && marker[1].trim() === '') {
+      inside = false;
+      yield { line, kind: 'close' };
+    } else {
+      yield { line, kind: inside ? 'inside' : 'outside' };
+    }
+  }
 };
-const proseLines = (rel) => stripFences(read(rel)).split('\n');
-// Inline code is example text too. A code span opens with a
-// run of backticks and closes with a run of the same length,
-// so ``code ` inside`` is one span, not two.
-const stripInlineCode = (text) => text.replace(/(`+)[^\n]*?\1/g, '');
+// Fenced code is example text, not prose: its #-comments
+// are not headings and its bracketed text is not links.
+// Excluded lines are blanked, not removed, so a locator
+// reading this view maps line for line onto the raw text.
+const proseText = (rel) =>
+  [...fenceScan(rawLinesOf(read(rel)))]
+    .map(({ line, kind }) => (kind === 'outside' ? line : ''))
+    .join('\n');
+const proseLines = (rel) => proseText(rel).split('\n');
+// Inline code is example text too. A code span opens with
+// a run of backticks and closes with a run of the same
+// length on the same line, so ``code ` inside`` is one
+// span. A removed span leaves one placeholder character,
+// so the text either side does not join.
+const mapInlineCode = (text, replace) => {
+  let kept = '';
+  for (let i = 0; i < text.length;) {
+    if (text[i] !== '`') {
+      kept += text[i];
+      i++;
+      continue;
+    }
+    let run = 0;
+    while (text[i + run] === '`') run++;
+    let close = -1;
+    for (let j = i + run; j < text.length && text[j] !== '\n';) {
+      if (text[j] !== '`') {
+        j++;
+        continue;
+      }
+      let closing = 0;
+      while (text[j + closing] === '`') closing++;
+      if (closing === run) {
+        close = j;
+        break;
+      }
+      j += closing;
+    }
+    if (close === -1) {
+      kept += text.slice(i, i + run);
+      i += run;
+      continue;
+    }
+    kept += replace(text.slice(i + run, close));
+    i = close + run;
+  }
+  return kept;
+};
+const stripInlineCode = (text) => mapInlineCode(text, () => '\u0000');
 const headingsOf = (rel) =>
   proseLines(rel).flatMap((line) => {
-    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-    return heading ? [{ level: heading[1].length, text: heading[2] }] : [];
+    const heading = headingOf(line);
+    return heading ? [heading] : [];
   });
-// GitHub's heading anchor: link syntax contributes its text,
-// the rest is lower-cased, punctuation dropped and spaces
-// hyphenated. A repeated heading's anchor takes a -1, -2, …
-// suffix, skipping suffixes another heading already took.
+// Tables in the form the documents use: rows indented by
+// at most three spaces, a leading and trailing pipe, and a
+// |---| delimiter row under the header. Cells split on
+// unescaped pipes only; \| is cell text and reads back as
+// a pipe. Other table spellings are not tracked.
+const isTableSeparator = (line) =>
+  /^ {0,3}\|[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*[ \t]*\|[ \t]*$/.test(line ?? '');
+const trimTableSpacing = (text) =>
+  text.replace(/^[ \t]+|[ \t]+$/g, '');
+const splitTableRow = (line) => {
+  const rest = trimTableSpacing(line).replace(/^\|/, '');
+  const cells = [];
+  let start = 0;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] !== '|') continue;
+    let backslashes = 0;
+    while (rest[i - 1 - backslashes] === '\\') backslashes++;
+    if (backslashes % 2 === 0) {
+      cells.push(rest.slice(start, i));
+      start = i + 1;
+    }
+  }
+  cells.push(rest.slice(start));
+  if (cells.length > 1 && cells[cells.length - 1] === '') cells.pop();
+  return cells;
+};
+const restoreTableCell = (cell) => cell.replace(/\\\|/g, '|');
+// The body rows of every table in these lines: the rows
+// after a delimiter row, until a line that is not a table
+// row. The delimiter row's cell count must match its
+// header row's, or GitHub renders no table from it.
+const tableBodyRows = (lines, label) => {
+  const rows = [];
+  let sawTable = false;
+  let inBody = false;
+  let headerCells = 0;
+  lines.forEach((line, i) => {
+    if (isTableSeparator(line)) {
+      assert.ok(i > 0, `${label}: table delimiter row with no header row`);
+      headerCells = splitTableRow(lines[i - 1]).length;
+      assert.equal(
+        splitTableRow(line).length,
+        headerCells,
+        `${label}: table delimiter row cell count must match its header row: ${line}`
+      );
+      sawTable = true;
+      inBody = true;
+      return;
+    }
+    if (inBody && /^ {0,3}\|/.test(line)) {
+      // A body row with more cells than the header renders
+      // with the extra cells dropped, hiding written
+      // content from the reader; fewer renders empty cells.
+      assert.equal(
+        splitTableRow(line).length,
+        headerCells,
+        `${label}: table body row cell count must match its header row: ${line}`
+      );
+      rows.push(line);
+      return;
+    }
+    inBody = false;
+  });
+  assert.ok(sawTable, `${label}: no table delimiter row`);
+  return rows;
+};
+// One table cell as stated: spacing trimmed, escaped pipes
+// restored, a lone code span read as the text it wraps.
+const cellText = (cell) => {
+  const text = restoreTableCell(trimTableSpacing(cell ?? ''));
+  const code = /^`([^`]+)`$/.exec(text);
+  return code ? code[1] : text;
+};
+// The line a named table starts on: its header row.
+const tableStartAt = (lines, header) =>
+  lines.findIndex((line) =>
+    /^ {0,3}\|/.test(line) &&
+    line.replace(/^[ \t]+/, '').startsWith(header));
+// GitHub's heading anchor for the headings these documents
+// carry: code-span text stands, the rest is lower-cased,
+// punctuation dropped, and spaces hyphenated.
 const slug = (heading) =>
-  heading
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+  mapInlineCode(heading, (content) => content)
     .trim()
     .toLowerCase()
-    .replace(/[`*~]/g, '')
-    .replace(/[^\p{L}\p{N}_\- ]/gu, '')
+    .replace(/[^\p{L}\p{N}_ -]/gu, '')
     .replace(/ /g, '-');
-const headingsWithAnchors = (rel) => {
-  const taken = new Map();
-  return headingsOf(rel).map((heading) => {
-    const base = slug(heading.text);
-    let anchor = base;
-    while (taken.has(anchor)) {
-      taken.set(base, taken.get(base) + 1);
-      anchor = `${base}-${taken.get(base)}`;
-    }
-    taken.set(anchor, 0);
-    return { ...heading, anchor };
-  });
-};
 const anchorCache = new Map();
-const headingAnchorsFor = (rel) => {
+const anchorsFor = (rel) => {
   if (!anchorCache.has(rel)) {
-    anchorCache.set(rel, headingsWithAnchors(rel).map((h) => h.anchor));
+    anchorCache.set(rel, new Set(headingsOf(rel).map((h) => slug(h.text))));
   }
   return anchorCache.get(rel);
 };
-const anchorsFor = (rel) => new Set(headingAnchorsFor(rel));
-// Every inline link destination as written, image sources
-// included. Matching the ](destination) tail rather than
-// [text](destination) is what sees both destinations of a
-// badge, [![alt](image)](target): the outer target (the
-// licence, a deployment anchor, a workflow page) is a link a
-// reader follows exactly like the image source a badge
-// service fetches, and neither may drift unchecked. The
-// documents use this inline form only, so it is the form
-// extracted; anything else a document might write is not
-// silently half-read here.
-const linkTargets = (rel) =>
-  [...stripInlineCode(stripFences(read(rel))).matchAll(/\]\(([^)\s]+)\)/g)].map(
-    (match) => match[1]
-  );
-// Internal link targets as written; external schemes are not
-// this repository's to resolve.
+// Link destinations in the form the documents use: a bare
+// destination in ](destination), image sources included,
+// so both destinations of a badge are seen. Angle-bracket
+// destinations, titles, and reference definitions are not
+// tracked.
+const linkTargetsIn = (prose) =>
+  [...prose.matchAll(/\]\(([^)\s]+)\)/g)].map((match) => match[1]);
+// Internal link targets as written; external schemes and
+// protocol-relative destinations are not this repository's
+// to resolve.
+const isInternalTarget = (target) =>
+  !/^[a-z][a-z0-9+.-]*:/i.test(target) && !target.startsWith('//');
 const internalLinks = (rel) =>
-  linkTargets(rel).filter((target) => !/^[a-z][a-z0-9+.-]*:/i.test(target));
-const resolveLink = (rel, target) => {
-  const hashAt = target.indexOf('#');
-  const targetPath = hashAt === -1 ? target : target.slice(0, hashAt);
-  const rawAnchor = hashAt === -1 ? '' : target.slice(hashAt + 1);
-  // Anchors may be percent-encoded in the link; GitHub
-  // compares the decoded form against the heading slug.
-  let anchor = rawAnchor;
+  linkTargetsIn(stripInlineCode(proseText(rel))).filter(isInternalTarget);
+const decode = (text) => {
   try {
-    anchor = decodeURIComponent(rawAnchor);
+    return decodeURIComponent(text);
   } catch {
     // Not valid percent-encoding: the raw form matches no
-    // slug, so the anchor check reports it as written.
+    // path or slug, so the check reports it as written.
+    return text;
   }
+};
+const resolveLink = (rel, target) => {
+  const hashAt = target.indexOf('#');
+  const beforeHash = hashAt === -1 ? target : target.slice(0, hashAt);
+  const rawAnchor = hashAt === -1 ? '' : target.slice(hashAt + 1);
+  // A query selects a rendering, not a different file; the
+  // path before it is what resolves. Path and anchor may
+  // be percent-encoded; GitHub compares the decoded forms.
+  // A percent-encoded slash or backslash in the path is
+  // refused rather than decoded into a separator the
+  // written path does not state.
+  const rawPath = beforeHash.split('?')[0];
+  assert.ok(
+    !/%(?:2f|5c)/i.test(rawPath),
+    `${rel}: link ${target} carries a percent-encoded slash or backslash in its path; write the literal separator`
+  );
+  const targetPath = decode(rawPath);
+  const anchor = decode(rawAnchor);
+  // An absolute-path destination resolves from the domain
+  // root on GitHub, not from the repository, so it is
+  // refused, not resolved as the relative form.
+  assert.ok(
+    !targetPath.startsWith('/'),
+    `${rel}: link ${target} is an absolute path; write the relative form`
+  );
   const resolved =
     targetPath === ''
       ? rel
@@ -598,23 +666,90 @@ const resolveLink = (rel, target) => {
   return { resolved, anchor };
 };
 test('inline documentation links, anchors and file tables resolve', () => {
+  // A link between paired documents that crosses
+  // languages points at the counterpart, apart from
+  // stated exceptions such as docs/ja/README.md to
+  // README.md (its registry row).
+  // Pointing a same-language link across to the
+  // other language's same-named document instead
+  // (docs/api.md to docs/ja/configuration.md) is
+  // drift the resolution alone cannot see, since that
+  // document exists. A link whose text is exactly
+  // 日本語 or English likewise points at the
+  // counterpart, so crossing the header's
+  // Documentation and 日本語 destinations fails
+  // where the destinations alone still resolve and
+  // one of them is the counterpart. A link whose text
+  // merely begins with 日本語 or English (日本語版,
+  // English version) is not read as a language switch.
+  const counterpart = new Map(
+    docPairs.flatMap(([en, ja]) => [[en, ja], [ja, en]]));
+  const crossLanguageExceptions = new Set([
+    'docs/ja/README.md\nREADME.md',
+  ]);
   let checked = 0;
   for (const rel of docFiles) {
-    for (const target of internalLinks(rel)) {
+    // Slug uniqueness is asserted here, for every
+    // document, not only inside anchorsFor: a duplicate
+    // slug in a document no anchor link points into
+    // would otherwise stand, and the first heading
+    // would silently take the anchor GitHub gives the
+    // second its -1 suffix for.
+    const slugs = headingsOf(rel).map((heading) => slug(heading.text));
+    assert.equal(
+      new Set(slugs).size,
+      slugs.length,
+      `${rel}: heading slugs must be unique: ${slugs.join(', ')}`
+    );
+    const prose = stripInlineCode(proseText(rel));
+    const targets = internalLinks(rel);
+    for (const target of targets) {
       checked++;
       const { resolved, anchor } = resolveLink(rel, target);
       assert.ok(
         resolved !== '..' && !resolved.startsWith('../'),
         `${rel}: link ${target} escapes the repository`
       );
-      assert.ok(
-        fs.existsSync(path.join(root, resolved)),
-        `${rel}: link target ${target} does not exist`
-      );
-      if (anchor !== '') {
+      const absolute = path.join(root, resolved);
+      assert.ok(fs.existsSync(absolute), `${rel}: link target ${target} does not exist`);
+      // A link to a directory renders its README on GitHub,
+      // so that document is the link's target document; a
+      // directory without one has no headings to anchor to.
+      const targetDoc = fs.statSync(absolute).isDirectory()
+        ? `${resolved}/README.md`
+        : resolved;
+      if (
+        counterpart.has(rel) &&
+        counterpart.has(targetDoc) &&
+        isJapaneseDoc(rel) !== isJapaneseDoc(targetDoc)
+      ) {
         assert.ok(
-          anchorsFor(resolved).has(anchor),
-          `${rel}: anchor #${anchor} not found in ${resolved}`
+          counterpart.get(rel) === targetDoc ||
+            crossLanguageExceptions.has(`${rel}\n${targetDoc}`),
+          `${rel}: link ${target} crosses languages to ${targetDoc}, ` +
+            'not its counterpart or a stated exception'
+        );
+      }
+      if (anchor !== '') {
+        const anchorFile = targetDoc;
+        if (anchorFile !== resolved) {
+          assert.ok(
+            fs.existsSync(path.join(root, anchorFile)),
+            `${rel}: anchor #${anchor} on directory ${resolved} with no README.md`
+          );
+        }
+        assert.ok(
+          anchorsFor(anchorFile).has(anchor),
+          `${rel}: anchor #${anchor} not found in ${anchorFile}`
+        );
+      }
+    }
+    if (counterpart.has(rel)) {
+      for (const match of prose.matchAll(/\[(?:日本語|English)\]\(([^)]*)\)/g)) {
+        assert.equal(
+          resolveLink(rel, match[1].trim()).resolved,
+          counterpart.get(rel),
+          `${rel}: language-switch link ${match[0]} must point at its counterpart`
         );
       }
     }
@@ -626,36 +761,140 @@ test('inline documentation links, anchors and file tables resolve', () => {
   // table covers server.js and everything under src/ (the
   // architecture document says so), whatever a file there is
   // named or typed; the scripts table likewise covers
-  // everything under scripts/.
-  const tableRows = (rel, pattern) =>
-    [...read(rel).matchAll(pattern)].map((match) => match[1]).sort();
+  // everything under scripts/. The row set of the table
+  // itself is judged whole -- every table body row under
+  // its heading, whatever its first cell names -- so a row
+  // naming a file outside the covered set is drift too.
+  const tableRows = (rel, heading) => {
+    const lines = proseLines(rel);
+    const range = headingSectionRange(lines, heading);
+    assert.ok(range, `${rel} must keep its file table heading`);
+    // Every table body row in the section counts, in the
+    // first table or a later one: a second table naming a
+    // file outside the covered set is drift.
+    return tableBodyRows(lines.slice(...range), `${rel} file table`)
+      .map((line) => {
+        const cell = cellText(splitTableRow(line)[0]);
+        assert.ok(cell !== '', `${rel} file table: unjudgeable row: ${line}`);
+        return cell;
+      }).sort();
+  };
   const sourceFiles = ['server.js', ...walkFiles('src')].sort();
-  for (const doc of ['docs/architecture.md', 'docs/ja/architecture.md']) {
+  for (const [doc, heading] of [
+    ['docs/architecture.md', '## Module layout'],
+    ['docs/ja/architecture.md', '## モジュール構成'],
+  ]) {
     assert.deepEqual(
-      tableRows(doc, /^\| `((?:src\/[^`]+)|server\.js)` \|/gm),
+      tableRows(doc, heading),
       sourceFiles,
       `${doc} module table must list exactly the source files`
     );
   }
   const scriptFiles = walkFiles('scripts').sort();
-  for (const doc of ['docs/development.md', 'docs/ja/development.md']) {
+  for (const [doc, heading] of [
+    ['docs/development.md', '## Scripts'],
+    ['docs/ja/development.md', '## スクリプト一覧'],
+  ]) {
     assert.deepEqual(
-      tableRows(doc, /^\| `(scripts\/[^`]+)` \|/gm),
+      tableRows(doc, heading),
       scriptFiles,
       `${doc} scripts table must list exactly the script files`
     );
   }
 });
+test('the configuration tables state the environment variables and defaults', () => {
+  for (const [rel, heading, defaults] of [
+    ['docs/configuration.md', '## Environment variables',
+      ['`8080`', '`7200000` (2 hours)', '(none)']],
+    ['docs/ja/configuration.md', '## 環境変数',
+      ['`8080`', '`7200000`（2時間）', '（なし）']],
+  ]) {
+    const lines = proseLines(rel);
+    const range = headingSectionRange(lines, heading);
+    assert.ok(range, `${rel} must keep its environment-variable section`);
+    const pairs = tableBodyRows(
+      lines.slice(...range), `${rel} environment-variable table`)
+      .map((line) => {
+        const cells = splitTableRow(line);
+        return [cellText(cells[0]),
+          restoreTableCell(trimTableSpacing(cells[1] ?? ''))];
+      });
+    assert.deepEqual(pairs, [
+      ['PORT', defaults[0]],
+      ['CACHE_TTL_MS', defaults[1]],
+      ['HTTPS_PROXY', defaults[2]],
+    ], `${rel} environment-variable table must state the variables and defaults`);
+  }
+});
+test('documentation script mentions name existing scripts', () => {
+  // A script name the documentation tells a reader to run
+  // or open must be one that exists, in the forms the
+  // documents use: npm run X, npm test, npm start, and
+  // scripts/*.js mentions, fenced code included. Other
+  // spellings are not tracked.
+  const pkg = JSON.parse(read('package.json'));
+  const scriptFiles = new Set(walkFiles('scripts'));
+  let npmMentions = 0;
+  let fileMentions = 0;
+  for (const rel of docFiles) {
+    const text = read(rel);
+    for (const match of text.matchAll(
+      /\bnpm (?:run ([A-Za-z0-9][A-Za-z0-9:_-]*)|(test|start))\b/g
+    )) {
+      npmMentions++;
+      const name = match[1] ?? match[2];
+      assert.ok(Object.hasOwn(pkg.scripts, name),
+        `${rel}: npm script ${name} does not exist in package.json`);
+    }
+    for (const match of text.matchAll(
+      /(?<![A-Za-z0-9_/-])scripts\/([A-Za-z0-9._-]+\.js)\b/g
+    )) {
+      fileMentions++;
+      assert.ok(scriptFiles.has(`scripts/${match[1]}`),
+        `${rel}: scripts/${match[1]} does not exist`);
+    }
+  }
+  assert.ok(npmMentions > 0, 'no npm script mentions checked');
+  assert.ok(fileMentions > 0, 'no scripts/*.js mentions checked');
+  // The development docs state what npm run check runs;
+  // that statement is tied to the check command itself.
+  assert.ok(read('docs/development.md').includes(
+    '`npm run check` runs `scripts/check-syntax.js`.'));
+  assert.ok(read('docs/ja/development.md').includes(
+    '`npm run check` は `scripts/check-syntax.js` を実行します。'));
+});
+// The code fences a translation mirrors: their info strings
+// in order. A code example present in one language and
+// missing in the other is drift; prose-block and list-item
+// counts are wording, and are not compared.
+const fenceInfos = (rel) => {
+  const fences = [];
+  let inside = false;
+  for (const { kind, info } of fenceScan(rawLinesOf(read(rel)))) {
+    if (kind === 'open') {
+      fences.push(info);
+      inside = true;
+    } else if (kind === 'close') {
+      inside = false;
+    }
+  }
+  // An unclosed fence turns the rest of the file into a
+  // code block when rendered and takes it out of every
+  // prose judgment, in both languages alike.
+  assert.ok(!inside, `${rel} must not end inside a code fence`);
+  return fences;
+};
 
 test('english and japanese documentation stay in step', () => {
   // The two languages are one document set: same files, same
-  // heading structure, and each file linking to its
-  // counterpart. Prose shape beyond that -- code blocks,
-  // tables, examples, link destinations -- is the
-  // translation's to choose and is left to review; broken
-  // links are the link test's job, in either language.
+  // heading structure and code fences, and each file linking
+  // to its counterpart. Broken links are the link test's
+  // job, in either language, and the repeated example and
+  // benchmark numbers are checked for agreement below.
   assert.deepEqual(
-    docFiles.filter((rel) => !rel.startsWith('.github/') && isJapaneseDoc(rel)),
+    docFiles.filter(
+      isJapaneseDoc
+    ),
     docPairs.map(([, ja]) => ja).sort(),
     'every english document has a japanese counterpart and vice versa'
   );
@@ -665,6 +904,7 @@ test('english and japanese documentation stay in step', () => {
       headingsOf(en).map((h) => h.level),
       `${ja} heading structure must mirror ${en}`
     );
+    assert.deepEqual(fenceInfos(ja), fenceInfos(en), `${ja} code fences must mirror ${en}`);
     // The language switch: each half links to the other, so a
     // reader can always cross over. The link text is the
     // documents' to choose; only the destination is checked.
@@ -675,230 +915,1121 @@ test('english and japanese documentation stay in step', () => {
       );
     }
   }
-  // Index completeness is about the index table's rows: a
-  // mention in the reading-order prose does not list a
-  // document in the table readers scan.
-  for (const [index, prefix] of [['docs/README.md', 'docs/'], ['docs/ja/README.md', 'docs/ja/']]) {
-    const rows = new Set(
-      [...stripFences(read(index)).matchAll(/^\| \[[^\]]*\]\(([^)\s]+)\) \|/gm)].map(
-        (match) => match[1]
-      )
+  // The reading order in each index lists every document
+  // in its tree exactly once, in the same order in both
+  // languages: a new document left out of the index, a
+  // duplicate, or an order only one language moved is
+  // drift, even though its counterpart and links resolve.
+  const readingOrders = [];
+  for (const [index, prefix, registryHeader] of [
+    ['docs/README.md', 'docs/', '| Topic |'],
+    ['docs/ja/README.md', 'docs/ja/', '| 話題 |'],
+  ]) {
+    const indexLines = proseLines(index);
+    const registryAt = tableStartAt(indexLines, registryHeader);
+    assert.notEqual(registryAt, -1, `${index} must keep its source-of-truth table`);
+    const linked = linkTargetsIn(stripInlineCode(indexLines.slice(0, registryAt).join('\n')))
+      .filter(isInternalTarget)
+      .map((target) => resolveLink(index, target).resolved)
+      .filter((rel) => rel.startsWith(prefix) && rel !== index &&
+        isJapaneseDoc(rel) === isJapaneseDoc(index));
+    const listed = (prefix === 'docs/' ? englishDocs : docPairs.map(([, ja]) => ja))
+      .filter((rel) => rel.startsWith(prefix) && rel !== index);
+    assert.deepEqual(
+      [...linked].sort(),
+      listed.sort(),
+      `${index} reading order must list exactly the documents in its tree`
     );
-    const listed = (prefix === 'docs/' ? englishDocs : docPairs.map(([, ja]) => ja)).filter(
-      (rel) => rel.startsWith(prefix) && rel !== index
-    );
-    for (const rel of listed) {
-      assert.ok(
-        rows.has(rel.slice(prefix.length)),
-        `${index} index table must have a row for ${rel}`
+    readingOrders.push(linked);
+  }
+  assert.deepEqual(
+    readingOrders[1],
+    readingOrders[0].map((en) => docPairs.find(([pairEn]) => pairEn === en)[1]),
+    'the japanese reading order must mirror the english order'
+  );
+  // The source-of-truth registry in each index is exact
+  // the same way: its topic rows, in order, and the
+  // destinations each row names. Deleting a topic, adding
+  // one, or pointing a topic at another document is
+  // registry drift, not prose rewording.
+  const registry = (index, header) => {
+    const lines = proseLines(index);
+    const start = tableStartAt(lines, header);
+    assert.notEqual(start, -1, `${index} must keep its source-of-truth table`);
+    const rows = [];
+    // Every table body row from the registry header on
+    // counts, in this table or a later one. The header
+    // row itself is included so the delimiter row is
+    // judged against it.
+    // Cells split on unescaped pipes only, and an escaped
+    // pipe in the topic is read back as a pipe in the topic
+    // string; what is judged is the topic string and the
+    // destination list, not the rest of the source cell's
+    // prose.
+    for (const line of tableBodyRows(lines.slice(start), `${index} registry table`)) {
+      const cells = splitTableRow(line).map(trimTableSpacing);
+      // Exactly the topic and its source: a third cell is
+      // stated registry content the destination scan would
+      // otherwise never judge.
+      assert.equal(cells.length, 2,
+        `${index}: registry row must have exactly two cells: ${line}`);
+      rows.push([
+        restoreTableCell(cells[0]),
+        linkTargetsIn(stripInlineCode(cells[1])),
+      ]);
+    }
+    return rows;
+  };
+  assert.deepEqual(registry('docs/README.md', '| Topic |'), [
+    ['Caller-facing contract and its numbers', ['api.md']],
+    ['Format selection and classification', ['format-selection.md', 'architecture.md#terminology', 'architecture.md#fetch-routes']],
+    ['Environment variables', ['configuration.md']],
+    ['Public exposure and operations', ['deployment.md']],
+    ['Security and trust boundaries', ['security-notes.md', '../SECURITY.md']],
+    ['Internal state, limits, and expiries', ['state-and-limits.md', 'api.md#caching-and-state', 'architecture.md#caches']],
+    ['Route priority order and terminology', ['architecture.md#terminology']],
+    ['Development and CI', ['development.md']],
+    ['Examples and benchmarks', ['../README.md']],
+  ], 'docs/README.md source-of-truth registry is pinned');
+  assert.deepEqual(registry('docs/ja/README.md', '| 話題 |'), [
+    ['呼び出し元向けの仕様とその数値', ['api.md']],
+    ['形式の選別と分類', ['format-selection.md', 'architecture.md#用語', 'architecture.md#取得経路']],
+    ['環境変数', ['configuration.md']],
+    ['公開・運用', ['deployment.md']],
+    ['セキュリティと信頼境界', ['security-notes.md', '../../SECURITY.ja.md']],
+    ['内部の状態・上限・期限', ['state-and-limits.md', 'api.md#キャッシュと状態', 'architecture.md#キャッシュ']],
+    ['経路の優先順位と用語', ['architecture.md#用語']],
+    ['開発・CI', ['development.md']],
+    ['例とベンチマーク', ['../../README.md']],
+  ], 'docs/ja/README.md source-of-truth registry is pinned');
+});
+test('repeated documentation examples and benchmarks agree', () => {
+  // The response example is repeated in both READMEs and
+  // both API references, and the benchmark numbers in both
+  // READMEs, under row labels in the same order
+  // (Cold / Cached / Burst, コールド / キャッシュ時 /
+  // バースト), so swapping two rows' labels over the
+  // same numbers fails where the numbers alone agree.
+  // The benchmark condition numbers and ms figures agree
+  // between the languages. The client-timeout examples
+  // state one value between their copies.
+  const jsonBlocks = (rel, heading) => {
+    const rawLines = rawLinesOf(read(rel));
+    const range = headingSectionRange(proseLines(rel), heading);
+    assert.ok(range, `${rel} must keep its response-example section`);
+    const blocks = [];
+    let body = null;
+    for (const { line, kind, info } of fenceScan(rawLines.slice(...range))) {
+      if (kind === 'open') {
+        body = info === 'json' ? [] : null;
+      } else if (kind === 'close') {
+        if (body !== null) blocks.push(body.join('\n') + '\n');
+        body = null;
+      } else if (kind === 'inside' && body !== null) {
+        body.push(line);
+      }
+    }
+    assert.ok(blocks.length > 0, `${rel} carries the response example`);
+    // Identical copies of an invalid example are still
+    // drift: each block must be the JSON it claims to be.
+    for (const block of blocks) {
+      assert.doesNotThrow(
+        () => JSON.parse(block),
+        `${rel} response example must be valid JSON`
       );
     }
-  }
-});
-
-
-test('the block-scalar run bodies keep their load-bearing lines', () => {
-  // The run-line guard below fixes each 'run: |' header, but a
-  // block scalar's body is shell it cannot see. The bodies are
-  // not pinned whole -- comments and incidental lines are
-  // review's -- but the lines the required checks stand on
-  // are: the gate's verdict comes from the matrix result, the
-  // version fetch fails closed without the base-branch
-  // checker, and the checker step runs that extracted copy.
-  // No body may force success.
-  const gate = block(readYaml('.github/workflows/ci.yml'), '  ', 'gate');
-  assert.ok(
-    gate.includes('TEST_RESULT: ${{ needs.test.result }}'),
-    'gate reads the matrix result'
-  );
-  assert.equal((gate.match(/run:/g) || []).length, 1, 'gate has exactly one run step');
-  const runBodies = (rel) => {
-    const lines = readYaml(rel).split('\n');
-    const bodies = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i] !== '        run: |') continue;
-      const body = [];
-      for (
-        let j = i + 1;
-        j < lines.length && (lines[j] === '' || lines[j].startsWith('          '));
-        j++
-      ) {
-        body.push(lines[j]);
-      }
-      while (body.at(-1) === '') body.pop();
-      bodies.push(body.map((line) => line.trim()));
-    }
-    return bodies;
+    return blocks;
   };
-  const bodies = runBodies('.github/workflows/ci.yml');
-  assert.equal(bodies.length, 3, 'ci.yml has three block-scalar run bodies');
-  const [gateBody, fetchBody, checkerBody] = bodies;
-  assert.ok(
-    gateBody.includes('test "$TEST_RESULT" = "success"'),
-    'the gate fails unless the matrix succeeded'
-  );
-  assert.ok(
-    fetchBody.some((line) => line.startsWith('git fetch ')),
-    'the version job fetches the base branch'
-  );
-  assert.ok(
-    fetchBody.includes(
-      'if ! git show FETCH_HEAD:scripts/check-version-bump.js > "$RUNNER_TEMP/check-version-bump.js"; then'
-    ) && fetchBody.includes('exit 1'),
-    'a base branch without the checker fails closed'
-  );
-  assert.ok(
-    checkerBody.some((line) => line.startsWith('node "$RUNNER_TEMP/check-version-bump.js"')),
-    'the checker step runs the extracted base-branch checker'
-  );
-  for (const body of bodies) {
-    for (const line of body) {
-      assert.doesNotMatch(line, /^(exit 0|TEST_RESULT=)/, `no body forces success: ${line}`);
-    }
-  }
-  assert.deepEqual(runBodies('.github/workflows/codeql.yml'), []);
-});
-
-test('the if conditions are exactly the load-bearing set', () => {
-  // A condition added to a job or step can skip the very work
-  // a required check stands for while the job still reports
-  // success, so the whole set of if lines in both workflows
-  // is pinned exactly, not merely present: an added
-  // 'if: false' anywhere fails here. The release job's folded
-  // condition body is pinned by the release test above; its
-  // opening line is part of this set.
-  const ifLines = (rel) =>
-    readYaml(rel)
-      .split('\n')
-      .filter((line) => /(^|[\s-{])if\s*:/.test(line));
-  assert.deepEqual(ifLines('.github/workflows/ci.yml'), [
-    '      - if: matrix.coverage',
-    '      - if: "!matrix.coverage"',
-    '    if: always()',
-    "    if: github.event_name == 'pull_request'",
-    '    if: >-',
-  ]);
-  assert.deepEqual(ifLines('.github/workflows/codeql.yml'), []);
-});
-
-test('the load-bearing run lines are present and none forces success', () => {
-  // A run step is arbitrary shell under a required check's
-  // name. The gate commands themselves are held to agreement
-  // with package.json above; what is stated here is that the
-  // syntax check and release creation run, that the three
-  // block scalars exist for the body guard above, and that no
-  // run line swallows its own failure.
-  const ci = readYaml('.github/workflows/ci.yml');
-  const runLines = ci
-    .split('\n')
-    .filter((line) => /(^|[\s-{])run\s*:/.test(line));
-  for (const line of [
-    '      - run: node scripts/check-syntax.js',
-    '        run: node scripts/create-releases.js',
-  ]) {
-    assert.ok(runLines.includes(line), `ci.yml keeps the run line: ${line.trim()}`);
-  }
-  assert.equal(
-    runLines.filter((line) => line.trim() === 'run: |').length,
-    3,
-    'three block-scalar run bodies'
-  );
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    for (const line of readYaml(rel).split('\n')) {
-      if (!/(^|[\s-{])run\s*:/.test(line)) continue;
-      assert.doesNotMatch(line, /\|\|\s*true|exit 0/, `${rel}: run line forces success: ${line.trim()}`);
-    }
-  }
-});
-
-test('the workflow token reaches steps only as GH_TOKEN, and no secret is referenced', () => {
-  const ci = readYaml('.github/workflows/ci.yml');
-  // Exactly two steps receive the token (the version fetch and
-  // the release creation), both under the one name the scripts
-  // read. The same token under another env name would hand it
-  // to a step the GH_TOKEN guards above do not see.
-  const tokenLines = ci.match(/^.*github\.token.*$/gm) || [];
+  const readmeEn = jsonBlocks('README.md', '## Response example');
+  const readmeJa = jsonBlocks('README.ja.md', '## レスポンス例');
+  const apiEn = jsonBlocks('docs/api.md', '## Response');
+  const apiJa = jsonBlocks('docs/ja/api.md', '## レスポンス');
+  // The whole block sequence agrees between the languages
+  // of each document, and the first block -- the full
+  // response example -- is identical in all four copies.
+  assert.deepEqual(readmeJa, readmeEn,
+    'README response-section JSON blocks must agree in order');
+  assert.deepEqual(apiJa, apiEn,
+    'API reference response-section JSON blocks must agree in order');
+  assert.equal(apiEn[0], readmeEn[0]);
+  const benchmarkFigure =
+    /(?<![0-9A-Za-z._-])(\d+(?:,\d{3})*(?:\.\d+)?)\s*ms(?![A-Za-z0-9_])/g;
+  const conditionFigure =
+    /(?<![0-9A-Za-z._-])(\d+(?:,\d{3})*(?:\.\d+)?)(?:-(second)|秒)?/g;
+  const benchmarks = (rel, rowLabels) => {
+    const lines = proseLines(rel);
+    const start = onlyIndexAt(
+      lines,
+      (line) => {
+        const heading = headingOf(line);
+        return heading?.level === 2 &&
+          /(Benchmark|ベンチマーク)/.test(heading.text);
+      },
+      `${rel} must keep exactly one benchmarks section`);
+    const sectionLines = lines.slice(...sectionRange(lines, start, 2));
+    const section = sectionLines.join('\n');
+    // The row labels are read at the table rows' starts,
+    // not from the prose above the table, which names
+    // the same cases in another order.
+    const rowLabel = new RegExp(
+      `^ {0,3}\\| (${rowLabels.join('|')})[:：]`);
+    const rows = sectionLines.filter((line) => rowLabel.test(line));
+    assert.deepEqual(
+      rows.map((line) => rowLabel.exec(line)[1]),
+      rowLabels,
+      `${rel} benchmark row labels must stand in order`);
+    // The condition numbers stand in the rows' first
+    // cells, read whole on both sides the same way as
+    // the figures below and compared by value, in row
+    // order, each with its unit kind where it states
+    // one -- second in English (1-second intervals),
+    // 秒 in Japanese (1秒間隔), read as the same kind --
+    // so a count or interval changed in one language
+    // alone fails where
+    // the ms figures still agree. A number added to a
+    // first cell in one language alone is a stated
+    // condition there and fails the same way.
+    const unitKind = (match) => {
+      return match[2] === undefined && !match[0].endsWith('秒')
+        ? null
+        : 'second';
+    };
+    const conditions = rows.flatMap((line) =>
+      [...splitTableRow(line)[0].matchAll(conditionFigure)]
+        .map((match) => [Number(match[1].replace(/,/g, '')), unitKind(match)]));
+    // Benchmark figures are compared by value in the
+    // ms form the READMEs use.
+    return {
+      figures: [...section.matchAll(benchmarkFigure)]
+        .map((match) => Number(match[1].replace(/,/g, ''))),
+      conditions,
+    };
+  };
+  const readmeBenchmarks = benchmarks('README.md', ['Cold', 'Cached', 'Burst']);
+  assert.ok(readmeBenchmarks.figures.length > 0,
+    'README.md states benchmark numbers');
+  assert.ok(readmeBenchmarks.conditions.length > 0,
+    'README.md states benchmark condition numbers');
   assert.deepEqual(
-    tokenLines.map((line) => line.trim()),
-    ['GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: ${{ github.token }}'],
-    'github.token appears only as GH_TOKEN, twice'
-  );
-  // No secrets context anywhere in either workflow: the
-  // GH_TOKEN above is the only credential a step receives,
-  // and a secrets.* reference (the alternate token spelling
-  // included) would hand another one to a step these guards
-  // do not see.
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    assert.equal((readYaml(rel).match(/secrets\./g) || []).length, 0, `${rel} references no secret`);
+    benchmarks('README.ja.md', ['コールド', 'キャッシュ時', 'バースト']),
+    readmeBenchmarks);
+  // The client-timeout examples state one value between
+  // their copies, in seconds, in the three forms the
+  // READMEs use: curl --max-time, AbortSignal.timeout in
+  // milliseconds, and the Python timeout=. Exactly three
+  // such examples in each README and four curl copies in
+  // each API reference; other spellings are not tracked.
+  // No copy is fixed to a literal; the copies must not
+  // drift apart.
+  const clientTimeoutValues = (text) => [
+    ...[...text.matchAll(/--max-time (\d+(?:\.\d+)?)\b/g)]
+      .map((match) => Number(match[1])),
+    ...[...text.matchAll(/AbortSignal\.timeout\(([\d_]+)\)/g)]
+      .map((match) => Number(match[1].replace(/_/g, '')) / 1000),
+    ...[...text.matchAll(/, timeout=(\d+(?:\.\d+)?)\b/g)]
+      .map((match) => Number(match[1])),
+  ];
+  const clientTimeouts = [
+    ['README.md', 3], ['README.ja.md', 3],
+    ['docs/api.md', 4], ['docs/ja/api.md', 4],
+  ].flatMap(([rel, count]) => {
+    const seconds = clientTimeoutValues(read(rel));
+    assert.equal(seconds.length, count,
+      `${rel} must state its ${count} client-timeout examples`);
+    return seconds;
+  });
+  assert.deepEqual([...new Set(clientTimeouts)], [clientTimeouts[0]],
+    'the client-timeout examples must agree between their copies');
+  // The duration and expiresInSeconds example figures
+  // agree across the READMEs and API references, the
+  // abbreviated quick-start JSON copy included: it
+  // stands outside the response sections compared
+  // above, so its figures are read by their field
+  // names here.
+  const fieldFigureRels = [
+    'README.md', 'README.ja.md', 'docs/api.md', 'docs/ja/api.md',
+  ];
+  for (const field of ['duration', 'expiresInSeconds']) {
+    const figures = fieldFigureRels.flatMap((rel) => {
+      const found = [...read(rel).matchAll(
+        new RegExp(`"${field}":\\s*(\\d+)`, 'g'))]
+        .map((match) => Number(match[1]));
+      assert.ok(found.length > 0, `${rel} must state the ${field} example`);
+      return found;
+    });
+    assert.deepEqual([...new Set(figures)], [figures[0]],
+      `the ${field} example figures must agree between their copies`);
   }
-  assert.doesNotMatch(
-    readYaml('.github/workflows/codeql.yml'),
-    /github\.token/,
-    'codeql.yml hands the token to no step'
-  );
-});
-
-test('workflow triggers and execution context keep their core', () => {
-  // Step env entries, action inputs, runners and the
-  // cancellation expression's exact form are deliberate
-  // choices left to review -- the token's destinations,
-  // persist-credentials, the release checkout depth and the
-  // matrix fields are guarded where they belong above, and
-  // a literal cancel-in-progress: true is refused below. What is stated here is the core an
-  // edit must not quietly change: both workflows still run on
-  // the events the checks and releases stand on, and no key
-  // redefines what the guarded run lines execute.
-  for (const rel of ['.github/workflows/ci.yml', '.github/workflows/codeql.yml']) {
-    const text = readYaml(rel);
-    const onBlock = text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\npermissions:'));
-    const triggers = [...onBlock.matchAll(/^ {2}([\w-]+):/gm)].map((m) => m[1]);
-    for (const event of ['push', 'pull_request', 'workflow_dispatch', 'schedule']) {
-      assert.ok(triggers.includes(event), `${rel} still triggers on ${event}`);
+  // The example video ID, in the forms the documents use
+  // (id=<11 characters> and the JSON "id" field), is one
+  // example in every copy.
+  const exampleIds = docFiles.flatMap((rel) => {
+    const found = [
+      ...read(rel).matchAll(/[?&]id=([A-Za-z0-9_-]{11})\b/g),
+      ...read(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]{11})"/g),
+    ].map((match) => match[1]);
+    if (fieldFigureRels.includes(rel)) {
+      assert.ok(found.length > 0, `${rel} must state the example video ID`);
     }
-    // None of the keys that change what a guarded run line
-    // executes: shell, working directory, container,
-    // services, environment, or a defaults block. A
-    // workflow-wide env would reach every step, token steps
-    // included, and NODE_OPTIONS would change node itself.
-    assert.doesNotMatch(
-      text,
-      /^\s+-?\s*(shell|working-directory|container|services|environment|defaults)\s*:/m,
-      `${rel} has no execution-context keys`
-    );
-    assert.doesNotMatch(text, /^env:/m, `${rel} has no workflow-wide env`);
-    assert.doesNotMatch(text, /NODE_OPTIONS/, `${rel} does not redefine node execution`);
-    // A matrix exclusion, a checkout of another ref, or a
-    // disabled upload keeps every check name while changing
-    // what was checked.
-    assert.doesNotMatch(
-      text,
-      /^\s+-?\s*(exclude|ref|upload)\s*:/m,
-      `${rel} has no matrix exclude, checkout ref or upload switch`
-    );
-    assert.doesNotMatch(
-      text,
-      /cancel-in-progress:\s*true/,
-      `${rel} never cancels a run in progress outright`
-    );
+    return found;
+  });
+  assert.deepEqual([...new Set(exampleIds)], [exampleIds[0]],
+    'the example video ID must agree between its copies');
+  for (const [rel, portPattern] of [
+    ['README.md', /\bport (\d+)\b/g],
+    ['README.ja.md', /ポート(\d+)/g],
+  ]) {
+    const statedPorts = [...read(rel).matchAll(portPattern)]
+      .map((match) => match[1]);
+    assert.ok(statedPorts.length > 0,
+      `${rel} must state its default port in prose`);
+    assert.deepEqual([...new Set(statedPorts)], ['8080'],
+      `${rel} every stated port must be 8080`);
+    assert.ok(
+      read(rel).includes('youtube-stream-api listening on :8080'),
+      `${rel} must state the startup message ` +
+        'youtube-stream-api listening on :8080');
   }
-  // The matrix runs every leg to completion: fail-fast would
-  // cancel sibling legs on the first failure.
-  assert.match(
-    block(readYaml('.github/workflows/ci.yml'), '  ', 'test'),
-    /^ {6}fail-fast: false$/m,
-    'the test matrix does not fail fast'
-  );
 });
 
-test('test/ holds only test files', () => {
-  // node --test executes every .js under test/, so a helper or
-  // fixture placed there would run as a test file; helpers live
-  // in test-helpers/. (.mjs/.cjs anywhere in the tree is the
-  // syntax checker's refusal, not repeated here.)
-  for (const entry of fs.readdirSync(path.join(root, 'test'), { withFileTypes: true })) {
+// The contract tables state the caller-facing shape in
+// structured cells: a status, a header name, a field and
+// its type, a route, a job. Those cells are pinned in
+// order in both languages, so a row added, removed or
+// renamed in one language alone fails instead of drifting;
+// changing both languages and the pin together is the
+// intentional-edit path. The prose cells
+// beside them are not compared, beyond the structured
+// values a row states in code spans.
+const tableCells = (lines, label) =>
+  tableBodyRows(lines, label).map((line) =>
+    splitTableRow(line).map(cellText));
+const sectionTableCells = (rel, heading) => {
+  const lines = proseLines(rel);
+  const range = headingSectionRange(lines, heading);
+  assert.ok(range, `${rel} must keep its ${heading} section`);
+  return tableCells(lines.slice(...range), `${rel} ${heading} table`);
+};
+test('the contract tables state their structured cells', () => {
+  const statuses = [
+    '400', '403', '404', '405', '408', '417', '431', '500', '501', '502', '503',
+  ];
+  // A header row's stated values are its description
+  // cell's code spans, exact in order.
+  const headerValues = {
+    'Content-Type': ['application/json; charset=utf-8'],
+    'Cache-Control': ['no-store'],
+    'X-Cache': ['HIT', 'MISS'],
+    Vary: ['Accept-Encoding'],
+    'X-Content-Type-Options': ['nosniff'],
+    Allow: ['GET'],
+  };
+  const codeSpansOf = (cell) =>
+    [...cell.matchAll(/`([^`]+)`/g)].map((match) => match[1]);
+  const headerNames = [
+    'Content-Type', 'Content-Length', 'Cache-Control', 'X-Cache',
+    'X-Response-Time', 'Date', 'Connection', 'Content-Encoding',
+    'Vary', 'X-Content-Type-Options', 'Allow',
+  ];
+  const fieldTables = [
+    [['id', 'string'], ['title', 'string | null'],
+      ['duration', 'number | null'], ['expiresInSeconds', 'number'],
+      ['streams', 'object']],
+    [['itag', 'number | null'], ['quality', 'string | null'],
+      ['container', 'string'], ['codecs', 'string | null'],
+      ['width', 'number | null'], ['height', 'number | null'],
+      ['fps', 'number | null'], ['bitrate', 'number | null'],
+      ['size', 'number | null'], ['url', 'string']],
+    [['itag', 'number | null'], ['container', 'string'],
+      ['codecs', 'string | null'], ['bitrate', 'number | null'],
+      ['sampleRate', 'number | null'], ['size', 'number | null'],
+      ['track', 'object | null'], ['url', 'string']],
+  ];
+  for (const [
+    rel, headings, required, lengthPattern, trackTypes,
+  ] of [
+    ['docs/api.md',
+      ['## Errors', '## Response headers', '### GET /api/stream',
+        '### Top-level fields', '### Video fields (video)',
+        '### Audio fields (audio)', '#### track'],
+      'Yes', /(\d+) characters\b/g,
+      '`id` and `label` are strings, `isDefault` is a boolean'],
+    ['docs/ja/api.md',
+      ['## エラー', '## レスポンスヘッダー', '### GET /api/stream',
+        '### トップレベルフィールド', '### 映像フィールド（video）',
+        '### 音声フィールド（audio）', '#### track'],
+      '○', /(\d+)文字/g,
+      '`id` と `label` は文字列、`isDefault` は真偽値'],
+  ]) {
+    // The error table's status column, exact in set and
+    // order; the meaning prose beside it is not fixed.
+    assert.deepEqual(
+      sectionTableCells(rel, headings[0]).map((row) => row[0]),
+      statuses,
+      `${rel} error table must state the statuses in order`);
+    // The header table's names in order, each row
+    // stating its structured value where it has one:
+    // the description cell's code spans exactly.
+    const headers = sectionTableCells(rel, headings[1]);
+    assert.deepEqual(headers.map((row) => row[0]), headerNames,
+      `${rel} header table must state the headers in order`);
+    for (const row of headers) {
+      if (headerValues[row[0]] !== undefined) {
+        assert.deepEqual(codeSpansOf(row[1] ?? ''), headerValues[row[0]],
+          `${rel} ${row[0]} row must state its values as its code spans`);
+      }
+    }
+    // The query table: the one parameter, its type, that
+    // it is required, and its stated length in the form
+    // the documents use (11 characters / 11文字).
+    const query = sectionTableCells(rel, headings[2]);
+    assert.equal(query.length, 1,
+      `${rel} query table must state one parameter`);
+    assert.deepEqual(query[0].slice(0, 3), ['id', 'string', required],
+      `${rel} query table must state id, string, required`);
+    const lengthFigures =
+      [...query[0].join(' ').matchAll(lengthPattern)]
+        .map((match) => Number(match[1]));
+    assert.ok(lengthFigures.length > 0,
+      `${rel} query table must state the id length`);
+    assert.deepEqual([...new Set(lengthFigures)], [11],
+      `${rel} every stated id length must be 11`);
+    // The response field tables: field and type, in
+    // order, at the top level and in each group.
+    for (const [index, fields] of fieldTables.entries()) {
+      assert.deepEqual(
+        sectionTableCells(rel, headings[3 + index])
+          .map((row) => row.slice(0, 2)),
+        fields,
+        `${rel} ${headings[3 + index]} table must state fields and types`);
+    }
+    // The track shape stated in prose under the audio
+    // table: the example form and each member's type.
+    const trackLines = proseLines(rel);
+    const trackRange = headingSectionRange(trackLines, headings[6]);
+    assert.ok(trackRange, `${rel} must keep its track section`);
+    const trackText = trackLines.slice(...trackRange).join('\n');
     assert.ok(
-      entry.isFile() && entry.name.endsWith('.test.js'),
-      `test/${entry.name} must be a *.test.js file`
-    );
+      trackText.includes(
+        '{ "id": "en.4", "label": "English original", "isDefault": true }'),
+      `${rel} track section must state the track form`);
+    assert.ok(trackText.includes(trackTypes),
+      `${rel} track section must state the track member types`);
   }
+  // The architecture route table's order is the fetch
+  // roles' order, intentionally not the priority order,
+  // and the terminology priority line states the merge
+  // priority once. Other sections do not restate either
+  // order; these are the canonical statements.
+  for (const [rel, heading, priorityLabel] of [
+    ['docs/architecture.md', '## Fetch routes', 'Route priority order'],
+    ['docs/ja/architecture.md', '## 取得経路', '経路の優先順位'],
+  ]) {
+    const routeNames = (text) =>
+      [...text.matchAll(/\b(VISIONOS|ANDROID_VR|IOS_PRODUCER|IOS)\b/g)]
+        .map((match) => match[1]);
+    // A terminology bullet in the form the documents
+    // use: - **Label**: in English, - **Label**： in
+    // Japanese. Other shapes are not tracked.
+    const labelledLines = (label) => proseLines(rel)
+      .filter((line) => line.startsWith(`- **${label}**:`) ||
+        line.startsWith(`- **${label}**：`));
+    assert.deepEqual(
+      sectionTableCells(rel, heading).map((row) => row[0]),
+      ['VISIONOS', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'],
+      `${rel} route table must state the routes in order`);
+    // Exactly one priority line: a second bullet under
+    // the same label is a second statement of the order.
+    const priorityLines = labelledLines(priorityLabel);
+    assert.equal(priorityLines.length, 1,
+      `${rel} must state the route priority order on exactly one line`);
+    assert.deepEqual(
+      routeNames(priorityLines[0]),
+      ['VISIONOS', 'IOS', 'ANDROID_VR', 'IOS_PRODUCER'],
+      `${rel} route priority order must stand as stated`);
+  }
+  // The CI job table's first column, in both languages.
+  const ciTableRels = ['docs/development.md', 'docs/ja/development.md'];
+  for (const rel of ciTableRels) {
+    // The CI job table stands before its section's first
+    // subsection; level 6 ends the range at a heading of
+    // any level, so the subsection's table does not join it.
+    const lines = proseLines(rel);
+    const start = onlyIndexAt(
+      lines, (line) => isHeading(line, headingOf('## CI')),
+      `${rel} must keep exactly one ## CI heading`);
+    assert.deepEqual(
+      tableCells(lines.slice(...sectionRange(lines, start, 6)), `${rel} CI table`)
+        .map((row) => row[0]),
+      ['test', 'gate', 'version', 'release'],
+      `${rel} CI table must state the jobs in order`);
+  }
+  // The API overview table before the contents: its
+  // rows in order and the structured values they state,
+  // read whole: the base-URL code span exact with every
+  // localhost port in the row the stated one, the
+  // authentication and protocol cells whole, and the
+  // response-format code span exact.
+  const apiOverviewEntries = [
+    ['docs/api.md', '## Contents',
+      ['Base URL', 'Authentication', 'Protocol', 'Response format'],
+      'None'],
+    ['docs/ja/api.md', '## 目次',
+      ['ベースURL', '認証', 'プロトコル', 'レスポンス形式'],
+      'なし'],
+  ];
+  for (const [rel, contents, rowLabels, authentication] of apiOverviewEntries) {
+    const lines = proseLines(rel);
+    const end = onlyIndexAt(
+      lines, (line) => isHeading(line, headingOf(contents)),
+      `${rel} must keep exactly one ${contents} heading`);
+    const overview = tableCells(lines.slice(0, end), `${rel} overview table`);
+    assert.deepEqual(overview.map((row) => row[0]), rowLabels,
+      `${rel} overview table must state its rows in order`);
+    assert.deepEqual(codeSpansOf(overview[0][1] ?? ''),
+      ['http://localhost:8080'],
+      `${rel} overview base URL must stand as stated`);
+    assert.equal(overview[1][1], authentication,
+      `${rel} overview authentication must stand as stated`);
+    assert.equal(overview[2][1], 'HTTP/1.x',
+      `${rel} overview protocol must stand as stated`);
+    assert.ok(/\bJSON\b/.test(overview[3].join(' ')),
+      `${rel} overview response format must state JSON`);
+    assert.deepEqual(codeSpansOf(overview[3][1] ?? ''),
+      ['Content-Type: application/json; charset=utf-8'],
+      `${rel} overview response format must stand as stated`);
+  }
+});
+test('every stated endpoint names the one path and parameter', () => {
+  let occurrences = 0;
+  for (const rel of docFiles) {
+    for (const match of read(rel).matchAll(/\/api\/stream(?![A-Za-z0-9/_-])/g)) {
+      occurrences++;
+      const rest = read(rel).slice(match.index + match[0].length);
+      if (!rest.startsWith('?')) continue;
+      const query = /^\?([^\s`'"()[\]{}<>|*]+)/.exec(rest);
+      assert.ok(query, `${rel}: /api/stream? states no parameter`);
+      const parts = query[1].split('&');
+      if (parts[parts.length - 1] === '') parts.pop();
+      assert.deepEqual(
+        parts.map((part) => part.split('=')[0]),
+        ['id'],
+        `${rel}: /api/stream query must state only the id parameter`);
+    }
+  }
+  assert.ok(occurrences > 0, 'no endpoint occurrences checked');
+});
+test('paired documents carry the same table row counts', () => {
+  // Beyond the contract tables pinned above, the two
+  // languages carry the same number of table body rows
+  // in each paired document, so a row added to a table
+  // in one language alone -- a state row, a measure
+  // row -- fails instead of standing untranslated. The
+  // cost is the same structural sync the heading and
+  // fence parity already require: a legitimate row
+  // added to one language must land in the other in
+  // the same change, and a wrong row added to both
+  // languages alike is not read here.
+  const rowCount = (rel) => {
+    const lines = proseLines(rel);
+    if (!lines.some((line) => isTableSeparator(line))) return 0;
+    return tableBodyRows(lines, `${rel} tables`).length;
+  };
+  for (const [en, ja] of docPairs) {
+    assert.equal(rowCount(ja), rowCount(en),
+      `${ja} table row count must mirror ${en}`);
+  }
+});
+test('the stated numeric constants agree with their sources', () => {
+  // State and limits calls itself the source for its
+  // numbers, and the same numbers are restated in the
+  // API reference, deployment and the READMEs. A figure
+  // changed in one language alone is drift the row
+  // counts cannot see. Config-derived figures are tied
+  // by their row or line label to the real config
+  // values, so changing the code and one language
+  // leaves the other
+  // language failing; figures fixed inside one module
+  // (the gzip floor and concurrency, the keep-alive
+  // advertisement, the shutdown grace, the socket-pool
+  // and history caps, and the like) are fixed literally
+  // in each language's stated form; the README badges
+  // are fixed as the strings they state. No general
+  // numeric comparison between the languages is
+  // attempted: the two texts state different figures
+  // in prose by design, and only these labelled
+  // statements are read.
+  const mib = 1_024 * 1_024;
+  const cacheMiB = testConfig.cacheMaxCharge / mib;
+  const cacheEntries = testConfig.cacheMaxEntries;
+  const bodyEntries = testConfig.bodyCacheMaxEntries;
+  const failureEntries = testConfig.failureCacheMaxEntries;
+  const sessionPoolSize = testConfig.sessionPoolSize;
+  const bodyMiB = testConfig.bodyCacheMaxCharge / mib;
+  const failureMiB = testConfig.failureCacheMaxCharge / mib;
+  const decodedMiB = testConfig.maxInFlightDecodedBytes / mib;
+  const concurrency = testConfig.upstreamConcurrency;
+  const upstreamTimeoutMs = testConfig.upstreamTimeoutMs;
+  const failureMs = testConfig.failureCacheMs;
+  const longFailureMs = testConfig.longFailureCacheMs;
+  const cooldownMs = testConfig.refusalCooldownMs;
+  const sessionMaxAgeHours = testConfig.sessionMaxAgeMs / 3_600_000;
+  const headerBytes = testConfig.maxHeaderSizeBytes;
+  const retryDelays = testConfig.retryDelaysMs;
+  const headerKiB = headerBytes / 1024;
+  const engines = JSON.parse(read('package.json')).engines.node;
+  const nodeFloor = Number(/(\d+)/.exec(engines)[1]);
+  // A figure with its unit in the forms the documents
+  // use: unsigned digits with optional thousands commas
+  // or a decimal part, then a space or hyphen and the
+  // unit. Other spellings are not tracked.
+  const figurePattern = (unit) => new RegExp(
+    String.raw`(?<![0-9A-Za-z._-])` +
+      String.raw`(\d+(?:,\d{3})*(?:\.\d+)?)` +
+      String.raw`[ -]?(?:${unit})(?![0-9A-Za-z_])`,
+    'g');
+  const figuresOf = (text, pattern) =>
+    [...text.matchAll(pattern)]
+      .map((match) => Number(match[1].replace(/,/g, '')));
+  const assertFigures = (text, pattern, expected, message) => {
+    const figures = figuresOf(text, pattern);
+    assert.ok(figures.length > 0, `${message}: no figure stated`);
+    if (Array.isArray(expected)) {
+      assert.deepEqual(figures, expected, message);
+    } else {
+      assert.deepEqual([...new Set(figures)], [expected], message);
+    }
+  };
+  // A labelled table row, exactly one in its section:
+  // a second row under the same label would stand
+  // beside the first for the reader while a first-row
+  // reading answered for both.
+  const labelledRow = (rel, heading, label) => {
+    const rows = sectionTableCells(rel, heading)
+      .filter((cells) => cells[0] === label);
+    assert.equal(rows.length, 1,
+      `${rel} must keep exactly one ${label} row`);
+    return rows[0];
+  };
+  const labelledCell = (rel, heading, label) =>
+    labelledRow(rel, heading, label)[1] ?? '';
+  const statedLine = (rel, pattern, label) => {
+    const lines = proseLines(rel)
+      .filter((line) => pattern.test(line));
+    assert.equal(lines.length, 1,
+      `${rel} must state ${label} on exactly one line`);
+    return lines[0];
+  };
+  // Every match of the labelled form on the stated
+  // line agrees, not only the first: a second figure
+  // appended to the line is a second statement.
+  const assertLineFigures = (rel, pattern, expected, label) => {
+    const line = statedLine(rel, pattern, label);
+    assertFigures(
+      line, new RegExp(pattern.source,
+        pattern.flags.includes('i') ? 'gi' : 'g'), expected,
+      `${rel} ${label} must agree with the code`);
+  };
+  const sectionText = (rel, heading) => {
+    const lines = proseLines(rel);
+    const range = headingSectionRange(lines, heading);
+    assert.ok(range, `${rel} must keep its ${heading} section`);
+    return lines.slice(...range).join('\n');
+  };
+  const stateLimitEntries = [
+    ['docs/state-and-limits.md', '## Main state inventory',
+      'docs/api.md', 'docs/deployment.md', {
+        units: {
+          entries: String.raw`entries\b`,
+          mib: String.raw`MiB\b`,
+          kib: String.raw`KiB\b`,
+          seconds: String.raw`seconds?\b`,
+          hours: String.raw`hours\b`,
+          slots: String.raw`slots\b`,
+          times: String.raw`times\b`,
+          bytes: String.raw`bytes\b`,
+          ms: String.raw`ms\b`,
+        },
+        fetchCache: 'Fetch-result cache',
+        failureCache: 'Failure cache',
+        bodyCache: 'Body cache',
+        waitRecords: 'Post-disconnection wait records',
+        cooldownExemption: 'Cooldown exemption records',
+        cooldownWindow: 'Cooldown window',
+        sessionPool: 'Session pool',
+        replacementHistory: 'Replacement history',
+        priorityQueue: 'Fetch wait queue (priority and normal lanes)',
+        socketPool: 'Upstream socket pool',
+        proxyQueue:
+          'Proxy pending-connection queue (only when `HTTPS_PROXY` is set)',
+        decoded: 'Decoded-byte reservations during fetching (player fetches only)',
+        limits: '## Fetch and connection limits',
+        playerDeadline: 'Overall deadline for one player fetch',
+        retry: 'Session-replacement retry',
+        cooldownLength: 'Cooldown window length',
+        backgroundInterval:
+          'Background session replacement throttle',
+        sessionExpiry: 'Session expiry',
+        sessionFetch: 'Overall deadline for one session fetch / socket inactivity',
+        noRefetch: 'No re-fetch after a session fetch failure, or after storing a session that inherited an expired age',
+        homepage: 'Homepage scan',
+        playerBody: 'Player response body',
+        header: 'Header portion of upstream responses (player and homepage)',
+        connectHeaders: 'CONNECT response headers',
+        connectTls: 'CONNECT + TLS handshake',
+        drain: 'Draining of non-200 response bodies',
+        bareCount: /(?<![0-9A-Za-z.,_-])(\d[\d,]*)(?![0-9A-Za-z_]|\.[0-9])/g,
+        proxyCount: /at most (\d+)(?![0-9A-Za-z_]|\.[0-9])/g,
+        priority: /after (\d+) consecutive priority/g,
+        idleRetention:
+          /Idle retention is at most (\d+) seconds\b/g,
+        tcpKeepAlive:
+          /probing starts after (\d+) seconds\b/g,
+        perNode: /(?<![0-9.,_-])(\d+) per node\b/g,
+        errorHeading: '## Errors',
+        concurrencyHeading: '## Concurrency and wait time',
+        cachingHeading: '## Caching and state',
+        gzip: '### Content-Encoding (gzip)',
+        gzipConcurrency: /At most (\d+) gzip compressions\b/gi,
+        concurrencyLine: /At most (\d+) player fetches\b/gi,
+        failureLine: /cached for (\d+) seconds/,
+        longFailure: /long failure window is (\d+) seconds/,
+        stateRequestsPerConnection: 'Requests on one received connection',
+        headerReception: 'Header reception (both new and reused connections)',
+        receptionOverall: 'Reception overall, headers and body combined',
+        detection: /(\d+)-second intervals\b/g,
+        keepAliveAbout: /about (\d+) second after\b/g,
+        shutdown: /After at most (\d+) seconds/,
+      }],
+    ['docs/ja/state-and-limits.md', '## 主要な状態の一覧',
+      'docs/ja/api.md', 'docs/ja/deployment.md', {
+        units: {
+          entries: String.raw`件`,
+          mib: String.raw`MiB\b`,
+          kib: String.raw`KiB\b`,
+          seconds: String.raw`秒`,
+          hours: String.raw`時間`,
+          slots: String.raw`スロット`,
+          times: String.raw`回`,
+          bytes: String.raw`バイト`,
+          ms: String.raw`ms\b`,
+        },
+        fetchCache: '取得結果キャッシュ',
+        failureCache: '失敗キャッシュ',
+        bodyCache: '本文キャッシュ',
+        waitRecords: '切断後の待機記録',
+        cooldownExemption: 'クールダウン免除の記録',
+        cooldownWindow: 'クールダウン期間',
+        sessionPool: 'セッションプール',
+        replacementHistory: '差し替え履歴',
+        priorityQueue: '取得待ちキュー（優先・通常レーン）',
+        socketPool: '上流ソケットプール',
+        proxyQueue: 'プロキシ接続待ちキュー（`HTTPS_PROXY` 設定時のみ）',
+        decoded: '取得中の復号済みバイトの予約（player取得のみ）',
+        limits: '## 取得・接続の上限',
+        playerDeadline: 'player取得1回の全体の期限',
+        retry: 'セッション差し替えを伴うリトライ',
+        cooldownLength: 'クールダウン期間の長さ',
+        backgroundInterval: '背景でのセッション差し替えのスロットル',
+        sessionExpiry: 'セッションの期限',
+        sessionFetch: 'セッション取得1回の全体の期限／ソケットの無通信期限',
+        noRefetch: 'セッション取得失敗後、および期限切れの年齢を継承したセッションを格納した後の再取得禁止期間',
+        homepage: 'ホームページの走査',
+        playerBody: 'player応答本文',
+        header: '上流応答のヘッダー部分（player・ホームページ）',
+        connectHeaders: 'CONNECT応答ヘッダー',
+        connectTls: 'CONNECT＋TLSハンドシェイク',
+        drain: '非200応答本文の読み捨て',
+        bareCount: /(?<![0-9A-Za-z.,_-])(\d[\d,]*)(?:件|個|つ)/g,
+        proxyCount: /最大(\d+)件/g,
+        priority: /優先実行が(\d+)回/g,
+        idleRetention: /保持は最大(\d+)秒/g,
+        tcpKeepAlive: /プローブは(\d+)秒/g,
+        perNode: /ノードごとに(\d+)/g,
+        errorHeading: '## エラー',
+        concurrencyHeading: '## 同時実行と待ち時間',
+        cachingHeading: '## キャッシュと状態',
+        gzip: '### Content-Encoding（gzip）',
+        gzipConcurrency: /gzip圧縮は同時に最大(\d+)件/g,
+        concurrencyLine: /player取得の同時実行数は全体で最大(\d+)件/,
+        failureLine: /原則として(\d+)秒間キャッシュ/,
+        longFailure: /長い失敗期間は(\d+)秒/,
+        stateRequestsPerConnection: '受信接続1件あたりのリクエスト',
+        headerReception: 'ヘッダー受信（新規・再利用接続とも）',
+        receptionOverall: 'ヘッダーと本文を合わせた受信全体',
+        detection: /(\d+)秒間隔/g,
+        keepAliveAbout: /約(\d+)秒後/g,
+        shutdown: /最大(\d+)秒が過ぎると/,
+      }],
+  ];
+  for (const [rel, state, api, deployment, labels] of stateLimitEntries) {
+    const unit = Object.fromEntries(
+      Object.entries(labels.units)
+        .map(([name, source]) => [name, figurePattern(source)]));
+    const stateCell = (label) => labelledCell(rel, state, label);
+    // Every same-label row in the document, read whole,
+    // so a figure appended to the third cell is a second
+    // statement of the same limit.
+    const stateRowsText = (label) => tableCells(
+      proseLines(rel), `${rel} tables`)
+      .filter((cells) => cells[0] === label)
+      .map((cells) => cells.join(' '))
+      .join('\n');
+    const limitCell = (label) => labelledCell(rel, labels.limits, label);
+    // The state inventory's limits, row by row: the
+    // caches' entry caps and counted-size budgets, the
+    // wait records, the single cooldown records, the
+    // session pool, the replacement history, the socket
+    // pool and its proxy queue, and the decoded
+    // reservation. The unit-labelled figures are read
+    // from every same-label row whole (stateRowsText);
+    // the bare counts keep to the limit cell, where a
+    // third cell's prose numbers are not the cap.
+    assertFigures(stateRowsText(labels.fetchCache), unit.entries, cacheEntries,
+      `${rel} fetch-result cache entry cap must agree with the code`);
+    assertFigures(stateRowsText(labels.fetchCache), unit.mib, cacheMiB,
+      `${rel} fetch-result cache budget must agree with the code`);
+    assertFigures(stateRowsText(labels.failureCache), unit.entries, failureEntries,
+      `${rel} failure cache entry cap must agree with the code`);
+    assertFigures(stateRowsText(labels.failureCache), unit.mib, failureMiB,
+      `${rel} failure cache budget must agree with the code`);
+    assertFigures(stateRowsText(labels.bodyCache), unit.entries, bodyEntries,
+      `${rel} body cache entry cap must agree with the code`);
+    assertFigures(stateRowsText(labels.bodyCache), unit.mib, bodyMiB,
+      `${rel} body cache budget must agree with the code`);
+    assertFigures(stateRowsText(labels.waitRecords), unit.entries, 1000,
+      `${rel} wait-record cap must stand as stated`);
+    assertFigures(
+      stateCell(labels.cooldownExemption), labels.bareCount, 1,
+      `${rel} cooldown exemption record count must stand as stated`);
+    assertFigures(stateCell(labels.cooldownWindow), labels.bareCount, 1,
+      `${rel} cooldown window count must stand as stated`);
+    assertFigures(stateRowsText(labels.sessionPool), unit.slots, sessionPoolSize,
+      `${rel} session pool size must agree with the code`);
+    assertFigures(
+      stateRowsText(labels.replacementHistory), unit.entries, 16,
+      `${rel} replacement history cap must stand as stated`);
+    assertFigures(stateCell(labels.socketPool), labels.bareCount, 16,
+      `${rel} socket pool cap must stand as stated`);
+    assertFigures(stateCell(labels.proxyQueue), labels.proxyCount, 16,
+      `${rel} proxy queue combined cap must stand as stated`);
+    assertFigures(stateRowsText(labels.decoded), unit.mib, decodedMiB,
+      `${rel} decoded-byte reservation must agree with the code`);
+    // The third-cell figures of the priority-queue and
+    // socket-pool rows, read from the whole row in
+    // their labelled forms, and the counted-size charge
+    // per node wherever the document states it, the
+    // introduction included.
+    assertFigures(
+      labelledRow(rel, state, labels.priorityQueue).join(' '),
+      labels.priority, 4,
+      `${rel} priority run limit must stand as stated`);
+    const socketRow = labelledRow(rel, state, labels.socketPool).join(' ');
+    assertFigures(socketRow, labels.idleRetention, 120,
+      `${rel} socket idle retention must stand as stated`);
+    assertFigures(socketRow, labels.tcpKeepAlive, 30,
+      `${rel} TCP keep-alive start must stand as stated`);
+    assertFigures(read(rel), labels.perNode, 128,
+      `${rel} counted-size charge per node must stand as stated`);
+    // The limits table's limit cells, row by row.
+    assertFigures(limitCell(labels.playerDeadline), unit.seconds,
+      upstreamTimeoutMs / 1000,
+      `${rel} player fetch deadline must agree with the code`);
+    assertFigures(limitCell(labels.retry), unit.times, retryDelays.length,
+      `${rel} retry count must agree with the code`);
+    assertFigures(limitCell(labels.retry), unit.ms, retryDelays,
+      `${rel} retry backoff must agree with the code`);
+    assertFigures(limitCell(labels.cooldownLength), unit.seconds,
+      cooldownMs / 1000,
+      `${rel} cooldown window length must agree with the code`);
+    assertFigures(limitCell(labels.backgroundInterval), unit.seconds, 60,
+      `${rel} background replacement interval must stand as stated`);
+    assertFigures(limitCell(labels.sessionExpiry), unit.hours,
+      [sessionMaxAgeHours, 4.5],
+      `${rel} session expiries must stand as stated`);
+    assertFigures(limitCell(labels.sessionFetch), unit.seconds, [15, 10],
+      `${rel} session fetch deadlines must stand as stated`);
+    assertFigures(limitCell(labels.noRefetch), unit.seconds, 30,
+      `${rel} session re-fetch prohibition must stand as stated`);
+    assertFigures(limitCell(labels.homepage), unit.kib, 512,
+      `${rel} homepage scan limit must stand as stated`);
+    assertFigures(limitCell(labels.playerBody), unit.mib, 8,
+      `${rel} player response body limit must stand as stated`);
+    assertFigures(limitCell(labels.header), unit.kib, headerKiB,
+      `${rel} header limit must agree with the code`);
+    assertFigures(limitCell(labels.connectHeaders), unit.kib, 128,
+      `${rel} CONNECT header limit must stand as stated`);
+    assertFigures(limitCell(labels.connectTls), unit.seconds, 10,
+      `${rel} CONNECT and TLS deadline must stand as stated`);
+    assertFigures(limitCell(labels.drain), unit.kib, 64,
+      `${rel} drain byte limit must stand as stated`);
+    assertFigures(limitCell(labels.drain), unit.ms, 100,
+      `${rel} drain time limit must stand as stated`);
+    // The 431 row restates the same header limit in
+    // both units, every figure of either unit there.
+    const row431 = labelledCell(api, labels.errorHeading, '431');
+    assertFigures(row431, unit.kib, headerKiB,
+      `${api} 431 row must state the header limit`);
+    assertFigures(row431, unit.bytes, headerBytes,
+      `${api} 431 row must state the header limit in bytes`);
+    assertLineFigures(
+      api, labels.concurrencyLine, concurrency, 'the concurrency');
+    const failure = statedLine(api, labels.failureLine, 'the failure cache');
+    assertFigures(
+      failure, new RegExp(labels.failureLine.source, 'g'),
+      failureMs / 1000,
+      `${api} failure-cache period must agree with the code`);
+    assertFigures(
+      failure, new RegExp(labels.longFailure.source, 'g'),
+      longFailureMs / 1000,
+      `${api} long failure-cache period must agree with the code`);
+    // The caching section's seconds figures are the two
+    // failure periods and no other: a restatement of
+    // either period changed alone stands in this set.
+    const cachingText = sectionText(api, labels.cachingHeading);
+    const cachingSeconds = figuresOf(cachingText, unit.seconds);
+    assert.deepEqual(
+      [...new Set(cachingSeconds)].sort((a, b) => a - b),
+      [failureMs / 1000, longFailureMs / 1000].sort((a, b) => a - b),
+      `${api} caching section seconds figures must be the failure periods`);
+    // Module-fixed figures, literal in each language:
+    // the gzip floor as every byte figure of its section,
+    // and the stated gzip concurrency of the same section.
+    const gzipText = sectionText(api, labels.gzip);
+    assertFigures(gzipText, unit.bytes, 1024,
+      `${api} gzip section byte figures must be the floor`);
+    assertFigures(gzipText, labels.gzipConcurrency, 4,
+      `${api} gzip concurrency must stand as stated`);
+    // The concurrency section's labelled rows and prose:
+    // the header and overall reception rows, the detection
+    // interval, and the about-a-second closing. The
+    // keep-alive figures are judged by the timeout= and
+    // about-a-second checks below.
+    assertFigures(
+      stateCell(labels.stateRequestsPerConnection),
+      labels.bareCount, 128,
+      `${rel} requests-per-connection cap must stand as stated`);
+    assertFigures(
+      labelledCell(api, labels.concurrencyHeading, labels.headerReception),
+      unit.seconds, 80,
+      `${api} header reception limit must stand as stated`);
+    assertFigures(
+      labelledCell(api, labels.concurrencyHeading, labels.receptionOverall),
+      unit.seconds, 90,
+      `${api} overall reception limit must stand as stated`);
+    const concurrencyText = sectionText(api, labels.concurrencyHeading);
+    assertFigures(concurrencyText, labels.detection, 5,
+      `${api} detection interval must stand as stated`);
+    assertFigures(concurrencyText, labels.keepAliveAbout, 1,
+      `${api} keep-alive closing must stand as stated`);
+    // Every timeout= in the API reference is the
+    // keep-alive advertisement: the Connection row's
+    // copy and the concurrency table's alike.
+    assertFigures(
+      read(api), /timeout=(\d+)\b/g, 75,
+      `${api} every timeout= must be the keep-alive advertisement`);
+    assertFigures(
+      read(api), /max=(\d+)\b/g, 128,
+      `${api} every max= must be the per-connection cap`);
+    const shutdownLine = statedLine(
+      deployment, labels.shutdown, 'the shutdown grace');
+    assertFigures(
+      shutdownLine, new RegExp(labels.shutdown.source, 'g'), 10,
+      `${deployment} the shutdown grace must agree with the code`);
+  }
+  // The README badges state the license and the Node
+  // floor exactly, and every localhost port in the
+  // READMEs and API references is the example port.
+  const badgeRels = ['README.md', 'README.ja.md'];
+  for (const rel of badgeRels) {
+    const text = read(rel);
+    assert.ok(
+      text.includes(
+        '[![License: AGPL-3.0-only]' +
+          '(https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)]' +
+          '(LICENSE)'),
+      `${rel} must state the license badge`);
+    assert.ok(
+      text.includes(
+        '[![Node.js >= 22]' +
+          '(https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)]'),
+      `${rel} must state the Node badge`);
+  }
+  // The development and deployment documents restate
+  // the engines floor in their own form (Node.js N or
+  // later, Node.js N以降): every such restatement is
+  // the floor, so lowering one copy alone fails where
+  // the README prose still agrees. The decimal
+  // coverage-flag floor is another statement, read
+  // with the matrix above, and is not this form.
+  const floorEntries = [
+    ['docs/development.md', /Node\.js (\d+) or later\b/g],
+    ['docs/deployment.md', /Node\.js (\d+) or later\b/g],
+    ['docs/ja/development.md', /Node\.js (\d+)以降/g],
+    ['docs/ja/deployment.md', /Node\.js (\d+)以降/g],
+  ];
+  for (const [rel, pattern] of floorEntries) {
+    assertFigures(read(rel), pattern, nodeFloor,
+      `${rel} Node.js floor restatement must agree with engines`);
+  }
+  const localhostRels = [
+    'README.md', 'README.ja.md', 'docs/api.md', 'docs/ja/api.md',
+  ];
+  for (const rel of localhostRels) {
+    assertFigures(
+      read(rel),
+      /localhost:(\d+)\b/g,
+      8080,
+      `${rel} every localhost port must be the example port`);
+  }
+  // The configuration and format-selection documents'
+  // code-contract figures: the PORT maximum and the
+  // hostname and label limits, and the format-URL
+  // port, label and hostname limits, in both
+  // languages.
+  for (const [configuration, formatSelection, forms] of [
+    ['docs/configuration.md', 'docs/format-selection.md', {
+      portMax: /1 to ([\d,]+)/g,
+      hostnameLabel: /longer than (\d+) characters\b/g,
+      hostname: /hostname longer than (\d+) characters\b/g,
+      label: /label of (\d+) characters or more\b/g,
+      formatPort:
+        /or (\d+) only \(a (\d+) with leading zeros such as `:0(\d+)` is also accepted as (\d+)(?:\.|\))/g,
+      hostSpelling: /at most ([\d,]+) bytes\b/g,
+    }],
+    ['docs/ja/configuration.md', 'docs/ja/format-selection.md', {
+      portMax: /1〜([\d,]+)/g,
+      hostnameLabel: /(\d+)文字を超える/g,
+      hostname: /(\d+)文字を超えるホスト名/g,
+      label: /(\d+)文字以上のラベル/g,
+      formatPort:
+        /(\d+)のみであること（`:0(\d+)` のような先行ゼロ付きの(\d+)も(\d+)として受理/g,
+      hostSpelling: /([\d,]+)バイト以下/g,
+    }],
+  ]) {
+    assertFigures(read(configuration), forms.portMax, 65535,
+      `${configuration} PORT maximum must stand as stated`);
+    assertFigures(
+      read(configuration), forms.hostnameLabel, [253, 63],
+      `${configuration} hostname and label limits must stand as stated`);
+    assertFigures(read(formatSelection), forms.hostname, 253,
+      `${formatSelection} hostname limit must stand as stated`);
+    assertFigures(read(formatSelection), forms.label, 64,
+      `${formatSelection} label limit must stand as stated`);
+    assertFigures(read(formatSelection), forms.hostSpelling, 167,
+      `${formatSelection} host spelling limit must stand as stated`);
+    const portStatements = [...read(formatSelection).matchAll(forms.formatPort)];
+    assert.ok(portStatements.length > 0,
+      `${formatSelection} must state the format-URL port`);
+    for (const statement of portStatements) {
+      assert.deepEqual(statement.slice(1).map(Number), [443, 443, 443, 443],
+        `${formatSelection} format-URL port must stand as stated`);
+    }
+  }
+});
+test('configuration names and jq examples stay in step', () => {
+  // Outside its table, the configuration document
+  // states its variables in assignment form and in its
+  // level-3 headings; both name only the three variables, so
+  // an example assigning a fourth name, or a level-3
+  // heading for one, fails. A heading at another level
+  // is a section heading, not a variable heading, and
+  // is not read as one. The range is this document in
+  // both languages: other documents state runtime
+  // variables (NODE_OPTIONS=) legitimately.
+  const configurationRels = [
+    'docs/configuration.md',
+    'docs/ja/configuration.md',
+  ];
+  for (const rel of configurationRels) {
+    assert.deepEqual(
+      [...new Set([...read(rel).matchAll(/\b([A-Z][A-Z0-9_]*)=/g)]
+        .map((match) => match[1]))].sort(),
+      ['CACHE_TTL_MS', 'HTTPS_PROXY', 'PORT'],
+      `${rel} assignments must name only the three variables`);
+    assert.deepEqual(
+      headingsOf(rel)
+        .filter((heading) => heading.level === 3)
+        .map((heading) => heading.text),
+      ['PORT', 'CACHE_TTL_MS', 'HTTPS_PROXY'],
+      `${rel} variable headings must name only the three variables`);
+  }
+  // The assignment examples' values agree in sequence
+  // between the languages the same way: an example
+  // value changed in one language alone is drift, and
+  // changing both together is the example's own
+  // choice.
+  const assignmentValues = (rel) =>
+    [...read(rel).matchAll(/\b([A-Z][A-Z0-9_]*)=([^\s`]+)/g)]
+      .map((match) => [match[1], match[2]]);
+  const englishAssignments = assignmentValues('docs/configuration.md');
+  assert.ok(englishAssignments.length > 0,
+    'no configuration assignment examples checked');
+  assert.deepEqual(
+    assignmentValues('docs/ja/configuration.md'),
+    englishAssignments,
+    'configuration assignment example values must agree between the languages');
+  // The deployment documents' PORT assignment example is
+  // the same example in both languages, so changing its
+  // value in one alone is drift the same way.
+  const deploymentPorts = (rel) =>
+    [...read(rel).matchAll(/\bPORT=(\d+)/g)]
+      .map((match) => match[1]);
+  assert.ok(deploymentPorts('docs/deployment.md').length > 0,
+    'no deployment PORT example checked');
+  assert.deepEqual(
+    deploymentPorts('docs/ja/deployment.md'),
+    deploymentPorts('docs/deployment.md'),
+    'deployment PORT example values must agree between the languages');
+  // The jq example lines agree exactly between the
+  // languages; their prose comments are each language's
+  // own and are not compared.
+  const jqLines = (rel, heading) => {
+    const lines = proseLines(rel);
+    const range = headingSectionRange(lines, heading);
+    assert.ok(range, `${rel} must keep its usage-examples section`);
+    return rawLinesOf(read(rel)).slice(...range)
+      .map((line) => line.trim())
+      .filter((line) => line.includes('jq -er '));
+  };
+  const englishJq = jqLines('docs/api.md', '## Usage examples');
+  assert.ok(englishJq.length > 0, 'no jq examples checked');
+  assert.deepEqual(jqLines('docs/ja/api.md', '## 利用例'), englishJq,
+    'jq examples must agree between the languages');
+});
+
+test('every collected JavaScript file is reachable from a test', () => {
+  // Reachability follows literal relative require('...') specifiers
+  // in the form this tree uses; require.resolve creates no edge.
+  const jsFiles = scanTree(root).map((file) =>
+    path.relative(root, file).split(path.sep).join('/'));
+  const reached = new Set(jsFiles.filter((rel) => TEST_FILE_RE.test(rel)));
+  const queue = [...reached];
+  while (queue.length > 0) {
+    const rel = queue.pop();
+    const resolve = createRequire(path.join(root, rel)).resolve;
+    for (const match of literalRequires(read(rel))) {
+      const specifier = match[2] ?? match[3];
+      if (match[1] || !/^\.\.?\//.test(specifier)) continue;
+      let target;
+      try {
+        target = path.relative(root, resolve(specifier)).split(path.sep).join('/');
+      } catch (err) {
+        assert.fail(`${rel}: cannot resolve '${specifier}' (${err.code || err.message})`);
+      }
+      // Only a collected file is queued and read: a
+      // specifier resolving outside the tree, or to a
+      // non-JavaScript file, creates no edge here and
+      // its target is not read.
+      if (jsFiles.includes(target) && !reached.has(target)) {
+        reached.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  assert.deepEqual(
+    jsFiles.filter((rel) => !reached.has(rel)),
+    [],
+    'JavaScript files no test reaches'
+  );
 });

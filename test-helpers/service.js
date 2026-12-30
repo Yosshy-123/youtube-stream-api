@@ -8,16 +8,24 @@ const { testConfig } = require('./common');
 
 // The stated URL lifetime every stub answer carries unless a
 // test states its own: an ordinary hour, nothing load-bearing
-// about the exact value. Video itags are distinct per client
-// so tests can tell sources apart; the audio entry is shared.
-const videoItag = (clientName) =>
-  clientName === 'ANDROID_VR' ? 248 : clientName === 'IOS_PRODUCER' ? 299 : 137;
-const videoFormat = (clientName) => ({
-  itag: videoItag(clientName),
-  mimeType: 'video/mp4; codecs="avc1.64002a"',
-  url: `https://x.example.com/${videoItag(clientName)}`,
-  width: 1920, height: 1080, qualityLabel: '1080p',
-});
+// about the exact value. VISIONOS and IOS share video itag
+// 137, ANDROID_VR carries 248 and IOS_PRODUCER 299, so tests
+// can tell those sources apart; the audio entry is shared.
+const videoFormat = (clientName) => {
+  // A typo'd client name must fail here, not silently
+  // answer as VISIONOS and let a test pass against the
+  // wrong source.
+  if (!['VISIONOS', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'].includes(clientName)) {
+    throw new TypeError(`unknown test client name: ${clientName}`);
+  }
+  const itag = clientName === 'ANDROID_VR' ? 248 : clientName === 'IOS_PRODUCER' ? 299 : 137;
+  return {
+    itag,
+    mimeType: 'video/mp4; codecs="avc1.64002a"',
+    url: `https://x.example.com/${itag}`,
+    width: 1920, height: 1080, qualityLabel: '1080p',
+  };
+};
 const audioFormat = () => ({
   itag: 251, mimeType: 'audio/webm; codecs="opus"', url: 'https://x.example.com/a',
   bitrate: 140_000, audioSampleRate: '48000',
@@ -28,20 +36,24 @@ const okAnswer = (adaptiveFormats, expiresInSeconds = '3600') => ({
   videoDetails: { title: 'T', lengthSeconds: '60' },
   streamingData: { expiresInSeconds, adaptiveFormats },
 });
-// An ordinary OK answer: both groups present.
-const okData = (clientName) => okAnswer([videoFormat(clientName), audioFormat()]);
+// An ordinary OK answer: both groups present, with a stated
+// lifetime when the test states one.
+const okData = (clientName, expiresInSeconds) =>
+  okAnswer([videoFormat(clientName), audioFormat()], expiresInSeconds);
 // A video-only OK answer: the merged set is missing a group
 // unless another source supplies audio.
 const videoOnlyData = (clientName) => okAnswer([videoFormat(clientName)]);
 
-// The two playability answers the service judges most: a
-// bot-wall refusal and a gone video.
-const refused = (reason = 'bot') => ({
-  playabilityStatus: { status: 'LOGIN_REQUIRED', reason },
-});
-const gone = (reason = 'gone') => ({
-  playabilityStatus: { status: 'UNPLAYABLE', reason },
-});
+// The playability answers the service judges most: a
+// bot-wall refusal, a gone video, and an age restriction.
+const playability = (status, reason) => ({ playabilityStatus: { status, reason } });
+const refused = (reason = 'bot') => playability('LOGIN_REQUIRED', reason);
+const gone = (reason = 'gone') => playability('UNPLAYABLE', reason);
+const ageRestricted = () => playability('AGE_VERIFICATION_REQUIRED', 'age');
+// The partial-refusal handler: VISIONOS refuses, every other
+// route answers whole.
+const visionosRefusedOthersOk = async (id, name) =>
+  name === 'VISIONOS' ? refused() : okData(name);
 
 // Sessions carry a generation, as the real provider stamps
 // them: identity is the generation, not the visitor id, so a
@@ -55,23 +67,35 @@ const sessionOf = (visitorId, generation) => {
   return { visitorId, generation: generation ?? Number(match[1]) };
 };
 
-// A session provider stub: get() serves v1, refresh() mints a
-// new generation carrying refreshVisitorId() (v2 by default,
-// or the old session itself when that returns null — a
-// refresh that landed nowhere). onRefresh runs first, so a
-// counting test can derive the next visitor id from its count.
+// A session provider stub: get() serves the current session
+// (v1 at first), refresh() mints a new generation carrying
+// refreshVisitorId() (v2 by default, or the old session
+// itself when that returns null — a refresh that landed
+// nowhere) and makes it current, as the real provider does:
+// a get() after a landed refresh serves the replacement, so
+// a bug that keeps fetching with the stale session is not
+// masked by the stub; refreshing an already-replaced
+// session returns the replacement, minting nothing.
+// onRefresh runs first, so a counting test can derive
+// the next visitor id from its count.
 // Both callbacks receive the refresh options, so a test can
 // tell a foreground retry replacement from a background one
 // (options.background) and throttle either separately.
 const sessionStub = ({ refreshVisitorId = () => 'v2', onRefresh } = {}) => {
   let generation = 1;
+  let current = sessionOf('v1');
   return {
-    get: async () => sessionOf('v1', 1),
+    get: async () => current,
     refresh: async (old, options) => {
       if (onRefresh) onRefresh(old, options);
+      if (old.generation < current.generation) return current;
       const visitorId = refreshVisitorId(old, options);
       if (visitorId === null) return old;
-      return { visitorId, generation: ++generation };
+      // Through sessionOf, so a bogus refresh id (a typo, a
+      // non-v<n> spelling) fails at the stub instead of
+      // minting a session no assertion can name.
+      current = sessionOf(visitorId, ++generation);
+      return current;
     },
   };
 };
@@ -80,50 +104,74 @@ const makeSession = () => {
   return sessionStub({ refreshVisitorId: () => `v${++n}` });
 };
 
+// A session with its refreshes counted apart (refreshes):
+// foreground (retry) replacements and background ones, a
+// refresh with no background flag being foreground, as the
+// service asks it. refreshVisitorId, when given, gets the
+// tally first (to derive the next id from the foreground
+// count the assertions judge), then old/options, and
+// answers as sessionStub's does; omitted, v2 stands.
+const countedSession = (refreshVisitorId) => {
+  const refreshes = { foreground: 0, background: 0 };
+  const session = sessionStub({
+    onRefresh: (old, options) => {
+      if (options?.background) refreshes.background++;
+      else refreshes.foreground++;
+    },
+    ...(refreshVisitorId
+      ? { refreshVisitorId: (old, options) => refreshVisitorId(refreshes, old, options) }
+      : {}),
+  });
+  return { refreshes, session };
+};
+
+// A session whose background replacement is throttled
+// (lands nowhere) while the foreground retry replacement
+// lands on v2.
+const throttledBackgroundSession = () =>
+  sessionStub({
+    refreshVisitorId: (old, options) => (options?.background ? null : 'v2'),
+  });
+
+// The same session, with its refreshes counted apart.
+const countedThrottledBackgroundSession = () =>
+  countedSession((_, old, options) => (options?.background ? null : 'v2'));
+
 // Wrap a fetchPlayer handler so every call is recorded as
-// { id, name, session, signal, priorityLane } before the handler
-// runs; the handler keeps the makeService stub signature.
+// { name, session, priorityLane } before the handler runs;
+// the handler keeps the makeService stub signature.
 const recordingPlayer = (handler) => {
   const calls = [];
-  const fetchPlayer = async (id, client, session, options) => {
+  const fetchPlayer = async (id, name, session, options) => {
     calls.push({
-      id,
-      name: client.context.clientName,
+      name,
       session,
-      signal: options?.signal,
       priorityLane: options?.priorityLane,
     });
-    return handler(id, client, session, options);
+    return handler(id, name, session, options);
   };
   return { fetchPlayer, calls };
 };
 
 // getStreams requires a signal; tests that do not exercise
 // disconnect pass none, so the harness supplies a live one.
-const liveSignal = new AbortController().signal;
 const withDefaultSignal = (service) => ({
-  ...service,
-  getStreams: (id, { signal = liveSignal } = {}) =>
+  getStreams: (id, { signal = new AbortController().signal } = {}) =>
     service.getStreams(id, { signal }),
 });
 
-// Harness defaults: the failure windows and budgets and the
-// fetch-result cache budget are the fixed testConfig values
-// (common.js), but the fetch-result cache span and entry cap
-// are test-scale (60s, 100 entries), and the retry backoff
-// and cooldown are zeroed; tests that exercise those pass
-// their own values. A fetch-result cache at test scale with
-// the fixed charge budget, for tests that only vary the span.
+// A fetch-result cache at test scale (100 entries) with the
+// production charge budget, for tests that only vary the span.
 const makeCache = (ttlMs) =>
   createTtlCache({ ttlMs, maxEntries: 100, maxCharge: testConfig.cacheMaxCharge });
-const makeService = (fetchPlayer, extra = {}) =>
+// Harness defaults: the failure windows and budgets are the
+// production testConfig values (common.js), but the
+// fetch-result cache span is test-scale (60s) and the retry
+// backoff and cooldown are zeroed; tests that exercise those
+// pass their own values.
+const makeRawService = (fetchPlayer, extra = {}) =>
   withDefaultSignal(createStreamService({
-    // Like the production player client: the session resolver is
-    // called when the fetch starts, and the stub receives the
-    // resolved session and the production options object
-    // ({ signal, priorityLane }) as its fourth argument.
-    fetchPlayer: async (id, client, resolveSession, options) =>
-      fetchPlayer(id, client, await resolveSession(), options),
+    fetchPlayer,
     cache: makeCache(60_000),
     session: makeSession(),
     retryDelaysMs: [0, 0], // no real backoff in tests
@@ -134,30 +182,57 @@ const makeService = (fetchPlayer, extra = {}) =>
     failureCacheMaxCharge: testConfig.failureCacheMaxCharge,
     ...extra,
   }));
-
-// A source carrying both groups (video + audio) with a stated
-// lifetime, for complete-set and expiry checks. Its video
-// itag follows the track-source convention (137, or 248 for
-// ANDROID_VR) rather than okData's per-client one.
-const okBothData = (clientName, expiresInSeconds = '3600') =>
-  okAnswer(
-    [
-      { ...videoFormat(clientName === 'ANDROID_VR' ? 'ANDROID_VR' : 'VISIONOS'), url: 'https://x.example.com/v' },
-      audioFormat(),
-    ],
-    expiresInSeconds
+// makeService is makeRawService for a stub fetchPlayer: the
+// session resolver is called when the fetch starts, as with
+// the production player client, and the stub receives the
+// resolved session and the production options object
+// ({ signal, priorityLane }) as its fourth argument. Its
+// second argument is the client name alone, not the
+// production client object: no stub judges any other client
+// field, and the object's shape is pinned where the real
+// object is handed over (the clients and player tests, and
+// the route/limiter tests that pass fetchPlayer directly).
+const makeService = (fetchPlayer, extra = {}) =>
+  makeRawService(
+    async (id, client, resolveSession, options) =>
+      fetchPlayer(id, client.context.clientName, await resolveSession(), options),
+    extra
   );
 
+// A makeService recording each fetch's client name, in
+// start order, into called before the handler runs; the
+// handler keeps the makeService stub signature and extra
+// is makeService's. called is the one array for the
+// service's life, so a test may reset it with length = 0
+// or poll it while fetches run. Distinct from
+// recordingPlayer above, which records each call's
+// session and priority lane for tests judging those.
+const recordingService = (handler, extra) => {
+  const called = [];
+  const svc = makeService(async (id, name, session, options) => {
+    called.push(name);
+    return handler(id, name, session, options);
+  }, extra);
+  return { svc, called };
+};
+
 module.exports = {
+  okAnswer,
+  audioFormat,
   okData,
   videoOnlyData,
-  okBothData,
   refused,
   gone,
+  ageRestricted,
+  visionosRefusedOthersOk,
   sessionOf,
   sessionStub,
+  countedSession,
+  throttledBackgroundSession,
+  countedThrottledBackgroundSession,
   recordingPlayer,
+  recordingService,
   makeService,
+  makeRawService,
   makeCache,
-  withDefaultSignal,
 };

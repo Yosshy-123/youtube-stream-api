@@ -2,7 +2,7 @@
 
 English | [日本語](CONTRIBUTING.ja.md)
 
-Thanks for helping improve youtube-stream-api. [Development](docs/development.md)
+[Development](docs/development.md)
 is the detailed reference for maintainers; this page is the short checklist
 for making a change.
 
@@ -18,10 +18,9 @@ for making a change.
   expected, and what happened instead.
 - Never paste stream URLs, proxy credentials, visitor identifiers, or other
   secrets into an issue or pull request.
-- For a security-sensitive report, do not include exploit details or secrets
-  in a public issue. Open an issue without exploit details or secrets and
-  ask for a private channel. The
-  operational trust boundaries are documented in
+- For a security-sensitive report, follow the
+  [security policy](SECURITY.md): do not include exploit details or secrets
+  in a public issue. The operational trust boundaries are documented in
   [Security](docs/security-notes.md).
 
 ## Making a change
@@ -41,16 +40,17 @@ for making a change.
    npm run check
    ```
 
-   Run `npm run test:coverage` as well when the change can affect coverage.
+   Run `npm run test:coverage` as well when the change can affect coverage
+   (see [Local checks](docs/development.md#local-checks) for its Node.js
+   version floor).
 6. Apply a label such as `feature` or `fix`, based on what the change
    does; see [Release notes](docs/development.md#release-notes). If you
    cannot apply labels yourself, name the label you think fits in the pull
    request description, and a maintainer will apply it.
 
 When a documented number or rule changes, update the source-of-truth
-document for its topic in the [documentation index](docs/README.md) and
-have other documents link to it rather than repeating it, apart from the
-restatements the index lists and any other restatement of the same rule. The response example appears in both
+document for its topic in the [documentation index](docs/README.md).
+The response example appears in both
 the README and the API reference, in both languages, so update all four
 copies together when its shape changes; benchmark numbers live only in
 the two READMEs and change together.

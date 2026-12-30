@@ -23,49 +23,49 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 - [レスポンス例](#レスポンス例)
 - [ベンチマーク](#ベンチマーク)
 - [ドキュメント](#ドキュメント)
-- [制限事項](#制限事項)
 - [注意](#注意)
 - [ライセンス](#ライセンス)
 
 ## 特徴
 
 - **エンドポイントは1つだけ**：`GET /api/stream?id=` のみです。
-- **適応形式をMIMEタイプで分けて返す**：取得でき、組み立て時点で有効であり、
-  検証を通った `video/*` と `audio/*` の形式を返します。言語トラックや
-  サラウンド音声も、取得できた場合は含まれます。上流が返さない形式や、
-  重複排除・DRC除外・形式URL／MIMEタイプの条件で除外される形式、
-  試されなかった経路、失敗した経路、期限切れとして除外された経路にしかない形式は
-  含まれません（[形式の選別条件](docs/ja/format-selection.md)）。
-- **高速な設計**：主経路を並列に実行し、結果をキャッシュするため、
-  キャッシュに残っている間は、繰り返しのリクエストに上流取得なしで
-  応答できます。
+- **適応形式をMIMEタイプで分けて返す**：取得できた `video/*` と
+  `audio/*` の形式を返します。言語トラックやサラウンド音声も、
+  取得できた場合は含まれます。映像と音声が一体になった形式は
+  返さず、映像と音声は常に別々に返します。どの形式が含まれるかは
+  [形式の選別条件](docs/ja/format-selection.md)を参照してください。
+- **高速な設計**：主経路を並列に実行し、結果をキャッシュします。
   [ベンチマーク](#ベンチマーク)を参照してください。
-- **部分結果を返す**：一部の取得経路が失敗しても、残りの経路で応答
-  できる場合は、失敗だけで終わらせず部分結果を返します。ただし、
-  応答した全経路が組み立て時点で期限切れの場合と、応答の組み立てや
-  直列化での内部エラーにより応答できない場合は除きます（経路単位の
-  内部エラーは、別の経路で使える応答が得られれば部分結果に隠れます）。部分的な
-  結果では、試されなかった経路、失敗した経路、期限切れで除外された経路にしかない形式・
-  音声トラックは欠けます。
-- **Range GET が契約**：返されるURLはRange GETで取得することを前提としており、
-  Rangeヘッダーを付けない通常のGETでは取得できるとは限りません
+- **部分結果を返す**：一部の取得経路が失敗しても、残りの経路で
+  応答できる場合は200を返します。その場合、一部の形式・音声
+  トラックが欠ける場合があります。詳細は
+  [APIリファレンス](docs/ja/api.md)を参照してください。
+- **Range GETが契約**：返されるURLは、取得時と同じ出口からRange GETで取得することを
+  前提としており、Rangeヘッダーを付けない通常のGETでは取得できるとは限りません
   （[URLの有効期限と使う場所](docs/ja/api.md#urlの有効期限と使う場所)）。
-- **依存パッケージゼロ**：Node.js 22以降で、インストール作業は不要です。
+- **依存パッケージゼロ**：インストール作業は不要です。
 
 ## クイックスタート
 
 前提条件はNode.js 22以降（`node --version` で確認できます）に加え、
-リポジトリのcloneに `git`、以下のリクエスト例に `curl` が必要です。
-依存パッケージはないため、インストール作業は不要です。以下のclone
-コマンドはデフォルトブランチを取得します。試す場合はこれで十分ですが、
+リポジトリのcloneに `git`、以下のリクエスト例に `curl` 7.76以降、以下のPython例を
+実行する場合はPython 3.10以降、開発時（`npm test` 等）には `npm` が必要です
+（[開発](docs/ja/development.md)参照）。
+例のコマンドはPOSIXシェルを前提としています。
+以下のcloneコマンドはデフォルトブランチを取得します。試す場合はこれで十分ですが、
 デプロイ時は[アップグレード](docs/ja/deployment.md#アップグレード)の
 とおり、リリースタグでバージョンを固定してください。
+
+> **公開時の警告**：認証も呼び出し元ごとのレート制限もなく、
+> localhostだけでなくすべてのインターフェースで待ち受けます。
+> 信頼できないネットワークでは、ファイアウォールで遮断するか
+> 起動しないでください。公開前に[公開時の注意](docs/ja/deployment.md#公開時の注意)を
+> 確認してください。
 
 1つのターミナルでサーバーを起動します。
 
 ```bash
-git clone https://github.com/Yosshy-123/youtube-stream-api.git
-cd youtube-stream-api
+git clone https://github.com/Yosshy-123/youtube-stream-api.git && cd youtube-stream-api
 node server.js          # 既定はポート8080（npm startでも起動できます）
 ```
 
@@ -73,8 +73,10 @@ node server.js          # 既定はポート8080（npm startでも起動でき�
 別のターミナルからリクエストします。
 
 ```bash
-curl --max-time 120 "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+curl -q --noproxy '*' --max-time 120 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 ```
+
+これは署名付きストリームURLを含む応答全体を端末へ表示します。その出力は秘密として扱い（[取り扱い](docs/ja/api.md#urlの有効期限と使う場所)参照）、共有端末のログやCI出力に残さないでください。この節のcurlとPythonの例は環境のプロキシを使わず（curlの `-q` は `.curlrc` を読まないための指定でもあります）、3例ともリダイレクトを追いません。curlの例にリダイレクト応答が返ると、`--fail-with-body` は4xx/5xxでしか失敗しないため、終了コード0でその本文がそのまま表示されます。JavaScriptの例はプロキシを迂回しません。`NODE_USE_ENV_PROXY=1` が設定されていると、Node（22系は22.21以降、24以降）は `fetch` をlocalhost宛ても含めて（`NO_PROXY` に一致する場合を除く）環境変数のプロキシ経由にするため、直接接続する場合はその変数（またはプロキシ変数）を外してください。リバースプロキシやリダイレクト経由で到達する構成では、それらの指定を外してください。
 
 応答は1つのJSONオブジェクトです（以下は省略形です。全体の形は
 [レスポンス例](#レスポンス例)を参照してください）。
@@ -92,11 +94,30 @@ curl --max-time 120 "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 次のように呼び出せます。
 
 ```js
-const res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ', {
-  signal: AbortSignal.timeout(120_000),
-});
-if (!res.ok) throw new Error(`stream API failed: ${res.status}`);
-const data = await res.json();
+let res;
+try {
+  res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ', {
+    signal: AbortSignal.timeout(120_000),
+    redirect: 'error',
+  });
+} catch {
+  // 捕捉したエラー自体は出さず、固定文言だけを出します。
+  // 下の解析エラーは署名URLを含む本文を引用し得ます。
+  throw new Error('stream API failed: request did not complete');
+}
+if (!res.ok) {
+  await res.body?.cancel().catch(() => {});
+  throw new Error(`stream API failed: ${res.status}`);
+}
+let data;
+try {
+  data = await res.json();
+} catch {
+  throw new Error('stream API failed: response body was not JSON');
+}
+if (!Array.isArray(data?.streams?.video) || !Array.isArray(data?.streams?.audio)) {
+  throw new Error('stream API returned an unexpected body');
+}
 const bestVideo = data.streams.video[0] ?? null; // 高さ→fps→ビットレート順の最上位
 const firstAudio = data.streams.audio[0] ?? null; // 並び順はAPIリファレンス参照
 ```
@@ -104,41 +125,66 @@ const firstAudio = data.streams.audio[0] ?? null; // 並び順はAPIリファレ
 Python（標準ライブラリのみ）の例です。
 
 ```python
-import json, urllib.request
+import http.client, json, urllib.error, urllib.request
 
-with urllib.request.urlopen(
-    "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=120
-) as res:
-    data = json.load(res)
-best_video = data["streams"]["video"][0] if data["streams"]["video"] else None
-first_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), NoRedirect()
+)
+try:
+    with opener.open(
+        "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=120
+    ) as res:
+        data = json.load(res)
+except urllib.error.HTTPError as e:
+    # 403・404・502は契約上の通常の結果であり、異常終了では
+    # ありません。ステータスを出して止めます。
+    e.close()
+    raise SystemExit(f"stream API failed: {e.code}") from None
+except urllib.error.URLError as e:
+    # 応答自体がない場合（サーバーに届かない等）も、理由を
+    # 出して同じように止めます。
+    raise SystemExit(f"stream API failed: {e.reason}") from None
+except TimeoutError as e:
+    # 応答待ち・本文読み中のソケットタイムアウトは
+    # URLErrorではありません。理由を出して同じように
+    # 止めます。
+    raise SystemExit(f"stream API failed: {e}") from None
+except (http.client.HTTPException, ConnectionError,
+        ValueError, RecursionError) as e:
+    # 途中で切れた本文やJSONでない本文、不正なHTTP応答、
+    # 読み取り中の接続切断もURLErrorではありません。
+    # エラー自体は出しません。不正なステータス行が
+    # そのまま引用され、応答行をこちらで繰り返す形に
+    # なるためです。
+    raise SystemExit("stream API failed: malformed response") from None
+streams = data.get("streams") if isinstance(data, dict) else None
+if not (isinstance(streams, dict)
+        and isinstance(streams.get("video"), list)
+        and isinstance(streams.get("audio"), list)):
+    # 仕様の形でない本文も同じように止めます。
+    raise SystemExit("stream API failed: unexpected response shape")
+best_video = streams["video"][0] if streams["video"] else None
+first_audio = streams["audio"][0] if streams["audio"] else None
 ```
 
 順番待ちになったリクエストや、リトライと予備経路を経るリクエストは、
 1回の上流取得よりはるかに長くかかります
 （[同時実行と待ち時間](docs/ja/api.md#同時実行と待ち時間)）。
+上の例の120秒は例としての値にすぎません。待ち時間にサーバー側の上限は
+ないため、環境に合わせて伸ばしてください。Pythonの `timeout` は
+リクエスト全体ではなく、ブロッキングするソケット操作ごとの上限です。
 どちらのグループも空の場合があるため、コード例のように先頭要素の有無を
-確認してください。レスポンスは `streams.video`（`video/*` のエントリ。
-高さ、fps、ビットレートの順）と `streams.audio`（`audio/*` のエントリ。
-`isDefault: true` のエントリが
-ビットレートの降順で先に並び、次にトラック情報のない音声、次に残りの
-トラックが並びます）の
-2つのグループで構成されます。映像と音声は別々に返されるため、再生や保存の際は
-組み合わせて使ってください。並び順の詳細、フィールド定義、エラー、利用例は
-[APIリファレンス](docs/ja/api.md)を参照してください。
-
-> **公開時の警告**：認証も呼び出し元ごとのレート制限もありません。
-> 公開前に[公開時の注意](docs/ja/deployment.md#公開時の注意)を
-> 確認してください。
+確認してください。
 
 ## レスポンス例
 
-以下は抜粋です。実際のレスポンスには、取得でき、組み立て時点で有効であり、
-検証を通り、重複排除・DRC除外・形式URL／MIMEタイプの条件で除外されなかった
-形式が含まれ、値は取得ごとに変わる場合があります。URLは省略して表記しており、
-有効期限があります。有効期限が切れたら、再度APIを呼び出してください。
-この例では既定トラックの音声がないため、先頭の音声はトラック情報のない
-音声です。
+以下は抜粋です。含まれる形式や値は取得ごとに変わる場合があり、
+URLは省略して表記しています。この例では既定トラックの音声がなく、
+先頭の音声はトラック情報のない音声です。
 
 ```json
 {
@@ -182,13 +228,13 @@ first_audio = data["streams"]["audio"][0] if data["streams"]["audio"] else None
 gzipを受け付けたうえで、レスポンス本文の受信完了までをクライアント側で
 計測した値です。「コールド」は、その動画を以前に取得していないという意味であり、
 プロセスの起動直後や、訪問者セッションがまだ温まっていない状態を指すものではありません。
-バーストの値には、サーバー全体の同時実行数の上限による待ち時間も含まれます。
+バーストの値には、サーバー全体の上流取得（player fetch）の同時実行上限による待ち時間も含まれます。
 
 | 条件 | 結果 |
 |---|---|
-| コールド：未取得の動画12本を1秒間隔で連続取得 | 中央値 **205.5 ms**（範囲 184.7〜224.6 ms） |
-| キャッシュ時：同じ動画を10回リクエスト | 中央値 **1.5 ms** |
-| バースト：未取得の動画10本を同時リクエスト | 全件完了 **840.8 ms** |
+| コールド：未取得の動画12本を1秒間隔で連続取得 | 中央値 **219.2 ms**（範囲 179.8 ms〜344.3 ms） |
+| キャッシュ時：同じ動画を10回リクエスト | 中央値 **1.9 ms** |
+| バースト：未取得の動画10本を同時リクエスト | 全件完了 **834.2 ms** |
 
 これは1つの環境での実測値であり、性能の保証でも、再現可能な
 ベンチマーク一式でもありません。ハードウェア、Node.jsのパッチ
@@ -209,40 +255,21 @@ gzipを受け付けたうえで、レスポンス本文の受信完了までを�
 [セキュリティ](docs/ja/security-notes.md) も読んでください。よくある問題については
 [FAQ](docs/ja/faq.md)を参照してください。バグ報告と機能要望は
 [GitHub Issues](https://github.com/Yosshy-123/youtube-stream-api/issues)へ
-お願いします。
+お願いします。セキュリティに関する報告は
+[セキュリティポリシー](SECURITY.ja.md)に従ってください。
 
-英語ドキュメント（`README.md`、`CONTRIBUTING.md`、
-`docs/*.md`）が正本です。日本語ドキュメント
-（[README.ja.md](README.ja.md)、
-[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md)、[docs/ja/](docs/ja/README.md)）は
-その翻訳で、食い違う場合は英語が優先します。貢献する場合はまず
-[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md)を参照してください。
-
-## 制限事項
-
-- 取得時のロケールは `hl=en` / `gl=US` に固定されているため、タイトルや音声
-  トラックの表示名は、そのロケールで取得した結果が返ります。
-- 試したどの経路でも使える応答が得られなかった場合、制限であるという
-  回答（年齢制限は403、地域制限は404）が最優先されます。
-  組み立て時点で全応答が期限切れだったことによる502は、試した
-  経路に失敗が1つもない場合にのみ返されます。別の経路が応答し、組み立て時点で有効であれば、部分結果と
-  して200になります。ただし、応答の組み立てや直列化自体が内部エラーで
-  失敗した場合は500になります（経路単位の内部エラーは部分結果に隠れます）。制限に対して予備経路は試しません。ただし、
-  両主経路とも404の場合のIOSの1回だけは例外です。使える応答がなく
-  失敗が混在する場合は502です。ただし、404以外の既知のステータスが併存しない
-  内部エラーは500になり、`LOGIN_REQUIRED` の拒否が混ざる場合は403になります。
-  制限を示す応答も混ざる場合は、その回答がどちらの例外よりも優先されます。
-  地域制限を除き、動画自体に対する404は消滅確定の場合か、期限切れとして除外された成功があり、失敗した経路がすべて404を返した場合です。
-  部分結果やエラーに関する仕様は
-  [APIリファレンス](docs/ja/api.md)に記載しています。
+貢献する場合はまず[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md)を参照してください。
 
 ## 注意
 
-- 返されるURLには有効期限があります。`expiresInSeconds` は、除外されなかった
+- 取得時のロケールは `hl=en` / `gl=US` に固定されているため、タイトルや音声
+  トラックの表示名は、そのロケールで取得した結果が返ります。結果が
+  部分的になる場合があり、どの経路でも応答できない場合の
+  エラーステータスは経路の失敗の仕方によって決まります
+  （[APIリファレンス](docs/ja/api.md#エラー)）。
+- 返されるURLには有効期限があります。`expiresInSeconds` は、組み立て時点で有効な
   各経路がそれぞれの取得時点で示した有効期間のうち最小の値であり、
-  キャッシュから返されたレスポンスでは
-  残り時間は分かりません。URLを使う直前にAPIを再度呼び出して取得し直し、有効期限が切れたら
-  再度APIを呼び出してください
+  残り時間ではありません。URLを使う直前に取得し直してください
   （[URLの有効期限と使う場所](docs/ja/api.md#urlの有効期限と使う場所)）。
 - 本APIはYouTubeの公式APIではありません。利用にあたってはYouTubeの
   利用規約および各コンテンツの権利者の条件に従ってください。
@@ -253,8 +280,7 @@ gzipを受け付けたうえで、レスポンス本文の受信完了までを�
 
 [GNU Affero General Public License v3.0 only](LICENSE)（`AGPL-3.0-only`）です。
 
-AGPL-3.0 の条件に従って利用・複製・改変・配布できます。
-特に本プログラムを改変した場合、AGPL-3.0第13条により、改変版と
-ネットワーク越しに対話するすべての利用者に対して、標準的または慣習的な
-方法で、改変版の対応するソースコードを無償で入手する機会を提供しなければ
-なりません（改変していない版をそのまま動かす場合は、この義務は発生しません）。
+特に本プログラムを改変した場合はAGPL-3.0第13条が適用され、改変版と
+ネットワーク越しに対話する利用者に、標準的または慣習的な方法で、改変版の
+対応するソースコードを無償で入手する機会を提供しなければなりません。
+改変していない版をそのまま動かす場合は、この義務は発生しません。

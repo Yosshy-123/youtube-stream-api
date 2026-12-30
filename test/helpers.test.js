@@ -1,12 +1,45 @@
 'use strict';
-// The shared harness's own contract: waitFor's polling rules
-// and request's error handling, judged directly so a helper
-// change cannot silently weaken every test built on it.
+// The shared harness's own contract: waitFor's polling
+// rules, raceTimeout, its real-timer capture under mocked
+// timers, withEnv, withDateOffset and withFixedNow,
+// assertChildExits, rejectsCode, hangOnAbort's already-aborted
+// rejection, runSync's listed environment and
+// bound, testConfig's load under a hostile ambient
+// environment, sessionOf's spelling, sessionStub's
+// currency, and okData's client-name refusal,
+// makeService's cooldown default, countedConnection's
+// live count, queuedProvider's exhaustion sentinel and
+// request's error handling, judged directly so a helper change cannot
+// silently weaken every test built on it.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { waitFor, raceTimeout, request, listen } = require('../test-helpers/common');
+const path = require('node:path');
+const {
+  waitFor,
+  flush,
+  raceTimeout,
+  hangOnAbort,
+  request,
+  listen,
+  trackSockets,
+  withEnv,
+  withDateOffset,
+  withFixedNow,
+  runSync,
+  assertChildExits,
+  rejectsCode,
+  rejectsCodeMessage,
+  rejectsCodeMessageIncludes,
+  testConfig,
+} = require('../test-helpers/common');
+const {
+  sessionOf, sessionStub, countedSession, okData, refused, makeService,
+} = require('../test-helpers/service');
+const { countedConnection } = require('../test-helpers/agent');
+const { serviceResult } = require('../test-helpers/app');
+const { queuedProvider } = require('../test-helpers/session');
 
 test('waitFor polls until the condition holds, sync or async', async () => {
   let polls = 0;
@@ -15,6 +48,11 @@ test('waitFor polls until the condition holds, sync or async', async () => {
   let asyncPolls = 0;
   await waitFor(async () => ++asyncPolls >= 2, 'the second async poll');
   assert.equal(asyncPolls, 2);
+});
+
+test('serviceResult mints a fresh round sequence per call', () => {
+  assert.ok(serviceResult().roundSeq < serviceResult().roundSeq);
+  assert.equal(serviceResult({ roundSeq: 7 }).roundSeq, 7);
 });
 
 test('waitFor fails at once when the condition throws, and names the wait on timeout', async () => {
@@ -45,6 +83,12 @@ test('raceTimeout answers the fallback only when the promise is late', async () 
   assert.equal(await raceTimeout(never, 30, () => 'made'), 'made');
 });
 
+test('hangOnAbort rejects at once on an already-aborted signal', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(hangOnAbort(controller.signal), { name: 'AbortError' });
+});
+
 test('request resolves a whole response and rejects on a cut one', async (t) => {
   const server = http.createServer((req, res) => {
     if (req.url === '/cut') {
@@ -55,15 +99,306 @@ test('request resolves a whole response and rejects on a cut one', async (t) => 
     }
     res.end('whole');
   });
+  trackSockets(t, server);
   await listen(server);
-  t.after(() => {
-    server.closeAllConnections?.();
-    server.close();
-  });
   const port = server.address().port;
   const ok = await request(port, 'GET', '/');
   assert.equal(ok.status, 200);
   assert.equal(ok.body, 'whole');
-  // A response cut mid-body rejects instead of hanging.
-  await assert.rejects(request(port, 'GET', '/cut'));
+  // A response cut mid-body rejects with the socket reset, not the timeout.
+  await rejectsCode(request(port, 'GET', '/cut'), 'ECONNRESET');
+});
+
+test('raceTimeout rejects when the fallback callback throws', async () => {
+  const failure = new Error('fallback broke');
+  await assert.rejects(
+    raceTimeout(new Promise(() => {}), 20, () => { throw failure; }),
+    (e) => e === failure
+  );
+});
+
+test('waitFor, flush and raceTimeout run on real timers under mocked timers', async (t) => {
+  // The harness captured its clock and timers before any
+  // test could mock them, so freezing Date.now and both
+  // timer spellings at once must not stall its own waits.
+  // Each wait is bounded by a real timer captured here,
+  // before the mock, so a regression to a mocked spelling
+  // fails at the bound instead of hanging the test. The
+  // bound is five seconds, wide enough that load alone
+  // cannot trip it (the waits themselves take tens of
+  // milliseconds); the cost is only that a real regression
+  // takes that long per stalled wait to report, since the
+  // bound timer is cleared as soon as a wait settles.
+  const realSetTimeout = setTimeout;
+  const realClearTimeout = clearTimeout;
+  const realNow = Date.now();
+  const bounded = (promise) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((r) => { timer = realSetTimeout(() => r('still-pending'), 5_000); }),
+    ]).finally(() => realClearTimeout(timer));
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'setImmediate', 'Date'] });
+  try {
+    let stop = false;
+    const waited = await bounded(
+      waitFor(() => stop, 'the thing that never happens', 60)
+        .then(() => 'resolved', () => 'timed-out')
+    );
+    stop = true; // end the poll loop even if the bound fired first
+    assert.equal(waited, 'timed-out');
+    // The deadline is also computed on the captured clock,
+    // not only judged on it: with the mocked clock ticked
+    // a minute ahead of the real one (it starts at the
+    // epoch, so the tick spans the real now plus that
+    // minute), a deadline computed from the mocked
+    // spelling would sit a minute out and this wait would
+    // outlast its bound instead of timing out at 60ms.
+    // (The wait above pins the judging side: there the
+    // mocked clock stands frozen, so a mocked judgment
+    // would never reach a real deadline.)
+    t.mock.timers.tick(realNow + 60_000);
+    stop = false;
+    const waitedAgain = await bounded(
+      waitFor(() => stop, 'the thing that never happens', 60)
+        .then(() => 'resolved', () => 'timed-out')
+    );
+    stop = true;
+    assert.equal(waitedAgain, 'timed-out');
+    assert.equal(await bounded(flush().then(() => 'flushed')), 'flushed');
+    assert.equal(await bounded(raceTimeout(new Promise(() => {}), 30, 'late')), 'late');
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('flush is exactly one setImmediate round', async () => {
+  // Judged from a timers-phase callback, where the order
+  // is fixed: immediates scheduled there run in the same
+  // iteration's check phase, a setTimeout(0) in the next
+  // iteration's timers phase. The competing timeout is
+  // scheduled first, so a flush spelled setTimeout(0)
+  // would land behind it; an immediate scheduled before
+  // flush lands ahead of it, so a flush of no rounds (a
+  // bare microtask) would jump that queue; the second
+  // immediate is scheduled after flush, so a flush of two
+  // rounds would land behind that. One round lands
+  // between the two immediates.
+  const order = await new Promise((resolve) => {
+    const seen = [];
+    setTimeout(() => {
+      setTimeout(() => {
+        seen.push('timeout');
+        resolve(seen);
+      }, 0);
+      setImmediate(() => seen.push('before'));
+      flush().then(() => seen.push('flush'));
+      setImmediate(() => seen.push('immediate'));
+    }, 0);
+  });
+  assert.deepEqual(order, ['before', 'flush', 'immediate', 'timeout']);
+});
+
+test('raceTimeout clears its real timer under mocked timers, letting the process exit', () => {
+  // Clearing through the mocked spelling would leave the
+  // real timer armed: the race still answers at once, but
+  // the process stays alive for the timer's whole span.
+  // That residue is only observable from outside, so a
+  // child races an already-settled promise against a span
+  // far past the child run's ten-second bound and must
+  // then exit on its own (assertChildExits).
+  assertChildExits([
+    "const { mock } = require('node:test');",
+    "const { raceTimeout } = require('./test-helpers/common');",
+    "mock.timers.enable({ apis: ['setTimeout', 'setImmediate', 'Date'] });",
+    "raceTimeout(Promise.resolve('done'), 30_000, 'late')",
+    '  .then((value) => console.log(value));',
+  ].join('\n'), 'done');
+});
+
+test('assertChildExits refuses a wrong answer and a non-zero exit', () => {
+  // Each child breaks one assertion alone -- wrong stdout
+  // with a clean exit, right stdout with exit 3 -- so
+  // dropping either assertion lets one through silently.
+  assert.throws(() => assertChildExits("console.log('other')", 'expected'));
+  assert.throws(() => assertChildExits("console.log('expected'); process.exit(3)", 'expected'));
+});
+
+test('rejectsCode refuses a wrong code and a resolution', async () => {
+  await rejectsCode(async () => { throw { code: 403 }; }, 403);
+  await assert.rejects(rejectsCode(async () => { throw { code: 404 }; }, 403));
+  await assert.rejects(rejectsCode(async () => {}, 403));
+  const boom = async () => { throw { code: 403, message: 'no entry' }; };
+  await rejectsCodeMessage(boom, 403, 'no entry');
+  await assert.rejects(rejectsCodeMessage(boom, 403, 'other'));
+  await rejectsCodeMessageIncludes(boom, 403, 'entry');
+  await assert.rejects(rejectsCodeMessageIncludes(boom, 404, 'entry'));
+  await assert.rejects(rejectsCodeMessageIncludes(boom, 403, 'other'));
+});
+
+test('withEnv sets, deletes and restores, even on throw', async () => {
+  process.env.HELPERS_TEST_KEPT = 'before';
+  try {
+    await withEnv({ HELPERS_TEST_KEPT: undefined, HELPERS_TEST_NEW: 'inside' }, async () => {
+      assert.equal(process.env.HELPERS_TEST_KEPT, undefined);
+      assert.equal(process.env.HELPERS_TEST_NEW, 'inside');
+      throw new Error('inside broke');
+    }).catch((err) => assert.equal(err.message, 'inside broke'));
+    assert.equal(process.env.HELPERS_TEST_KEPT, 'before');
+    assert.equal(process.env.HELPERS_TEST_NEW, undefined);
+  } finally {
+    delete process.env.HELPERS_TEST_KEPT;
+  }
+});
+
+test('withDateOffset offsets, answers, and restores even on throw', async () => {
+  const before = Date.now();
+  const inside = await withDateOffset(3_600_000, async (setOffset) => {
+    const first = Date.now();
+    setOffset(7_200_000);
+    assert.ok(Date.now() >= first + 3_600_000, 'the setter moves the offset');
+    return Date.now();
+  });
+  assert.ok(inside >= before + 7_200_000, 'the offset applies inside');
+  assert.ok(Math.abs(Date.now() - before) < 60_000, 'the real clock is restored');
+  await assert.rejects(
+    withDateOffset(3_600_000, async () => { throw new Error('inside broke'); }),
+    /inside broke/
+  );
+  assert.ok(Math.abs(Date.now() - before) < 60_000, 'restored even on throw');
+});
+
+test('withFixedNow pins, moves by setNow, and restores even on throw', async () => {
+  const before = Date.now();
+  await withFixedNow(1_000_000, async (setNow) => {
+    assert.equal(Date.now(), 1_000_000);
+    setNow(1_001_000);
+    assert.equal(Date.now(), 1_001_000);
+  });
+  assert.ok(Math.abs(Date.now() - before) < 60_000, 'the real clock is restored');
+  await assert.rejects(
+    withFixedNow(1_000_000, async () => { throw new Error('inside broke'); }),
+    /inside broke/
+  );
+  assert.ok(Math.abs(Date.now() - before) < 60_000, 'restored even on throw');
+});
+
+test('testConfig loads under a hostile ambient environment and restores it', () => {
+  // An invalid PORT or CACHE_TTL_MS, and a lowercase-only
+  // https_proxy, each fail src/config at load; the harness
+  // load clears them, so a child carrying all three still
+  // loads, answering the same values as this process's
+  // testConfig, with its environment restored afterwards.
+  // Pinning the values themselves is config.test.js's job;
+  // the comparison here only shows the hostile environment
+  // moved none of them. The lowercase-only spelling
+  // cannot be stated where names fold case (Windows).
+  const envOverrides = { PORT: 'invalid', CACHE_TTL_MS: 'invalid' };
+  if (process.platform !== 'win32') {
+    envOverrides.https_proxy = 'http://lower.example:3128';
+    envOverrides.HTTPS_PROXY = undefined;
+  }
+  const script = [
+    "const { testConfig } = require('./test-helpers/common');",
+    'console.log(JSON.stringify({ testConfig, port: process.env.PORT,',
+    '  cacheTtlMs: process.env.CACHE_TTL_MS,',
+    '  httpsProxy: process.env.https_proxy ?? null }));',
+  ].join('\n');
+  const result = runSync(process.execPath, ['-e', script], {
+    cwd: path.join(__dirname, '..'),
+    envOverrides,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const loaded = JSON.parse(result.stdout);
+  assert.deepEqual(loaded.testConfig, testConfig);
+  assert.equal(loaded.port, 'invalid', 'ambient PORT restored after the load');
+  assert.equal(loaded.cacheTtlMs, 'invalid', 'ambient CACHE_TTL_MS restored');
+  assert.equal(loaded.httpsProxy, envOverrides.https_proxy ?? null);
+});
+
+test('runSync neither inherits the ambient environment nor runs unbounded', async () => {
+  // A mark in the parent environment must not reach the
+  // child (an inherited NODE_OPTIONS would silently move
+  // the behavior under test), and a child that would run
+  // for five seconds is cut at the stated bound instead.
+  await withEnv({ HELPERS_TEST_MARK: 'leaked' }, async () => {
+    const marked = runSync(process.execPath, [
+      '-e', "console.log(process.env.HELPERS_TEST_MARK ?? 'absent')",
+    ]);
+    assert.equal(marked.stdout.trim(), 'absent', marked.stderr);
+  });
+  const hung = runSync(process.execPath, ['-e', 'setTimeout(() => {}, 5_000)'], {
+    timeoutMs: 50,
+  });
+  assert.equal(hung.error?.code, 'ETIMEDOUT');
+});
+
+test('sessionStub get serves the current session after a refresh', async () => {
+  const session = sessionStub();
+  const first = await session.get();
+  assert.deepEqual(first, { visitorId: 'v1', generation: 1 });
+  const refreshed = await session.refresh(first);
+  assert.deepEqual(refreshed, { visitorId: 'v2', generation: 2 });
+  assert.deepEqual(await session.get(), refreshed, 'get must not keep serving v1');
+  assert.equal(await session.refresh(first), refreshed,
+    'refreshing an already-replaced session returns the replacement, minting nothing');
+  const stuck = sessionStub({ refreshVisitorId: () => null });
+  const before = await stuck.get();
+  assert.equal(await stuck.refresh(before), before);
+  assert.equal(await stuck.get(), before, 'a refresh that landed nowhere changes nothing');
+  // A bogus refresh id fails at the stub, not downstream.
+  const bogus = sessionStub({ refreshVisitorId: () => 'visitor-x' });
+  await assert.rejects(bogus.refresh(await bogus.get()), /test visitor id must be/);
+});
+
+test('okData refuses a typo client name instead of answering as VISIONOS', () => {
+  assert.throws(() => okData('VISONOS'), /unknown test client name/);
+  assert.doesNotThrow(() => okData('VISIONOS'));
+});
+
+test('sessionOf refuses a suffixed id', () => {
+  assert.throws(() => sessionOf('v1x'), /test visitor id must be/);
+});
+
+test('makeService defaults to no refusal cooldown', async () => {
+  // No refusalCooldownMs stated: a second all-refused round
+  // still runs its session-replacement retry loop, where a
+  // 60s default would suppress it inside the window.
+  const { refreshes, session } = countedSession();
+  const svc = makeService(async () => refused(), { session });
+  await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
+  const afterFirst = refreshes.foreground;
+  assert.ok(afterFirst > 0, 'the first round retried');
+  await rejectsCode(() => svc.getStreams('LMNOPQRSTUV'), 403);
+  assert.ok(refreshes.foreground > afterFirst, 'the second round retried too: no cooldown');
+});
+
+test('countedConnection counts live, resolves the first callback, destroys late sockets', async () => {
+  let callback;
+  const agent = {
+    createConnection: (options, cb) => {
+      assert.deepEqual(options, { host: 'www.youtube.com', port: 443 });
+      callback = cb;
+    },
+  };
+  const conn = countedConnection(agent);
+  assert.equal(conn.state.callbacks, 0);
+  const firstSocket = { destroy: () => assert.fail('first socket destroyed') };
+  callback(null, firstSocket);
+  assert.equal(conn.state.callbacks, 1);
+  assert.deepEqual(await conn.done, { e: null, s: firstSocket });
+  let lateDestroys = 0;
+  const late = new Error('late');
+  callback(late, { destroy: () => lateDestroys++ });
+  assert.equal(conn.state.callbacks, 2);
+  assert.equal(conn.state.e, late);
+  assert.equal(lateDestroys, 1);
+  assert.deepEqual(await conn.done, { e: null, s: firstSocket });
+});
+
+test('queuedProvider answers a sentinel past the end, not a failure', async () => {
+  const { provider, queue } = queuedProvider([]);
+  assert.equal((await provider.get()).visitorId, 'queue-exhausted');
+  assert.equal(queue.length, 0);
 });

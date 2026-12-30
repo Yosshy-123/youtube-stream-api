@@ -5,7 +5,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { withEnv, testConfig } = require('../test-helpers/common');
+const { withEnv } = require('../test-helpers/common');
 
 const configPath = require.resolve('../src/config');
 
@@ -44,20 +44,22 @@ test('an invalid CACHE_TTL_MS or PORT is a startup error', async () => {
   const invalidTtls = [
     'abc', '30m', '0', '-1', '0.5', '1.5', '+60000', '6e4', '1e999',
     ' 60000', '60000 ', 'NaN', 'Infinity', '0x10', '1_000',
+    // Digits only, but past the finite range: Number reads it
+    // as Infinity, which is not a positive finite TTL.
+    `1${'0'.repeat(400)}`,
   ];
-  for (const ttl of invalidTtls) {
-    await assert.rejects(
-      () => loadConfig({ CACHE_TTL_MS: ttl }),
-      /CACHE_TTL_MS/,
-      `CACHE_TTL_MS=${ttl} must fail at startup, not silently fall back`
-    );
-  }
-  for (const port of ['xyz', '0', '-1', '+8080', '65536', '1.5', '8080.0', '8.08e3', '8080x', ' 8080', '8080 ']) {
-    await assert.rejects(
-      () => loadConfig({ PORT: port }),
-      /PORT/,
-      `PORT=${port} must fail at startup, not silently fall back`
-    );
+  for (const [key, values, pattern] of [
+    ['CACHE_TTL_MS', invalidTtls, /CACHE_TTL_MS must be a positive integer/],
+    ['PORT', ['xyz', '0', '-1', '+8080', '65536', '1.5', '8080.0', '8.08e3', '8080x', ' 8080', '8080 '],
+      /PORT must be an integer between 1 and 65535/],
+  ]) {
+    for (const value of values) {
+      await assert.rejects(
+        () => loadConfig({ [key]: value }),
+        pattern,
+        `${key}=${value} must fail at startup, not silently fall back`
+      );
+    }
   }
 });
 
@@ -65,12 +67,18 @@ test('valid CACHE_TTL_MS / PORT are honored, with no TTL ceiling', async () => {
   const c = await loadConfig({ CACHE_TTL_MS: '60000', PORT: '18080' });
   assert.equal(c.cacheTtlMs, 60_000);
   assert.equal(c.port, 18080);
-  // Digits only; leading zeros are read as stated.
-  assert.equal((await loadConfig({ CACHE_TTL_MS: '060000' })).cacheTtlMs, 60_000);
-  assert.equal((await loadConfig({ PORT: '08080' })).port, 8080);
-  // There is no ceiling: retention is bounded by the stream
-  // URLs' stated lifetime in service.js, not by clamping here.
-  assert.equal((await loadConfig({ CACHE_TTL_MS: '999999999999' })).cacheTtlMs, 999_999_999_999);
+  // Digits only; leading zeros are read as stated. Both ends
+  // of the port range are valid as stated. There is no TTL
+  // ceiling: retention is bounded by the stream URLs' stated
+  // lifetime in service.js, not by clamping here.
+  for (const [env, field, expected] of [
+    [{ CACHE_TTL_MS: '1' }, 'cacheTtlMs', 1],
+    [{ CACHE_TTL_MS: '060000' }, 'cacheTtlMs', 60_000],
+    [{ PORT: '08080' }, 'port', 8080], [{ PORT: '1' }, 'port', 1],
+    [{ PORT: '65535' }, 'port', 65_535],
+    [{ CACHE_TTL_MS: '999999999999' }, 'cacheTtlMs', 999_999_999_999],
+    [{ PORT: '' }, 'port', 8080], [{ CACHE_TTL_MS: '' }, 'cacheTtlMs', 7_200_000],
+  ]) assert.equal((await loadConfig(env))[field], expected, JSON.stringify(env));
 });
 
 test('HTTPS_PROXY is read from the uppercase variable only', async () => {
@@ -106,59 +114,38 @@ test('HTTPS_PROXY is read from the uppercase variable only', async () => {
   );
 });
 
-test('production constants keep their relations', async () => {
+test('documented production constants are pinned exactly', async () => {
   // The values themselves are design choices stated in the
-  // documentation; what a casual edit must not break silently
-  // is the relations between them -- a zero or negative bound
-  // disabling a cache or a limit, budgets or windows swapped
-  // between caches, a retry schedule that does not back off.
+  // documentation; the exact pins below keep a casual edit
+  // from silently disabling a cache or a limit, or drifting
+  // from the stated values.
   const c = await loadConfig();
-  const positive = [
-    'maxHeaderSizeBytes', 'cacheTtlMs', 'cacheMaxEntries', 'cacheMaxCharge',
-    'bodyCacheMaxEntries', 'bodyCacheMaxCharge', 'failureCacheMaxEntries',
-    'failureCacheMaxCharge', 'upstreamTimeoutMs', 'upstreamConcurrency',
-    'maxInFlightDecodedBytes', 'failureCacheMs', 'longFailureCacheMs',
-    'sessionPoolSize', 'sessionMaxAgeMs', 'refusalCooldownMs',
-  ];
-  for (const name of positive) {
-    assert.ok(
-      Number.isFinite(c[name]) && c[name] > 0,
-      `${name} must be a positive finite bound, not a disabled one`
-    );
+  // The documented defaults are pinned: the configuration docs
+  // and the README's examples state 8080 and 7200000, so a
+  // changed default must change them in the same change.
+  assert.equal(c.port, 8080, 'default port');
+  assert.equal(c.cacheTtlMs, 7_200_000, 'default CACHE_TTL_MS');
+  // The other documented values are pinned exactly too
+  // (docs/api.md, docs/state-and-limits.md), on the same
+  // reasoning: a changed value must change the docs in the
+  // same change, not drift from them silently. Values the
+  // docs do not state are not pinned here.
+  const documented = {
+    upstreamConcurrency: 12, upstreamTimeoutMs: 3_000,
+    failureCacheMs: 15_000, longFailureCacheMs: 60_000,
+    refusalCooldownMs: 20_000, sessionMaxAgeMs: 6 * 3_600_000,
+    maxHeaderSizeBytes: 16_384, cacheMaxEntries: 1_000,
+    bodyCacheMaxEntries: 1_000, failureCacheMaxEntries: 1_000,
+    sessionPoolSize: 2,
+    cacheMaxCharge: 192 * 1_024 * 1_024,
+    bodyCacheMaxCharge: 64 * 1_024 * 1_024,
+    failureCacheMaxCharge: 8 * 1_024 * 1_024,
+    maxInFlightDecodedBytes: 32 * 1_024 * 1_024,
+  };
+  for (const [name, value] of Object.entries(documented)) {
+    assert.equal(c[name], value, name);
   }
-  assert.ok(c.port >= 1 && c.port <= 65_535, 'default port is a valid port');
+  assert.deepEqual(c.retryDelaysMs, [250, 750], 'retryDelaysMs');
   assert.equal(c.httpsProxy, null, 'no proxy by default');
-  assert.equal(typeof c.apiKey, 'string');
-  assert.ok(c.apiKey.length > 0, 'the public client key is present');
-  // Counted-size budgets are ordered by what each cache
-  // retains: failure records smallest, then bodies, then
-  // fetch results; the in-flight decoded-byte budget sits
-  // between the failure and body budgets.
-  assert.ok(c.failureCacheMaxCharge < c.maxInFlightDecodedBytes);
-  assert.ok(c.maxInFlightDecodedBytes < c.bodyCacheMaxCharge);
-  assert.ok(c.bodyCacheMaxCharge < c.cacheMaxCharge);
-  // Windows: the long failure window outlasts the usual one,
-  // the cooldown outlasts a failure window, and a session
-  // outlasts the fetch-result cache it can mint results for.
-  assert.ok(c.failureCacheMs < c.longFailureCacheMs);
-  assert.ok(c.failureCacheMs < c.refusalCooldownMs);
-  assert.ok(c.longFailureCacheMs < c.cacheTtlMs);
-  assert.ok(c.cacheTtlMs < c.sessionMaxAgeMs);
-  // Parallel main routes need at least two concurrency slots
-  // and a pool that can rotate.
-  assert.ok(c.upstreamConcurrency >= 2);
-  assert.ok(c.sessionPoolSize >= 2);
-  // Retries back off, each delay positive and shorter than a
-  // single upstream fetch's deadline.
-  assert.ok(Array.isArray(c.retryDelaysMs) && c.retryDelaysMs.length > 0);
-  for (let i = 0; i < c.retryDelaysMs.length; i++) {
-    assert.ok(c.retryDelaysMs[i] > 0 && c.retryDelaysMs[i] < c.upstreamTimeoutMs);
-    if (i > 0) assert.ok(c.retryDelaysMs[i] > c.retryDelaysMs[i - 1]);
-  }
-  // testConfig states fixed copies of these wiring values so
-  // the harness need not read the environment; the copies must
-  // not drift from the production values they copy.
-  for (const [name, value] of Object.entries(testConfig)) {
-    assert.equal(value, c[name], `testConfig.${name} copies the production value`);
-  }
+  assert.equal(c.apiKey, 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', 'the public client key, exact');
 });

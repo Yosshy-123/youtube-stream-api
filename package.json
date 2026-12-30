@@ -14,15 +14,6 @@
   "bugs": {
     "url": "https://github.com/Yosshy-123/youtube-stream-api/issues"
   },
-  "keywords": [
-    "youtube",
-    "stream",
-    "api",
-    "innertube",
-    "googlevideo",
-    "video",
-    "audio"
-  ],
   "engines": {
     "node": ">=22"
   },

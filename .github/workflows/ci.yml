@@ -38,9 +38,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     # package.json engines (>=22) is the floor, not the tested
-    # set: the matrix exercises the current 22/24/26 lines, and
+    # set: the matrix exercises the 22/24/26 lines, and
     # the version and release jobs below run 22, the floor.
-    # What that gap means for users is stated in the docs.
     strategy:
       fail-fast: false
       matrix:
@@ -49,14 +48,6 @@ jobs:
             node: 22
           - os: ubuntu-latest
             node: 24
-          # The newest Node leg also runs with the coverage
-          # flags, so the coverage gate rides the matrix
-          # instead of a separate job. The thresholds in the
-          # coverage step below are also stated in
-          # package.json's coverage script and in the
-          # development docs (both languages); the
-          # repository-config test pins every statement
-          # equal, so they change together or not at all.
           - os: ubuntu-latest
             node: 26
             coverage: true
@@ -79,14 +70,8 @@ jobs:
       # scripts: a pull request must not be able to redefine
       # what "check" or "test" means and pass its own gate.
       - run: node scripts/check-syntax.js
-      - if: matrix.coverage
-        run: node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=90
-      - if: "!matrix.coverage"
-        run: node --test --test-timeout=60000
+      - run: node --test --test-timeout=60000 ${{ matrix.coverage && '--experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=90' || '' }}
 
-  # One stable check name standing for the whole matrix, so
-  # branch protection can require all of it without
-  # enumerating matrix job names.
   gate:
     name: all tests
     needs: [test]
@@ -141,6 +126,8 @@ jobs:
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           export GIT_CONFIG_COUNT="1"
+          export GIT_CONFIG_NOSYSTEM="1"
+          export GIT_CONFIG_GLOBAL="/dev/null"
           git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF"
           git show FETCH_HEAD:package.json > "$RUNNER_TEMP/base-package.json"
           # Judge with the base branch's copy of the checker: a
@@ -160,26 +147,26 @@ jobs:
           # moving a source file under .github/ does not count
           # as a workflow-only change. Paging follows the same
           # policy as the release listing: every page, at the
-          # largest page size. The API returns at most 3000
-          # files however they are paged, and renames make the
-          # line count run ahead of the file count, so 3000
-          # lines is a conservative threshold: at or past it
-          # the list may be truncated (or merely
-          # rename-inflated), and a sentinel closes the
-          # exemption instead of trusting a tail that may not
-          # be there. The list is line-based, so a path
+          # largest page size. This step only fetches: whether
+          # the list is complete enough to exempt is the
+          # checker's judgment, in the base branch's copy
+          # extracted above. The list is line-based, so a path
           # containing a newline splits across lines; the split
           # cannot forge the exemption, because every resulting
           # line would have to sit under .github/ while the
           # path itself does not.
+          # This fetch stays in the workflow shell: it is the
+          # bootstrap that obtains the base branch and its
+          # checker with the token confined to this step, so
+          # there is no base-branch script to move it into
+          # before it has run, and a head-branch script would
+          # let a pull request forge the checker's inputs by
+          # editing that one file.
           : > "$RUNNER_TEMP/changed-files.txt"
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
               --paginate --jq '.[] | .filename, (.previous_filename // empty)' \
               > "$RUNNER_TEMP/changed-files.txt"
-            if [ "$(wc -l < "$RUNNER_TEMP/changed-files.txt")" -ge 3000 ]; then
-              echo "changed-file-list-truncated" >> "$RUNNER_TEMP/changed-files.txt"
-            fi
           fi
       - name: Compare package.json version with the base branch
         env:
@@ -189,25 +176,19 @@ jobs:
             "$RUNNER_TEMP/base-package.json" package.json \
             "$AUTHOR" "$RUNNER_TEMP/changed-files.txt"
 
-  # Releases are cut from this workflow, after the full matrix
-  # passes on main, so a platform-specific
-  # failure stops the release instead of shipping past it. A
-  # manual dispatch on main is the recovery path after fixing a
-  # wedge (draft release, stray tag), and the weekly schedule
-  # runs the same job so a wedge nobody noticed — or a run that
-  # was superseded, skipped, or failed after merging — is
-  # recovered without waiting for the next push; the script
-  # scans the whole version history, so any of these runs
-  # creates whatever releases are missing.
-  #
   # This job deliberately does not wait for CodeQL: that is a
-  # separate workflow, and the merge itself is already gated
-  # by the pull request's required checks (CodeQL included),
-  # so code reaching main has passed it. Waiting here would
-  # only couple release recovery (dispatch/schedule) to a
-  # workflow whose verdict cannot change what merged.
+  # separate workflow, and in a normal pull-request merge
+  # the merge itself is already gated by the pull request's
+  # required checks (CodeQL included), so code reaching
+  # main that way has passed it. The recovery paths that
+  # bypass that gate -- an administrator bypass, a direct
+  # push, or temporarily relaxed branch protection -- can
+  # therefore land code CodeQL has not passed, and this job
+  # can release it all the same; that is the cost of not
+  # waiting. Waiting here would only couple release
+  # recovery (dispatch/schedule) to a workflow whose
+  # verdict cannot change what merged.
   release:
-    name: release
     needs: [test]
     if: >-
       github.ref == 'refs/heads/main' &&
@@ -223,10 +204,11 @@ jobs:
     # group, so a newer queued release job replaces the
     # pending one; that loses nothing, because the job that
     # does start re-scans the whole history and simply sees
-    # whatever the earlier one created as existing.
+    # whatever the earlier one created as existing. Queueing
+    # every pending job (queue: max) would only repeat that
+    # rescan, so the single pending slot is deliberate.
     concurrency:
       group: ${{ github.workflow }}-release-${{ github.ref }}
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

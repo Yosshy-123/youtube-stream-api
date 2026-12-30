@@ -9,10 +9,13 @@
 //                               track source (IOS can take that
 //                               role; service.js decides).
 //   android_vr    ANDROID_VR    adaptive main route, merged with
-//                               VISIONOS; the surround-audio
-//                               source. No other client replaces
-//                               this role, so its failure alone
-//                               is not compensated by IOS.
+//                               VISIONOS; in current upstream
+//                               responses the surround-audio
+//                               source, which no other client
+//                               replaces: IOS never takes over
+//                               its role, and single-group
+//                               completion does not restore
+//                               the surround audio either.
 //   ios           IOS           replacement for VISIONOS's role,
 //                               and complement when the merged
 //                               adaptive set misses a group.
@@ -20,10 +23,12 @@
 //                               conditions for both are
 //                               service.js's rules, stated there.
 //
-// Definitions below follow that role order. Merging/surfacing
-// in service.js uses visionos, ios, android_vr, ios_producer:
-// IOS inherits VISIONOS's slot when it replaces it, so a shared
-// format from the track source wins over ANDROID_VR's copy.
+// Definitions below follow that role order. The merging
+// order (visionos, ios, android_vr, ios_producer) is
+// service.js's ROUTE_PRIORITY_ORDER and its DRC exception
+// is streams.js's rule, both stated there; the
+// track source above is the completeness term -- which
+// route answered whole -- not the merging winner.
 //
 // Only clients returning adaptive format URLs directly are used;
 // clients whose formats need signature deciphering are not.
@@ -35,7 +40,7 @@
 // another, so a version bump alone does not update the rest.
 
 // Locale is shared by every client. hl=en is load-bearing
-// beyond the request itself: service.js's restriction
+// beyond the request itself: route.js's restriction
 // classification matches the English reason wording this
 // locale elicits. Definitions are frozen: a stray mutation
 // would silently change every later request.
@@ -44,7 +49,6 @@ const defineClient = (clientIdHeader, context) =>
     clientIdHeader,
     context: Object.freeze({ ...context, hl: 'en', gl: 'US' }),
   });
-// IOS and IOS_PRODUCER share device and OS.
 const iosClient = (clientIdHeader, clientName, clientVersion, userAgent) =>
   defineClient(clientIdHeader, {
     clientName,

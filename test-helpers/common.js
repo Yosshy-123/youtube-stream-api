@@ -3,39 +3,82 @@
 // purpose: node --test executes every .js file under test/, so a
 // helper placed there would run as an (empty) test file itself.
 
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
-// The one child-environment key list, shared with the release
-// script's subprocesses (scripts/create-releases.js).
-const { CHILD_ENV_KEYS } = require('../scripts/create-releases');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { Readable } = require('node:stream');
+// Child processes get an explicitly listed environment, not
+// the whole inherited one: the one builder, shared with the
+// release script's subprocesses (scripts/create-releases.js),
+// copies only what a child needs to start (plus the locale
+// git/gh messages are read in) and applies the overrides each
+// spawn states. Nothing else (proxy variables, NODE_OPTIONS,
+// ...) can leak in and move the behavior under test.
+const { childEnv } = require('../scripts/create-releases');
 
-// The harness's own timers are the real ones, captured before
-// any test mocks setTimeout: a poll or sleep below must still
-// run while the code under test sees mocked timers.
+// The harness's own timers and clock are the real ones, captured
+// before any test mocks them: a waitFor deadline, realSleep or
+// flush below must still run while the code under test sees
+// mocked timers or a mocked Date.now.
 const realSetTimeout = setTimeout;
 const realClearTimeout = clearTimeout;
-const sleep = (ms) => new Promise((r) => realSetTimeout(r, ms));
+const realSetImmediate = setImmediate;
+const realDateNow = Date.now;
+const realSleep = (ms) => new Promise((r) => realSetTimeout(r, ms));
 
-// Fixed copies of the production wiring values the harness
-// needs, stated once here. Tests and helpers take these
-// instead of requiring src/config, whose environment reading
-// (PORT, CACHE_TTL_MS, HTTPS_PROXY) would otherwise let the
-// ambient environment move or fail a test that only needs a
-// bound; the tests that judge config itself state the
-// environment explicitly (config.test.js, server-boot.test.js).
-const testConfig = {
-  maxHeaderSizeBytes: 16_384,
-  cacheMaxEntries: 1_000,
-  cacheMaxCharge: 192 * 1_024 * 1_024,
-  bodyCacheMaxEntries: 1_000,
-  bodyCacheMaxCharge: 64 * 1_024 * 1_024,
-  failureCacheMaxEntries: 1_000,
-  failureCacheMaxCharge: 8 * 1_024 * 1_024,
-  upstreamConcurrency: 12,
-  maxInFlightDecodedBytes: 32 * 1_024 * 1_024,
-  failureCacheMs: 15_000,
-  longFailureCacheMs: 60_000,
-  sessionPoolSize: 2,
+// One setImmediate round: continuations already queued
+// when it is called land before it resolves, and nothing
+// scheduled for a later round is waited for. On the
+// captured real setImmediate, so a test that mocks it
+// cannot stall the flush it waits on.
+const flush = () => new Promise((r) => realSetImmediate(r));
+
+// Apply [key, value] entries to process.env, deleting a
+// key whose value is undefined.
+const applyEnv = (entries) => {
+  for (const [key, value] of entries) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
 };
+
+// The production wiring values the harness needs, taken
+// from src/config itself so no copy can drift. Config
+// reads its environment at load, so it is loaded here
+// with those variables cleared -- the ambient environment
+// can neither move nor fail a test that only needs a
+// bound -- and the saved environment and any prior
+// module-cache entry are restored afterwards. Lowercase
+// https_proxy goes first: where names fold case
+// (Windows) it is HTTPS_PROXY itself.
+const testConfig = (() => {
+  const configPath = require.resolve('../src/config');
+  const savedEnv = ['https_proxy', 'HTTPS_PROXY', 'PORT', 'CACHE_TTL_MS']
+    .map((key) => [key, process.env[key]]);
+  for (const [key] of savedEnv) delete process.env[key];
+  const cachedModule = require.cache[configPath];
+  delete require.cache[configPath];
+  try {
+    const config = require(configPath);
+    return Object.fromEntries(
+      [
+        'maxHeaderSizeBytes', 'cacheMaxEntries', 'cacheMaxCharge',
+        'bodyCacheMaxEntries', 'bodyCacheMaxCharge', 'failureCacheMaxEntries',
+        'failureCacheMaxCharge', 'upstreamConcurrency', 'maxInFlightDecodedBytes',
+        'failureCacheMs', 'longFailureCacheMs', 'sessionPoolSize',
+        'upstreamTimeoutMs', 'refusalCooldownMs', 'sessionMaxAgeMs',
+        'retryDelaysMs',
+      ].map((key) => [key, config[key]])
+    );
+  } finally {
+    delete require.cache[configPath];
+    if (cachedModule) require.cache[configPath] = cachedModule;
+    applyEnv(savedEnv);
+  }
+})();
 
 // Poll until the condition holds, instead of sleeping a fixed
 // span and hoping it was long enough. The condition may be
@@ -44,29 +87,47 @@ const testConfig = {
 // rejects fails the wait at once with that error -- it is not
 // retried -- so a polling condition must answer false, not
 // throw, for the not-yet state it waits through. The deadline
-// is judged between polls, after a false answer; a condition
-// that itself hangs is bounded only by the per-test timeout.
+// runs on the captured real clock, while the condition reads
+// whatever Date.now the test installed. It is judged between
+// polls, after a false answer; a condition that itself hangs
+// is bounded only by the per-test timeout.
 // The deadline defaults to ten seconds; a wait whose own
 // mechanism runs near that bound (a CONNECT deadline, say)
 // states a longer one, inside the per-test timeout, so load
 // alone cannot fail it first. `what` names the awaited state
 // for the timeout message.
 const waitFor = async (cond, what, timeoutMs = 10_000) => {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = realDateNow() + timeoutMs;
   while (!(await cond())) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await sleep(5);
+    if (realDateNow() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await realSleep(5);
   }
 };
 
-// Run fn with Date.now offset by the given span (a number, or
-// a function returning the current offset), restoring the real
-// clock afterwards even when fn throws.
+// Run fn with Date.now offset by the given span, restoring
+// the real clock afterwards even when fn throws. fn may
+// move the offset between phases through the setter it is
+// handed; real time still passes inside the run.
 const withDateOffset = async (offset, fn) => {
   const realNow = Date.now;
-  Date.now = () => realNow() + (typeof offset === 'function' ? offset() : offset);
+  Date.now = () => realNow() + offset;
   try {
-    return await fn();
+    return await fn((value) => { offset = value; });
+  } finally {
+    Date.now = realNow;
+  }
+};
+
+// Run fn on a clock the test sets outright (setNow), for
+// shapes a date offset cannot pin: two stamps in one
+// millisecond, an interval elapsed exactly. The real
+// clock is restored afterwards even when fn throws.
+const withFixedNow = async (start, fn) => {
+  const realNow = Date.now;
+  let now = start;
+  Date.now = () => now;
+  try {
+    return await fn((value) => { now = value; });
   } finally {
     Date.now = realNow;
   }
@@ -81,11 +142,16 @@ const raceTimeout = (promise, ms, timeoutValue) => {
   let timer;
   return Promise.race([
     promise,
-    new Promise((resolve) => {
-      timer = realSetTimeout(
-        () => resolve(typeof timeoutValue === 'function' ? timeoutValue() : timeoutValue),
-        ms
-      );
+    new Promise((resolve, reject) => {
+      timer = realSetTimeout(() => {
+        // A throwing fallback rejects the race; letting it
+        // escape the timer would hang the wait forever.
+        try {
+          resolve(typeof timeoutValue === 'function' ? timeoutValue() : timeoutValue);
+        } catch (err) {
+          reject(err);
+        }
+      }, ms);
     }),
   ]).finally(() => realClearTimeout(timer));
 };
@@ -95,45 +161,27 @@ const raceTimeout = (promise, ms, timeoutValue) => {
 // even when fn throws.
 const withEnv = async (overrides, fn) => {
   const saved = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
+  applyEnv(Object.entries(overrides));
   try {
     return await fn();
   } finally {
-    for (const [key, value] of saved) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    applyEnv(saved);
   }
 };
 
-// Child processes get an explicitly listed environment, not the
-// whole inherited one: only what a child needs to start (plus
-// the locale git/gh messages are read in), and the overrides
-// each spawn states. Nothing else (proxy variables,
-// NODE_OPTIONS, ...) can leak in and move the behavior under test.
-const childEnv = (overrides) => {
-  const env = {};
-  for (const key of CHILD_ENV_KEYS) {
-    if (process.env[key] !== undefined) env[key] = process.env[key];
-  }
-  return { ...env, ...overrides };
-};
-
-// One HTTP request to a spawned server, bounded: a server that
-// never answers fails the request at the timeout instead of
-// hanging the test until the runner's own timeout.
-const request = (port, method, urlPath) =>
+// One HTTP request to a spawned server. The bound is a
+// socket-inactivity timeout, not a total deadline: a
+// server that keeps sending without finishing is not cut
+// by it, while one that goes silent fails the request at
+// the timeout instead of hanging the test until the
+// runner's own timeout.
+const request = (port, method, urlPath, agent) =>
+  // Resolving and rejecting are idempotent, so whichever
+  // of the end, response-error and request-error paths
+  // lands first settles the request and the rest change
+  // nothing.
   new Promise((resolve, reject) => {
-    let settled = false;
-    const settle = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      fn(value);
-    };
-    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, agent }, (res) => {
       // Decode as a stream, not chunk by chunk: a multi-byte
       // character split across chunks would garble if each
       // chunk were stringified on its own.
@@ -141,35 +189,32 @@ const request = (port, method, urlPath) =>
       let body = '';
       res.on('data', (c) => (body += c));
       res.on('end', () =>
-        settle(resolve, { status: res.statusCode, headers: res.headers, body })
+        resolve({ status: res.statusCode, headers: res.headers, body })
       );
       // A response cut mid-body rejects like a request error,
       // instead of hanging until the timeout below.
-      res.on('error', (e) => settle(reject, e));
+      res.on('error', reject);
     });
     req.setTimeout(10_000, () => {
       req.destroy(new Error(`request ${method} ${urlPath} timed out`));
     });
-    req.on('error', (e) => settle(reject, e));
+    req.on('error', reject);
     req.end();
   });
 
 // Listen on an ephemeral loopback port, the stub-server
-// spelling every test here uses. A listen failure rejects
-// instead of escaping as an unlistened error event.
+// spelling the tests use (server.test's port blocker
+// binds every interface directly, as server.js does). A
+// listen failure rejects instead of escaping as an
+// unlistened error event.
 const listen = (server) =>
   new Promise((resolve, reject) => {
     const onError = (err) => reject(err);
     server.once('error', onError);
-    try {
-      server.listen(0, '127.0.0.1', () => {
-        server.removeListener('error', onError);
-        resolve();
-      });
-    } catch (err) {
+    server.listen(0, '127.0.0.1', () => {
       server.removeListener('error', onError);
-      reject(err);
-    }
+      resolve();
+    });
   });
 
 // No fixed ports: each boot asks the OS for a currently-free
@@ -180,8 +225,9 @@ const listen = (server) =>
 // then cannot take (macOS and Windows judge the two binds
 // differently).
 // It is still not a reservation: the probe socket closes
-// before the child listens, so another process could claim
-// the port in between; spawnServer retries that one failure.
+// before the listener binds, so another process could claim
+// the port in between; spawnServer and the in-process boot
+// test retry that one failure on a fresh port.
 const freePort = () =>
   new Promise((resolve, reject) => {
     const probe = http.createServer();
@@ -192,15 +238,142 @@ const freePort = () =>
     });
   });
 
+// One synchronous child run, bounded and with a listed
+// environment: env is childEnv(envOverrides) -- the listed
+// keys plus the stated overrides, never the inherited
+// environment whole -- so a hung or environment-sensitive
+// run fails as itself. The bound defaults to ten seconds;
+// a run whose own work needs longer states it.
+const runSync = (command, args, { cwd, envOverrides, timeoutMs = 10_000 } = {}) =>
+  spawnSync(command, args, {
+    cwd,
+    encoding: 'utf8',
+    env: childEnv(envOverrides),
+    timeout: timeoutMs,
+  });
+
+// The code-only rejection judgment, stated once: the
+// operation (thunk or promise, as the caller states it)
+// rejects with exactly this error code.
+const rejectsCode = (fn, code, message) =>
+  assert.rejects(fn, { code }, message);
+
+// The same judgment with the exact message, and with a
+// message fragment, stated once each.
+const rejectsCodeMessage = (fn, code, expected, message) =>
+  assert.rejects(fn, { code, message: expected }, message);
+const rejectsCodeMessageIncludes = (fn, code, fragment, message) =>
+  assert.rejects(fn,
+    (e) => e.code === code && e.message.includes(fragment), message);
+
+// Run a child script (from the repository root, so its relative
+// requires resolve as written) that must exit on its own,
+// answering the stated stdout once trimmed: a leaked timer keeps it
+// alive past runSync's bound, which kills it, so the status
+// assertion reports the leak (at the cost of the full bound).
+// The script states no process.exit -- that would mask it.
+const assertChildExits = (script, expectedStdout) => {
+  const result = runSync(process.execPath, ['-e', script], {
+    cwd: path.join(__dirname, '..'),
+  });
+  assert.equal(result.status, 0,
+    `child did not exit on its own (status ${result.status}, signal ${result.signal}): ${result.stderr}`);
+  assert.equal(result.stdout.trim(), expectedStdout);
+};
+
+// A fresh temporary directory, removed with the test.
+const tempDir = (t, prefix) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+// Track a stub server's sockets and tear both down with
+// the test: every connection is held (its errors swallowed,
+// as a stub socket's are) until it closes, and teardown
+// destroys whatever is still open before closing the
+// server, so a held-open stub cannot hang the test file.
+// A CONNECT socket arrives through 'connection' like any
+// other, so a proxy stub needs no tracking of its own.
+const trackSockets = (t, server) => {
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+  });
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    server.close();
+  });
+};
+
+// Hang until abort, rejecting with a foreign AbortError
+// spelling -- not src's abortError, so a rename there
+// cannot silently rename what these tests feed in. An
+// already-aborted signal rejects at once, as a real fetch
+// would, instead of hanging on a listener that never fires.
+const hangOnAbort = (signal) =>
+  new Promise((_, reject) => {
+    const onAbort = () =>
+      reject(Object.assign(new Error('client disconnected'), { name: 'AbortError' }));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+// Count the live timers under a mocked clock: wrapping the
+// mocked setTimeout/clearTimeout tracks each handle from
+// arming to firing or clearing, so a test can judge a
+// timer's ref/unref contract on the real handle.
+// restore() unwraps.
+const trackLiveTimers = () => {
+  const liveTimers = new Set();
+  const mockedSetTimeout = global.setTimeout;
+  const mockedClearTimeout = global.clearTimeout;
+  global.setTimeout = (callback, ms, ...args) => {
+    const handle = mockedSetTimeout(
+      (...firedArgs) => { liveTimers.delete(handle); callback(...firedArgs); },
+      ms, ...args
+    );
+    liveTimers.add(handle);
+    return handle;
+  };
+  global.clearTimeout = (handle) => { liveTimers.delete(handle); mockedClearTimeout(handle); };
+  const restore = () => { global.setTimeout = mockedSetTimeout; global.clearTimeout = mockedClearTimeout; };
+  return { liveTimers, restore };
+};
+
+// A stubbed HTTP response: a null body is held open until
+// the test pushes or ends it.
+const stubHttpRes = (statusCode, body, headers = {}) => {
+  const res = body === null ? new Readable({ read() {} })
+    : Readable.from([Buffer.isBuffer(body) ? body : Buffer.from(body)]);
+  res.statusCode = statusCode;
+  res.headers = headers;
+  return res;
+};
+
 module.exports = {
   testConfig,
-  sleep,
+  realSleep,
+  flush,
   waitFor,
   withDateOffset,
+  withFixedNow,
   withEnv,
+  applyEnv,
   raceTimeout,
-  childEnv,
+  runSync,
+  assertChildExits,
+  rejectsCode,
+  rejectsCodeMessage,
+  rejectsCodeMessageIncludes,
+  tempDir,
+  trackSockets,
   request,
   listen,
   freePort,
+  hangOnAbort,
+  trackLiveTimers,
+  stubHttpRes,
 };

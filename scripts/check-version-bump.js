@@ -1,32 +1,44 @@
 'use strict';
 // Verify a pull request raises package.json's version.
-// Usage: node scripts/check-version-bump.js <base> <head>
-//        [author] [changed-files]  (paths, one per line)
-//
 // Plain semver only: build metadata does not raise precedence
 // yet would name a distinct tag.
 //
 // This file is the shared home of sanitizeForLog/semver: the
 // version job extracts and runs it alone, so it must require
-// only Node builtins. Other scripts import from here so they
-// cannot drift from the copy judging pull requests.
+// only Node builtins. Other scripts import from here, so a
+// tree carries one copy of each helper.
 //
 // Dependabot is exempt from raising (its changes here are
 // .github/ pins; a raise would mint a release of unchanged
-// code), only for a non-empty changed list entirely under
-// .github/. Even exempt, the version must be valid and not
-// lowered.
+// code), only for a non-empty, complete changed list
+// entirely under .github/. The changed-files API returns
+// at most 3000 files however they are paged, and renames
+// list both paths, so a list of 3000 or more lines may be
+// truncated (or merely rename-inflated) and is never
+// complete enough to exempt. That judgment lives here,
+// in the copy extracted from the base branch, not in the
+// workflow shell that fetches the list. Even exempt, the
+// version must be valid and not lowered.
 const fs = require('node:fs');
 
-// Escape every C0 control character (and DEL) in unverified
-// log strings, so an embedded newline cannot start a
-// workflow-command line and no other control can move the
-// cursor or recolor the log. Printable text passes through:
-// a string itself beginning with "::" is not neutralized.
+// Escape C0/C1 controls (and DEL), the Unicode
+// line/paragraph separators, the combining grapheme
+// joiner, and every Unicode format character (category
+// Cf) in unverified log strings, so embedded text cannot
+// start a new log line, move the cursor, recolor the log,
+// or reorder what a reader sees (log spoofing). Printable
+// text passes through unchanged, including a leading
+// "::": callers must not place unverified text at the
+// start of a line.
 function sanitizeForLog(text) {
   return text.replace(
-    /[\u0000-\u001f\u007f]/g,
-    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+    /[\u0000-\u001f\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/gu,
+    (ch) => {
+      const cp = ch.codePointAt(0);
+      return cp > 0xffff
+        ? `\\u{${cp.toString(16)}}`
+        : `\\u${cp.toString(16).padStart(4, '0')}`;
+    }
   );
 }
 
@@ -37,26 +49,19 @@ function parseSemver(text) {
   if (typeof text !== 'string') return null;
   const match = SEMVER_RE.exec(text);
   if (!match) return null;
-  // Core components stay as text: a component past the safe
-  // integer range would round as a Number and compare equal
-  // to a different version. compareSemver orders the text.
-  return {
-    core: [match[1], match[2], match[3]],
-    prerelease: match[4] ? match[4].split('.') : null,
-  };
+  // A numeric component past the safe integer range would
+  // round as a Number and compare equal to a different
+  // version, so it is not a valid version here at all.
+  const core = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const prerelease = match[4] ? match[4].split('.') : null;
+  const numeric = [...core, ...(prerelease ?? []).filter((id) => /^\d+$/.test(id)).map(Number)];
+  if (numeric.some((value) => value > Number.MAX_SAFE_INTEGER)) return null;
+  return { core, prerelease };
 }
 
-// Numeric text with no leading zeros (the grammar above
-// admits none, in the core or in a numeric prerelease
-// identifier) orders by length, then lexicographically —
-// exact at any magnitude, where Number would round.
-const compareNumericText = (x, y) =>
-  x.length !== y.length ? (x.length < y.length ? -1 : 1) : x < y ? -1 : 1;
-
-// Semver precedence, including prerelease identifier rules.
 function compareSemver(a, b) {
   for (let i = 0; i < 3; i++) {
-    if (a.core[i] !== b.core[i]) return compareNumericText(a.core[i], b.core[i]);
+    if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1;
   }
   if (a.prerelease === null && b.prerelease === null) return 0;
   if (a.prerelease === null) return 1;
@@ -70,7 +75,7 @@ function compareSemver(a, b) {
     if (x === y) continue;
     const xNumeric = /^\d+$/.test(x);
     const yNumeric = /^\d+$/.test(y);
-    if (xNumeric && yNumeric) return compareNumericText(x, y);
+    if (xNumeric && yNumeric) return Number(x) < Number(y) ? -1 : 1;
     if (xNumeric) return -1;
     if (yNumeric) return 1;
     return x < y ? -1 : 1;
@@ -81,59 +86,72 @@ function compareSemver(a, b) {
 function checkVersionBump(baseVersion, headVersion, author, changedFiles) {
   const base = parseSemver(baseVersion);
   const head = parseSemver(headVersion);
-  if (!base) return { ok: false, message: `base version is not valid semver: ${baseVersion}` };
-  if (!head) return { ok: false, message: `head version is not valid semver: ${headVersion}` };
+  // The values themselves are not echoed: an invalid (or
+  // valid but arbitrarily long prerelease) version string
+  // from a pull request would otherwise land in the CI log
+  // unbounded. The value is in package.json itself.
+  if (!base) return { ok: false, message: 'base version is not valid semver.' };
+  if (!head) return { ok: false, message: 'head version is not valid semver.' };
+  // Every path must sit under .github/ as spelled. A
+  // carriage return (a CRLF changed-file list) is not part
+  // of any path GitHub reports, so it closes the exemption
+  // instead of riding the prefix.
   const dependabotExempt =
     author === 'dependabot[bot]' &&
-    changedFiles &&
-    changedFiles.length > 0 &&
-    changedFiles.every((file) => file.startsWith('.github/'));
-  if (dependabotExempt) {
-    // Exempt from raising, not from sanity.
-    if (compareSemver(head, base) < 0) {
-      return {
-        ok: false,
-        message: `package.json version must not be lowered below the base branch (${baseVersion}); this pull request has ${headVersion}.`,
-      };
-    }
-    return { ok: true, message: 'Dependabot pull request: version bump not required.' };
-  }
-  if (compareSemver(head, base) <= 0) {
+    changedFiles?.length > 0 &&
+    changedFiles.length < 3000 &&
+    changedFiles.every(
+      (file) => file.startsWith('.github/') && !file.includes('\r')
+    );
+  const comparison = compareSemver(head, base);
+  if (comparison < 0 || (!dependabotExempt && comparison === 0)) {
     return {
       ok: false,
-      message: `package.json version must be raised above the base branch (${baseVersion}); this pull request has ${headVersion}.`,
+      message: `package.json version must ${dependabotExempt ? 'not be lowered below' : 'be raised above'} the base branch version.`,
     };
   }
-  return { ok: true, message: `version raised: ${baseVersion} -> ${headVersion}` };
+  if (dependabotExempt && comparison === 0) {
+    return { ok: true, message: 'Dependabot pull request: version bump not required.' };
+  }
+  return { ok: true, message: 'version raised.' };
 }
 
 if (require.main === module) {
   const args = process.argv.slice(2);
   if (args.length < 2 || args.length > 4) {
     console.error(
-      'usage: node scripts/check-version-bump.js <base> <head> [author] [changed-files]'
+      'usage: node scripts/check-version-bump.js <base-package.json> <head-package.json> [author] [changed-files-file]'
     );
     process.exit(1);
   }
   const [baseFile, headFile, author, changedFilesFile] = args;
   try {
-    const readVersion = (file) => JSON.parse(fs.readFileSync(file, 'utf8')).version;
+    const readVersion = (file) => {
+      try {
+        return JSON.parse(fs.readFileSync(file, 'utf8')).version;
+      } catch (err) {
+        throw new Error(`cannot read version from ${file}: ${err.message}`);
+      }
+    };
     // Absent argument closes the exemption; empty string fails
     // closed on read.
-    const changedFiles =
-      changedFilesFile !== undefined
-        ? fs.readFileSync(changedFilesFile, 'utf8').split('\n').filter(Boolean)
-        : undefined;
+    let changedFiles;
+    if (changedFilesFile !== undefined) {
+      try {
+        changedFiles = fs.readFileSync(changedFilesFile, 'utf8').split('\n').filter(Boolean);
+      } catch (err) {
+        throw new Error(`cannot read changed files from ${changedFilesFile}: ${err.message}`);
+      }
+    }
     const result = checkVersionBump(
       readVersion(baseFile),
       readVersion(headFile),
       author,
       changedFiles
     );
-    console.log(sanitizeForLog(result.message));
+    (result.ok ? console.log : console.error)(sanitizeForLog(result.message));
     process.exit(result.ok ? 0 : 1);
   } catch (err) {
-    // Fail readable, never a stack trace, never a pass.
     console.error(sanitizeForLog(`version check failed: ${err.message}`));
     process.exit(1);
   }
