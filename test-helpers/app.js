@@ -2,16 +2,22 @@
 // Shared harness for the app tests.
 
 const zlib = require('node:zlib');
+const { EventEmitter } = require('node:events');
 const { createHandler } = require('../src/app');
 const { testConfig } = require('./common');
 
 // A minimal response stub: it records the status, headers
-// and body the handler sends. Its on() records nothing, so
-// disconnect behavior is judged with EventEmitter or real-HTTP
-// responses in their own tests, never through this stub. A
-// second writeHead or end throws, as a real response's would.
+// and body the handler sends, and settles as a real response
+// does -- 'finish' at end(), 'close' at destroy() -- so the
+// handler's flush wait and admission release run through it.
+// A test holding the flush open overrides end() to record
+// without emitting, then emits 'finish' itself; disconnect
+// before any answer is judged with a bare EventEmitter or
+// real-HTTP responses in their own tests. A second writeHead
+// or end throws, as a real response's would.
 function stubRes() {
-  return {
+  const res = new EventEmitter();
+  Object.assign(res, {
     code: null,
     headers: null,
     body: null,
@@ -19,22 +25,24 @@ function stubRes() {
     destroyed: false,
     destroyCalls: 0,
     shouldKeepAlive: true,
-    on() {},
-    destroy() {
-      this.destroyed = true;
-      this.destroyCalls++;
-    },
-    writeHead(code, headers) {
-      if (this.code !== null) throw new Error('writeHead called twice');
-      this.code = code;
-      this.headers = headers;
-    },
-    end(body) {
-      if (this.writableEnded) throw new Error('end called twice');
-      this.body = body;
-      this.writableEnded = true;
-    },
+  });
+  res.destroy = () => {
+    res.destroyed = true;
+    res.destroyCalls++;
+    res.emit('close');
   };
+  res.writeHead = (code, headers) => {
+    if (res.code !== null) throw new Error('writeHead called twice');
+    res.code = code;
+    res.headers = headers;
+  };
+  res.end = (body) => {
+    if (res.writableEnded) throw new Error('end called twice');
+    res.body = body;
+    res.writableEnded = true;
+    res.emit('finish');
+  };
+  return res;
 }
 
 // Handler with the production body-cache bounds (common.js's

@@ -354,6 +354,29 @@ test('deleteIf removes only the exact standing value', () => {
   assert.equal(cache.peekEntry('c'), undefined);
 });
 
+test('capExpiryIf shortens only the exact standing value, never extends or resurrects', () => {
+  const cache = wrapCache({ maxEntries: 10 });
+  const now = Date.now();
+  const value = { message: 'source' };
+  cache.set('a', value, { storedAt: now, expiresAt: now + 60_000 });
+  // A value that is not standing caps nothing; a later
+  // expiry extends nothing.
+  cache.capExpiryIf('a', { message: 'source' }, now + 1_000);
+  cache.capExpiryIf('a', value, now + 120_000);
+  assert.equal(cache.peekEntry('a').expiresAt, now + 60_000);
+  cache.capExpiryIf('a', value, now + 1_000);
+  assert.equal(cache.peekEntry('a').expiresAt, now + 1_000, 'the standing expiry shortens');
+  assert.equal(cache.peekEntry('a').storedAt, now, 'the store time stands');
+  // An expiry already passed removes it; an absent key is
+  // not resurrected by a cap naming its old value.
+  cache.capExpiryIf('a', value, now - 1);
+  assert.equal(get(cache, 'a'), undefined);
+  cache.capExpiryIf('a', value, now + 1_000);
+  assert.equal(get(cache, 'a'), undefined, 'no resurrection');
+  cache.capExpiryIf('missing', value, now + 1_000);
+  assert.equal(get(cache, 'missing'), undefined);
+});
+
 test('peekEntry does not refresh recency; order guards late landings', () => {
   const cache = wrapCache({ maxEntries: 2 });
   const now = Date.now();

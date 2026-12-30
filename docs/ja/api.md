@@ -37,10 +37,10 @@
 | `id` | string | ○ | 動画ID（11文字：英数字、`-`、`_`）。例：`aqz-KE-bpKQ` |
 
 ```bash
-curl -q --noproxy '*' --max-time 120 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 ```
 
-これは署名付きストリームURLを含む応答全体を端末へ表示します。その出力は秘密として扱い（[URLの有効期限と使う場所](#urlの有効期限と使う場所)の**取扱い**参照）、共有端末のログやCI出力に残さないでください。この文書の `localhost` 向けの例は環境のプロキシを使わず（curlの `-q` は `.curlrc` を読まないための指定でもあります）、リダイレクトも追いません。リダイレクト応答はそのまま表示され、終了コードは0です（`--fail-with-body` は4xx/5xxでだけ失敗します）。120秒の制限は時間を区切るだけで量は区切らず、応答本文はサイズ制限なしに表示されるかメモリへ読み込まれます。リバースプロキシやリダイレクト経由で到達する構成では、それらの指定を外してください。
+これは署名付きストリームURLを含む応答全体を端末へ表示します。その出力は秘密として扱い（[URLの有効期限と使う場所](#urlの有効期限と使う場所)の**取扱い**参照）、共有端末のログやCI出力に残さないでください。この文書の `localhost` 向けの例は環境のプロキシを使わず（curlの `-q` は `.curlrc` を読まないための指定でもあります）、リダイレクトも追いません。リダイレクト応答はそのまま表示され、終了コードは0です（`--fail-with-body` は4xx/5xxでだけ失敗します）。90秒の制限は時間を区切るだけで量は区切らず、応答本文はサイズ制限なしに表示されるかメモリへ読み込まれます。リバースプロキシやリダイレクト経由で到達する構成では、それらの指定を外してください。
 
 YouTube URLからIDを取り出す場合は、11文字のID（watch URLの `v` パラメータ、またはホスト、`/shorts/`、`/live/`、`/embed/` の後のパス部分）を取り、他のパラメータは除いてください。
 
@@ -159,7 +159,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（watch URLの `v` �
 (
   set +x
   set -eu
-  JSON=$(curl -q --noproxy '*' --max-time 120 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ")
+  JSON=$(curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ")
   V=$(jq -er '[.streams.video[] | select(.container == "mp4" and (.codecs // "" | startswith("avc1")))][0].url // empty' <<<"$JSON")
   A=$(jq -er '[.streams.audio[] | select(.container == "mp4" and (.codecs // "" | startswith("mp4a")) and (.track == null or .track.isDefault == true))][0].url // empty' <<<"$JSON")
   ffmpeg -hide_banner -loglevel quiet -y -protocol_whitelist https,tls,tcp,httpproxy -i "$V" -protocol_whitelist https,tls,tcp,httpproxy -i "$A" -map 0:v:0 -map 1:a:0 -c copy movie.mp4
@@ -172,7 +172,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（watch URLの `v` �
 
 ```bash
 ( set +x; set -o pipefail
-  curl -q --noproxy '*' --max-time 120 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
+  curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
     jq -er '[.streams.video[] | select(.height == 1080)][0].url // empty' )
 ```
 
@@ -182,7 +182,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（watch URLの `v` �
 
 ```bash
 ( set +x; set -o pipefail
-  curl -q --noproxy '*' --max-time 120 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
+  curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
     jq -er --arg id 'en.4' '[.streams.audio[] | select(.track.id == $id)] | to_entries | max_by([.value.bitrate // 0, -.key]) | .value.url // empty' )
 ```
 
@@ -207,7 +207,7 @@ curl -q -g --fail -L --proto =https --proto-redir =https -H 'Range: bytes=0-' -o
 | `X-Cache` | `HIT` / `MISS` |
 | `X-Response-Time` | サーバー側の処理時間（例：`212.4ms`、小数第1位まで） |
 | `Date` | 常に付与されます（応答日時） |
-| `Connection` | 接続を再利用できるかどうかにより `keep-alive` または `close`。CONNECT、アップグレードリクエスト、417になる `Expect` 値またはHTTP/1.1での単独の `100-continue`、パーサー失敗、本文を宣言するリクエスト（本文は決して読みません）、503のadmission門前払いでは常に `close` です。再利用できる場合は `Keep-Alive: timeout=75, max=128` も付きます |
+| `Connection` | 接続を再利用できるかどうかにより `keep-alive` または `close`。CONNECT、アップグレードリクエスト、417になる `Expect` 値またはHTTP/1.1での単独の `100-continue`、パーサー失敗、本文を宣言するリクエスト（本文は決して読みません）、503の受け付け門前払いでは常に `close` です。再利用できる場合は `Keep-Alive: timeout=75, max=128` も付きます |
 | `Content-Encoding` | gzip圧縮時に `gzip` |
 | `Vary` | 常に `Accept-Encoding` |
 | `X-Content-Type-Options` | 常に `nosniff` |
@@ -216,7 +216,7 @@ curl -q -g --fail -L --proto =https --proto-redir =https -H 'Range: bytes=0-' -o
 ### X-Cache
 
 - `HIT`：本文キャッシュで応答した場合、または使われた全経路結果が取得結果・失敗キャッシュ由来で、このリクエストではどの経路も再取得されなかった場合です。期限切れのみの502と、そうした結果の組み立て500も `HIT` です。
-- `MISS`：それ以外です。少なくとも1回の新規取得があったか、入力エラー（400、未知パスの404、405、408、417、431、501）か、admission門前払い（503）か、組み立て以外の内部エラーです。
+- `MISS`：それ以外です。少なくとも1回の新規取得があったか、入力エラー（400、未知パスの404、405、408、417、431、501）か、受け付け門前払い（503）か、組み立て以外の内部エラーです。
 
 ### Content-Encoding（gzip）
 
@@ -259,7 +259,7 @@ curl -q -g --fail -L --proto =https --proto-redir =https -H 'Range: bytes=0-' -o
 
 ## 同時実行と待ち時間
 
-- player取得の同時実行数は全体で最大12件です。超過分はキューで待ちます。全体で同時に処理するリクエストは最大128件で、それを超えて到着したリクエストは即座に503を返して接続を閉じるため、その後ろにパイプラインされたリクエストは応答せず破棄します。受信接続はアイドル接続を含めて最大512件まで保持し、超過した接続は応答せず破棄します。1接続で処理するのは最大128件のリクエストまでで、それを超えてパイプラインされたリクエストは応答せず破棄します。呼び出し元ごとのレート制限ではありません。
+- player取得の同時実行数は全体で最大12件です。超過分はキューで待ちます。全体で同時に処理するリクエストは最大128件で、リクエストは応答がソケットへ送出されるか接続が閉じるまで数えます。そのため読み取りを止めたクライアントは枠を保持し（90秒のsettle期限で接続が破棄されるまで）、その間の後続リクエストは503を返します。それを超えて到着したリクエストは即座に503を返して接続を閉じるため、その後ろにパイプラインされたリクエストは応答せず破棄します。受信接続はアイドル接続を含めて最大512件まで保持し、超過した接続は応答せず破棄します。1接続で処理するのは最大128件のリクエストまでで、それを超えてパイプラインされたリクエストは応答せず破棄します。呼び出し元ごとのレート制限ではありません。
 - 期限を過ぎた不完全な受信は408で切断され、閉じない先行応答がある場合はその後ろに送られます。完全に受信したリクエストでも、到着から90秒以内に応答が完了しない場合（順番待ちと、読み取りを止めたクライアントへの送信待ちを含みます）は、応答なしで接続を破棄します。受信期限は5秒間隔で確認されるため、切断はその分遅れる場合があります。
 
   | 対象 | 上限 |
@@ -283,7 +283,7 @@ curl -q -g --fail -L --proto =https --proto-redir =https -H 'Range: bytes=0-' -o
 ## 画質・形式の有無
 
 - 利用できる画質は動画により異なります。元にない画質は `streams` に現れません。
-- レスポンスには一方のグループのエントリだけが入る場合があります。一方のグループが欠ける場合は補完取得を試みます。ただし、制限、ローカルリソースの失敗、消滅確定の場合は試みません。期限切れ除外は補完を発動させないため、除外前に補完された集合でもグループが欠けたまま返る場合があります。それでも補完できなければ、欠けたグループを空配列として結果をそのまま返します。
+- レスポンスには一方のグループのエントリだけが入る場合があります。一方のグループが欠ける場合は補完取得を試みます。ただし、制限、ローカルリソースの失敗、適応経路に立っている上流HTTP 429、消滅確定の場合は試みません。期限切れ除外は補完を発動させないため、除外前に補完された集合でもグループが欠けたまま返る場合があります。それでも補完できなければ、欠けたグループを空配列として結果をそのまま返します。
 - 返すのは上流の適応形式リストのエントリだけで、MIMEタイプでグループ分けします。形式は、動画や取得ごとに変わる `itag` を固定するのではなく、必要な性質（`height`、`fps`、`container`、`codecs`、`track` など）で選んでください。
 - `size` と `bitrate` は形式についての上流の数値であり、サーバー自体はストリームを測定しません。
 

@@ -76,7 +76,7 @@ The checks required for merging are the following three. These are made required
 | `version bump` | The CI workflow's version verification job |
 | `analyze (javascript-typescript)` | The CodeQL workflow's analysis job |
 
-Other branch protection settings are also outside the repository; when changing them, update this section as well. Dependabot monitors only GitHub Actions updates; `.github/dependabot.yml` is the source of truth for its configuration.
+This section lists only the required checks. Any other branch protection settings are not duplicated here; the GitHub branch protection settings themselves are their source of truth, and changing a required check name there and here must happen together. Dependabot monitors only GitHub Actions updates; `.github/dependabot.yml` is the source of truth for its configuration.
 
 The required checks are reported by workflows taken from the pull request, so a pull request that rewrites a workflow can report those names without running the checks they name; the guard tests likewise run from the pull request and stop casual edits, not a change that rewrites the guard or the workflow itself. The boundary is the maintainer reviewing workflow and guard diffs before merging, together with the branch protection settings. There is no CODEOWNERS file: without a required code-owner approval in branch protection it would only request a review, not gate a merge, and with one the maintainer could not approve their own workflow pull requests.
 

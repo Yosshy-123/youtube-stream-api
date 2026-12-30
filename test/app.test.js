@@ -674,3 +674,93 @@ test('handler admission: past 128 concurrent executions, 503 closing, no service
   assert.equal(after.code, 200);
   assert.equal(calls, 129);
 });
+
+test('handler admission is held to the answer flush, not the handoff', async () => {
+  // 128 answers handed to their responses but not flushed
+  // (end records without emitting 'finish', as a body queued
+  // behind a client that stops reading stands): every slot
+  // is still taken, so the next request is turned away
+  // instead of minting a 129th retained body. One flush
+  // frees exactly one slot; a connection closing under an
+  // unflushed answer frees its slot the same way.
+  let calls = 0;
+  const handle = makeHandler(stubService(async () => {
+    calls++;
+    return serviceResult();
+  }));
+  const held = Array.from({ length: 128 }, () => {
+    const res = stubRes();
+    const end = res.end;
+    res.end = (body) => { res.body = body; res.writableEnded = true; };
+    return { res, end, pending: callHandler(handle, { res }) };
+  });
+  await waitFor(
+    () => held.every(({ res }) => res.writableEnded),
+    'every admitted answer handed to its response'
+  );
+  assert.equal(calls, 128);
+  const excess = await callHandler(handle);
+  assert.equal(excess.code, 503, 'unflushed answers still hold every slot');
+  assert.equal(calls, 128, 'the turned-away request spent no round');
+  held[0].res.emit('finish');
+  await held[0].pending;
+  const admitted = await callHandler(handle);
+  assert.equal(admitted.code, 200, 'one flush frees one slot');
+  assert.equal(calls, 129);
+  held[1].res.emit('close');
+  await held[1].pending;
+  const afterClose = await callHandler(handle);
+  assert.equal(afterClose.code, 200, 'a close under an unflushed answer frees its slot');
+  for (const { res } of held.slice(2)) res.emit('finish');
+  await Promise.all(held.slice(2).map(({ pending }) => pending));
+});
+
+test('disconnect during a gzip wait frees the handler at once', async () => {
+  // Fresh, stored-hit and error answers alike: the shared
+  // compression stays held open, the client disconnects,
+  // and the handler settles without waiting for the landing
+  // (its admission slot frees with it). The compression
+  // itself runs on: released afterwards, its landed form
+  // serves the next caller.
+  const cases = [
+    ['fresh', async () => {
+      const handle = makeHandler(bigPayloadService({ ...bodyCacheFields() }));
+      return { handle, later: () => ask(handle, 'ABCDEFGHIJK', { 'accept-encoding': 'gzip' }) };
+    }],
+    ['stored hit', async () => {
+      const handle = makeHandler(bigPayloadService({ ...bodyCacheFields() }));
+      await callHandler(handle); // stored plain, no gzipped form yet
+      return { handle, later: () => ask(handle, 'ABCDEFGHIJK', { 'accept-encoding': 'gzip' }) };
+    }],
+    ['error', async () => {
+      const handle = throwingHandler(() => httpError(502, 'x'.repeat(5_000)));
+      return { handle, later: () => ask(handle, 'ABCDEFGHIJK', { 'accept-encoding': 'gzip' }) };
+    }],
+  ];
+  for (const [label, setup] of cases) {
+    const { handle, later } = await setup();
+    await withHeldGzip(1, async (held) => {
+      const res = stubRes();
+      const pending = callHandler(handle, {
+        headers: { 'accept-encoding': 'gzip' },
+        res,
+      });
+      await waitFor(() => held.releases.length === 1, `${label}: compression held open`);
+      res.emit('close');
+      const settled = await raceTimeout(
+        pending.then(() => 'settled'),
+        5_000,
+        'pending'
+      );
+      assert.equal(settled, 'settled', `${label}: handler settles at disconnect, gzip still held`);
+      assert.equal(res.destroyCalls, 0, `${label}: a disconnect is not a failed answer`);
+      held.releaseAll();
+    });
+    const next = await later();
+    assert.equal(
+      next.headers['Content-Encoding'],
+      'gzip',
+      `${label}: the landed form serves the next caller`
+    );
+  }
+});

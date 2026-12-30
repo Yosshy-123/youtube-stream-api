@@ -31,7 +31,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Overall deadline for one player fetch | 3 seconds (session resolution, headers, and body; excluding the concurrency-limiter queue) |
 | Session-replacement retry | At most 2 times, backoff of 250 ms → 750 ms |
 | Foreground session-replacement wait | 3 seconds per replacement; the session fetch itself runs on past it |
-| Handler executions at once | 128; past it, 503 and the connection closes |
+| Handler executions at once | 128, counted until the response flushes or the connection closes; past it, 503 and the connection closes |
 | Inbound connections at once | 512; excess connections are destroyed unanswered |
 | Response settle (queue wait and flush included) | 90 seconds from arrival, then the connection is destroyed |
 | Cooldown window length | 20 seconds |

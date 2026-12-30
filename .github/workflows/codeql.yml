@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+    # edited for retargeting, at the same cost as in
+    # ci.yml: title and body edits rerun the analysis
+    # and cancel the pull-request run in flight.
     types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
   schedule:

@@ -1,5 +1,6 @@
 'use strict';
-// The abort-aware waits service.js, route.js and coalesce.js share.
+// The abort-aware waits app.js, service.js, route.js and
+// coalesce.js share.
 // Callers synchronously guarantee raceAbort/raceAbortTimeout/sleep
 // a live signal.
 

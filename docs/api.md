@@ -37,7 +37,7 @@ For terminology (route, round, refusal, restriction, complete set / partial set,
 | `id` | string | Yes | Video ID (11 characters: alphanumeric, `-`, `_`). Example: `aqz-KE-bpKQ` |
 
 ```bash
-curl -q --noproxy '*' --max-time 120 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 ```
 
 That prints the whole response, signed stream URLs included, to the
@@ -48,7 +48,7 @@ and do not leave it in shared terminal logs or CI output. The
 environment (curl's `-q` also keeps it from reading `.curlrc`) and do
 not follow redirects; a redirect answer is printed as-is with a zero
 exit status, since `--fail-with-body` fails only on 4xx/5xx. The
-120-second limit bounds the time, not the amount: the response body
+90-second limit bounds the time, not the amount: the response body
 is printed or read into memory without a size limit. If you
 reach the server through a reverse proxy
 or a redirect instead, drop those options.
@@ -172,7 +172,7 @@ Passing the first AVC MP4 video and the first AAC MP4 audio with no track inform
 (
   set +x
   set -eu
-  JSON=$(curl -q --noproxy '*' --max-time 120 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ")
+  JSON=$(curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ")
   V=$(jq -er '[.streams.video[] | select(.container == "mp4" and (.codecs // "" | startswith("avc1")))][0].url // empty' <<<"$JSON")
   A=$(jq -er '[.streams.audio[] | select(.container == "mp4" and (.codecs // "" | startswith("mp4a")) and (.track == null or .track.isDefault == true))][0].url // empty' <<<"$JSON")
   ffmpeg -hide_banner -loglevel quiet -y -protocol_whitelist https,tls,tcp,httpproxy -i "$V" -protocol_whitelist https,tls,tcp,httpproxy -i "$A" -map 0:v:0 -map 1:a:0 -c copy movie.mp4
@@ -185,7 +185,7 @@ Pick from `streams.video` the entry whose `height` is the value you want; among 
 
 ```bash
 ( set +x; set -o pipefail
-  curl -q --noproxy '*' --max-time 120 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
+  curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
     jq -er '[.streams.video[] | select(.height == 1080)][0].url // empty' )
 ```
 
@@ -195,7 +195,7 @@ Select by the track ID or label you want. The same track ID can appear in both t
 
 ```bash
 ( set +x; set -o pipefail
-  curl -q --noproxy '*' --max-time 120 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
+  curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
     jq -er --arg id 'en.4' '[.streams.audio[] | select(.track.id == $id)] | to_entries | max_by([.value.bitrate // 0, -.key]) | .value.url // empty' )
 ```
 
@@ -290,7 +290,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 ## Concurrency and wait time
 
-- At most 12 player fetches run at once server-wide; excess waits in a queue. At most 128 requests are handled at once server-wide; a request arriving past that is answered 503 at once and its connection closes, so requests pipelined behind it are discarded unanswered. At most 512 inbound connections are held at once, idle ones included; excess connections are destroyed unanswered. One connection handles at most 128 requests; further pipelined requests on it are discarded unanswered. It is not per-caller rate limiting.
+- At most 12 player fetches run at once server-wide; excess waits in a queue. At most 128 requests are handled at once server-wide; a request counts until its response has flushed to the socket or the connection has closed, so a client that stops reading holds its slot (until the 90-second settle bound destroys the connection) and further requests are answered 503 meanwhile. A request arriving past that is answered 503 at once and its connection closes, so requests pipelined behind it are discarded unanswered. At most 512 inbound connections are held at once, idle ones included; excess connections are destroyed unanswered. One connection handles at most 128 requests; further pipelined requests on it are discarded unanswered. It is not per-caller rate limiting.
 - Incomplete reception past its limit is disconnected with a 408, sent behind an earlier non-closing response when there is one. A fully received request whose response has not settled within 90 seconds of its arrival — queue wait and flushing to a client that stopped reading included — has its connection destroyed without a response. Receiving deadlines are checked at 5-second intervals, so disconnection can lag by that interval.
 
   | Target | Limit |
@@ -314,7 +314,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 ## Quality and format availability
 
 - The available qualities vary by video; a quality the source does not have will not appear in `streams`.
-- A response may contain entries in only one group. If one group is missing, a completion fetch is attempted unless a restriction, a local-resource failure, or a confirmed-gone result applies. An expired-route exclusion does not trigger completion, so a set completed before exclusion can still return with a group missing; if it still cannot be completed, the result is returned as-is with the missing group as an empty array.
+- A response may contain entries in only one group. If one group is missing, a completion fetch is attempted unless a restriction, a local-resource failure, a standing upstream HTTP 429 on an adaptive route, or a confirmed-gone result applies. An expired-route exclusion does not trigger completion, so a set completed before exclusion can still return with a group missing; if it still cannot be completed, the result is returned as-is with the missing group as an empty array.
 - Only entries from upstream's adaptive-format list are returned, grouped by MIME type. Choose formats by the properties you need (`height`, `fps`, `container`, `codecs`, `track`, and so on) rather than hardcoding an `itag`, which varies by video and by fetch.
 - `size` and `bitrate` are upstream's figures for the format; the server does not measure the stream itself.
 

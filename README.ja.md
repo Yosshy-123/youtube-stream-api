@@ -73,7 +73,7 @@ node server.js          # 既定はポート8080（npm startでも起動でき�
 別のターミナルからリクエストします。
 
 ```bash
-curl -q --noproxy '*' --max-time 120 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 ```
 
 これは署名付きストリームURLを含む応答全体を端末へ表示します。その出力は秘密として扱い（[取り扱い](docs/ja/api.md#urlの有効期限と使う場所)参照）、共有端末のログやCI出力に残さないでください。この節のcurlとPythonの例は環境のプロキシを使わず（curlの `-q` は `.curlrc` を読まないための指定でもあります）、3例ともリダイレクトを追いません。curlの例にリダイレクト応答が返ると、`--fail-with-body` は4xx/5xxでしか失敗しないため、終了コード0でその本文がそのまま表示されます。JavaScriptの例はプロキシを迂回しません。`NODE_USE_ENV_PROXY=1` が設定されていると、Node（22系は22.21以降、24以降）は `fetch` をlocalhost宛ても含めて（`NO_PROXY` に一致する場合を除く）環境変数のプロキシ経由にするため、直接接続する場合はその変数（またはプロキシ変数）を外してください。リバースプロキシやリダイレクト経由で到達する構成では、それらの指定を外してください。
@@ -97,7 +97,7 @@ curl -q --noproxy '*' --max-time 120 --fail-with-body -sS "http://localhost:8080
 let res;
 try {
   res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ', {
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(90_000),
     redirect: 'error',
   });
 } catch {
@@ -136,7 +136,7 @@ opener = urllib.request.build_opener(
 )
 try:
     with opener.open(
-        "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=120
+        "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=90
     ) as res:
         data = json.load(res)
 except urllib.error.HTTPError as e:
@@ -174,8 +174,10 @@ first_audio = streams["audio"][0] if streams["audio"] else None
 順番待ちになったリクエストや、リトライと予備経路を経るリクエストは、
 1回の上流取得よりはるかに長くかかります
 （[同時実行と待ち時間](docs/ja/api.md#同時実行と待ち時間)）。
-上の例の120秒は例としての値にすぎません。待ち時間にサーバー側の上限は
-ないため、環境に合わせて伸ばしてください。Pythonの `timeout` は
+上の例の90秒はサーバー側の上限に合わせた値です。完全に受信した
+リクエストでも、到着から90秒以内に応答が完了しない場合（順番待ちと
+送信待ちを含みます）は、応答なしで接続を破棄するため、クライアントの
+タイムアウトをそれより長くしても待ち時間は延びません。Pythonの `timeout` は
 リクエスト全体ではなく、ブロッキングするソケット操作ごとの上限です。
 どちらのグループも空の場合があるため、コード例のように先頭要素の有無を
 確認してください。
@@ -228,7 +230,7 @@ URLは省略して表記しています。この例では既定トラックの�
 gzipを受け付けたうえで、レスポンス本文の受信完了までをクライアント側で
 計測した値です。「コールド」は、その動画を以前に取得していないという意味であり、
 プロセスの起動直後や、訪問者セッションがまだ温まっていない状態を指すものではありません。
-バーストの値には、サーバー全体の上流取得（player fetch）の同時実行上限による待ち時間も含まれます。
+バーストの値には、サーバー全体の上流取得（player取得）の同時実行上限による待ち時間も含まれます。
 
 | 条件 | 結果 |
 |---|---|

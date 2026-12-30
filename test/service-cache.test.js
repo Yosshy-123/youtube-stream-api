@@ -1730,23 +1730,29 @@ test('a session-resolution timeout is not failure-cached: after landing, the rep
   assert.ok(result.payload.streams.video.length > 0);
 });
 
-test('a partial set re-fetches only its non-whole sources on the next round', async () => {
+test('a partial set re-fetches only its non-whole sources past its bound', async () => {
   // No failure at all: VISIONOS answers video-only and
   // ANDROID_VR whole, so the set is partial. Kept in the
-  // fetch-result cache, the video-only source would
-  // reproduce the same partial set at every body bound
-  // until the fetch TTL. It is dropped at assembly, so the
-  // next round re-fetches VISIONOS alone; the whole
-  // ANDROID_VR answer is a fetch-cache hit. A complete set
-  // re-fetches nothing.
-  const { svc, called: fetches } = recordingService(async (id, name) =>
-    name === 'ANDROID_VR' ? okData(name) : videoOnlyData(name)
+  // fetch-result cache to the fetch TTL, the video-only
+  // source would reproduce the same partial set at every
+  // body bound; dropped at assembly, every re-ask the body
+  // cache does not absorb would re-fetch it at once. It is
+  // kept only to the partial bound instead: a re-ask inside
+  // the bound fetches nothing, and past it only VISIONOS
+  // re-fetches, the whole ANDROID_VR answer standing as a
+  // fetch-cache hit. A complete set re-fetches nothing.
+  const { svc, called: fetches } = recordingService(
+    async (id, name) => (name === 'ANDROID_VR' ? okData(name) : videoOnlyData(name)),
+    { failureCacheMs: 200, longFailureCacheMs: 200 }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(first.payload.streams.video.length > 0 && first.payload.streams.audio.length > 0);
   fetches.length = 0;
   await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(fetches, ['VISIONOS'], 'only the non-whole source is re-fetched');
+  assert.deepEqual(fetches, [], 'inside the bound, the non-whole source is a fetch-cache hit');
+  await realSleep(250);
+  await svc.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(fetches, ['VISIONOS'], 'past the bound, only the non-whole source is re-fetched');
 
   const whole = recordingService(async (id, name) => okData(name));
   await whole.svc.getStreams('ABCDEFGHIJK');

@@ -5,6 +5,7 @@
 const zlib = require('node:zlib');
 const { httpError, isHttpError } = require('./errors');
 const { createTtlCache } = require('./cache');
+const { raceAbort } = require('./async');
 
 // Unknown query parameters are ignored, a percent-encoded
 // id name among them; exactly one id parameter, spelled
@@ -44,9 +45,20 @@ const GZIP_MAX_CONCURRENT = 4;
 // answered 503 at once and its connection closes, so
 // requests pipelined behind it are discarded unhandled
 // (server.js) instead of queueing retained state behind a
-// stalled earlier response. An execution ends when its
-// answer is handed to the response, not when the client has
-// read it; server.js bounds that flush separately.
+// stalled earlier response. An execution ends only when its
+// answer has flushed to the socket or the connection has
+// closed, not when the answer is handed to the response:
+// handed off, a body queued in Node's pipeline behind a
+// client that stops reading is retained just the same, so
+// ending there would let pipelined followers mint further
+// retained bodies without bound. Holding the slot to the
+// flush bounds retained handler answer bodies to this many,
+// with no separate byte cap; the fixed small closing answers
+// outside admission (the 503 itself, server.js's 417 and raw
+// answers) are one per closing connection. The cost is that
+// a slow reader holds its slot until it reads, disconnects,
+// or server.js's settle bound destroys its socket, and new
+// requests are turned away meanwhile.
 const MAX_CONCURRENT_HANDLERS = 128;
 
 // Accept-Encoding (RFC 9110): a list of codings, each with an
@@ -172,7 +184,15 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
     entry.gzipDoesNotFit = true;
   };
 
-  function send(res, startedAt, code, plain, gzipped, { gzipAccepted, closeConnection }, cached) {
+  // Send one answer and settle when it has flushed
+  // ('finish') or the connection has closed under it
+  // ('close'), whichever first: the admission slot above is
+  // held to that settle, so a body retained in Node's
+  // pipeline queue behind a stalled reader still counts.
+  // A response already destroyed or ended settles at once,
+  // writing nothing. The listeners register before end(), so
+  // neither settle can pass unheard.
+  async function send(res, startedAt, code, plain, gzipped, { gzipAccepted, closeConnection }, cached) {
     if (res.destroyed || res.writableEnded) return;
     const useGzip = gzipped !== null && gzipAccepted;
     const body = useGzip ? gzipped : plain;
@@ -182,7 +202,16 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
       closeConnection,
       allowGet: code === 405,
     }));
-    res.end(body);
+    await new Promise((resolve) => {
+      const done = () => {
+        res.removeListener('finish', done);
+        res.removeListener('close', done);
+        resolve();
+      };
+      res.once('finish', done);
+      res.once('close', done);
+      res.end(body);
+    });
   }
 
   // The one entry shape every gzipped form rides on: a
@@ -330,7 +359,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
       // gzip threshold and answers plain.
       res.shouldKeepAlive = false;
       const body = Buffer.from(JSON.stringify({ error: 'server busy' }));
-      send(res, startedAt, 503, body, null,
+      await send(res, startedAt, 503, body, null,
         { gzipAccepted, closeConnection: true }, false);
       return;
     }
@@ -341,6 +370,14 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
     res.on('close', () => {
       if (!res.writableEnded) controller.abort();
     });
+    // A gzip wait ends at disconnect like the service wait:
+    // the shared compression runs on for its other waiters
+    // and its landed form is retained as usual, but this
+    // handler's admission slot frees at the disconnect, not
+    // at the compression's landing. A form in hand or a
+    // synchronous null is not waited on at all.
+    const awaitGzipForm = (form) =>
+      form instanceof Promise ? raceAbort(form, controller.signal) : form;
     try {
       // Only the plain origin form names the endpoint.
       if (req.url !== '/api/stream' && !req.url.startsWith('/api/stream?')) {
@@ -362,7 +399,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
       if (storedEntry) {
         const stored = storedEntry.value;
         if (stored.gzipped || !wantsGzip(stored, gzipAccepted)) {
-          send(res, startedAt, 200, stored.plain, stored.gzipped, sendOptions, true);
+          await send(res, startedAt, 200, stored.plain, stored.gzipped, sendOptions, true);
           return;
         }
         const form = gzippedForm(stored, () => rechargeBody(id, stored));
@@ -370,10 +407,10 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
           // Admission turned it away: no wait happened,
           // so no re-check -- the plain body answers at
           // once, even at the deadline boundary.
-          send(res, startedAt, 200, stored.plain, null, sendOptions, true);
+          await send(res, startedAt, 200, stored.plain, null, sendOptions, true);
           return;
         }
-        const landed = await form;
+        const landed = await raceAbort(form, controller.signal);
         // Re-check what stands after the wait (the lookup
         // itself drops an expired entry, so a held entry
         // is live). A different body standing then answers
@@ -390,11 +427,11 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
         // failed compression serves the plain body.
         const held = bodies.getEntry(id)?.value;
         if (held !== undefined && held !== stored) {
-          send(res, startedAt, 200, held.plain, held.gzipped, sendOptions, true);
+          await send(res, startedAt, 200, held.plain, held.gzipped, sendOptions, true);
           return;
         }
         if (Date.now() < storedEntry.expiresAt) {
-          send(res, startedAt, 200, stored.plain, landed, sendOptions, true);
+          await send(res, startedAt, 200, stored.plain, landed, sendOptions, true);
           return;
         }
       }
@@ -445,8 +482,8 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
       const form = standing
         ? gzippedIfWanted(standing, gzipAccepted, () => rechargeBody(id, standing))
         : gzippedIfWanted(forms, gzipAccepted);
-      const gzipped = form instanceof Promise ? await form : form;
-      send(res, startedAt, 200, plain, gzipped, sendOptions, cached);
+      const gzipped = await awaitGzipForm(form);
+      await send(res, startedAt, 200, plain, gzipped, sendOptions, cached);
     } catch (e) {
       if (controller.signal.aborted) return;
       const code = isHttpError(e) ? e.code : 500;
@@ -462,10 +499,14 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
           if (e !== null && typeof e === 'object') errorBodies.set(e, entry);
         }
         const form = gzippedIfWanted(entry, gzipAccepted);
-        const gzipped = form instanceof Promise ? await form : form;
-        send(res, startedAt, code, entry.plain, gzipped, sendOptions,
+        const gzipped = await awaitGzipForm(form);
+        await send(res, startedAt, code, entry.plain, gzipped, sendOptions,
           e?.cached);
       } catch {
+        // A disconnect during the error answer's gzip wait
+        // is not a failed answer: the connection is already
+        // gone and the slot frees with this return.
+        if (controller.signal.aborted) return;
         // No second answer exists; destroy the connection so a
         // half-sent response is not reused. (Gzip failure is
         // not this path: it answers plain.)

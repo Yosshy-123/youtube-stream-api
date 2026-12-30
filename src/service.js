@@ -338,6 +338,21 @@ function createStreamService({
     );
     // X-Cache HIT only when every answer came from cache.
     let allCached = true;
+    // Internal errors recorded once per round, however the
+    // round ends: an outcome that cannot surface is logged
+    // where that is known (attempt below, for one a completed
+    // outcome already stands over; finalizeRound, for the
+    // rest), and the error that does surface is recorded by
+    // app.js, never here. An abort and a session-resolution
+    // timeout are stated dispositions, not internal errors,
+    // and stay unrecorded.
+    const loggedInternalErrors = new Set();
+    const logInternalError = (e) => {
+      if (isAbortError(e) || e?.sessionResolutionTimeout === true) return;
+      if (loggedInternalErrors.has(e)) return;
+      loggedInternalErrors.add(e);
+      console.error(e);
+    };
     // bypassFailureCache is set only by the retry, which would
     // otherwise re-read its own first attempt's entry.
     const attempt = async (clientKey, bypassFailureCache = false) => {
@@ -355,8 +370,8 @@ function createStreamService({
       // attempt it happened does not decide between a
       // partial result and a 500, so it lands as the same
       // no-status outcome here, logged where it hides
-      // (logHiddenInternalErrors below) and surfacing as
-      // itself only when that outcome is the one selected.
+      // (finalizeRound below) and surfacing as itself only
+      // when that outcome is the one selected.
       // Payload assembly is the remaining whole-round
       // internal error: no payload can be shaped past it.
       // An abort still throws as itself.
@@ -388,6 +403,12 @@ function createStreamService({
       // replacement. It still returns as itself to the caller.
       if (outcome.ok || outcome.record || byClientKey[clientKey] === null) {
         byClientKey[clientKey] = outcome;
+      } else {
+        // Not recorded over the completed outcome, so this
+        // no-status outcome can never be the one selected to
+        // surface (selection reads byClientKey alone): log
+        // its internal error now, or it hides for good.
+        logInternalError(outcome.error);
       }
       if (outcome.ok ? !outcome.cached : !outcome.fromFailureCache) allCached = false;
       if (!outcome.ok && !outcome.fromFailureCache) {
@@ -474,9 +495,28 @@ function createStreamService({
     // payload-path call (building the payload, say) from
     // running any of this twice in the finally.
     let roundFinalized = false;
+    // The error the round surfaces with, set by the catch
+    // around the round body below; finalizeRound's logging
+    // excludes it (app.js records it). On the payload path
+    // finalizeRound runs before shaping with nothing
+    // surfaced, so every hidden internal error logs there.
+    let surfacedError = null;
     const finalizeRound = () => {
       if (roundFinalized) return;
       roundFinalized = true;
+      // A route attempt's internal error that does not
+      // surface in the answer is recorded here, the one
+      // place that runs however the round ends -- payload,
+      // total failure, abort or internal error alike -- so
+      // an abort beside a completed internal failure does
+      // not hide it. Beside a usable sibling and beside the
+      // surfaced known-status answer alike; the surfaced
+      // error itself is app.js's to record.
+      for (const [, r] of Object.entries(byClientKey)) {
+        if (r !== null && !r.ok && r.record === null && r.error !== surfacedError) {
+          logInternalError(r.error);
+        }
+      }
       recordGoneWindow();
       const entries = Object.entries(byClientKey);
       refreshRefusalSessionsInBackground(id, entries);
@@ -654,43 +694,6 @@ function createStreamService({
         }
       }
       const liveResults = [...liveByClientKey.values()];
-      // A partial set's non-whole sources are not kept in
-      // the fetch-result cache past this round: kept, a
-      // fetch-cache hit would reproduce the same partial
-      // set at every body bound until the fetch TTL, with
-      // no re-fetch of the side that is missing a group.
-      // Whole sources stay, and a complete set keeps
-      // everything, so complete answers never re-fetch.
-      // The body cache absorbs re-asks inside its window;
-      // past it, only the non-whole routes fetch again.
-      if (liveResults.length > 0 && !isCompleteSet(liveByClientKey)) {
-        for (const [clientKey, r] of liveByClientKey) {
-          if (!(r.groups.video && r.groups.audio)) {
-            route.deleteSource(clientKey, id, r.data);
-          }
-        }
-      }
-      // A route attempt's internal error that does not surface in
-      // the answer is recorded here, the one place that knows
-      // what stands: beside a usable sibling, and on total
-      // failure beside the surfaced known-status answer (the
-      // surfaced error itself is recorded by app.js). An abort
-      // and a session-resolution timeout are stated
-      // dispositions, not internal errors, and stay unrecorded.
-      const logHiddenInternalErrors = (surfacedError) => {
-        const logged = new Set();
-        for (const [, r] of entries) {
-          if (
-            r !== null && !r.ok && r.record === null &&
-            r.error !== surfacedError && !logged.has(r.error) &&
-            !isAbortError(r.error) &&
-            r.error?.sessionResolutionTimeout !== true
-          ) {
-            logged.add(r.error);
-            console.error(r.error);
-          }
-        }
-      };
       if (liveResults.length === 0) {
         // Dropped expired sources alone surface as expired;
         // beside a rejected route, that route's answer surfaces
@@ -703,13 +706,10 @@ function createStreamService({
           });
         }
         const surfaced = surfacedFailure(attempted);
-        logHiddenInternalErrors(surfaced.error);
         throw surfaced.record
           ? httpError(surfaced.record.code, surfaced.record.message, { cached: allCached })
           : surfaced.error;
       }
-
-      logHiddenInternalErrors(null);
 
       // Round-end judgments before shaping; the body bound
       // below is computed from this round's outcomes alone.
@@ -733,6 +733,36 @@ function createStreamService({
           longFailureCacheMs,
         }
       );
+      // A partial set's non-whole sources are kept in the
+      // fetch-result cache only to this round's failure
+      // bound: kept to the fetch TTL, a fetch-cache hit
+      // would reproduce the same partial set at every body
+      // bound, with no re-fetch of the side missing a
+      // group; dropped at assembly, every re-ask the body
+      // cache does not absorb -- an evicted or unstored
+      // body, a no-deadline partial beside a fresh refusal
+      // or a no-record failure -- would re-fetch that side
+      // upstream at once, however often it is asked. Capped
+      // at the bound, re-asks inside it hit the fetch cache
+      // (the refused or failed side still re-asks on its
+      // own terms) and only past it does the non-whole
+      // route fetch again. Where no bound stands (the
+      // no-deadline cases above), the plain failure window
+      // from now is the cap, the span a partial body with
+      // nothing failed would carry. Whole sources stay, and
+      // a complete set caps nothing, so complete answers
+      // never re-fetch; a source capped in an earlier
+      // partial round keeps that earlier expiry even if a
+      // later round completes beside it, and re-fetches
+      // once when it lapses.
+      if (!isCompleteSet(liveByClientKey)) {
+        const capUntilAt = failureBound ?? now + failureCacheMs;
+        for (const [clientKey, r] of liveByClientKey) {
+          if (!(r.groups.video && r.groups.audio)) {
+            route.capSourceExpiry(clientKey, id, r.data, capUntilAt);
+          }
+        }
+      }
       // A past deadline normalizes to null; the body is not cached.
       const bodyCacheUntilAt =
         failureBound !== null && failureBound > now && sourceBoundUntilAt > now
@@ -753,6 +783,11 @@ function createStreamService({
         if (e !== null && typeof e === 'object') e.cached = allCached;
         throw e;
       }
+    } catch (e) {
+      // What surfaces is app.js's to record; finalizeRound
+      // logs every other hidden internal error.
+      surfacedError = e;
+      throw e;
     } finally {
       finalizeRound();
     }

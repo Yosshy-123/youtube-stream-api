@@ -172,6 +172,21 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
     deleteIf(key, value) {
       if (entries.get(key)?.value === value) remove(key);
     },
+    // Shorten the standing entry's expiry, only where the
+    // stated value is the standing one and the stated expiry
+    // is earlier: a partial set's non-whole source is kept
+    // to its round's failure bound (service.js), never
+    // resurrected where it no longer stands, never extended,
+    // and a newer standing entry is untouched. An expiry
+    // already passed removes it, as the next lookup would.
+    // Recency and charge do not move: the retained form is
+    // unchanged, only how long it stands.
+    capExpiryIf(key, value, expiresAt) {
+      const hit = entries.get(key);
+      if (!hit || hit.value !== value || expiresAt >= hit.expiresAt) return;
+      if (expiresAt <= Date.now()) remove(key);
+      else hit.expiresAt = expiresAt;
+    },
   };
 }
 

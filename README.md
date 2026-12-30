@@ -75,7 +75,7 @@ It prints `youtube-stream-api listening on :8080`. Leave it running, and in
 another terminal request a video:
 
 ```bash
-curl -q --noproxy '*' --max-time 120 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
+curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ"
 ```
 
 That prints the whole response, signed stream URLs included, to the
@@ -109,7 +109,7 @@ so run it in an ES module or wrap it in an `async` function):
 let res;
 try {
   res = await fetch('http://localhost:8080/api/stream?id=aqz-KE-bpKQ', {
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(90_000),
     redirect: 'error',
   });
 } catch {
@@ -148,7 +148,7 @@ opener = urllib.request.build_opener(
 )
 try:
     with opener.open(
-        "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=120
+        "http://localhost:8080/api/stream?id=aqz-KE-bpKQ", timeout=90
     ) as res:
         data = json.load(res)
 except urllib.error.HTTPError as e:
@@ -186,10 +186,12 @@ first_audio = streams["audio"][0] if streams["audio"] else None
 A queued request, or one that goes through retries and fallback routes,
 takes far longer than a single upstream fetch
 ([Concurrency and wait time](docs/api.md#concurrency-and-wait-time)).
-The 120 seconds in the examples above is only an example value: the
-server sets no upper bound on the wait, so lengthen it to suit your
-environment. Python's `timeout` bounds each blocking socket operation,
-not the request as a whole. Either group can be empty, so handle a
+The 90 seconds in the examples above matches the server's bound: a
+fully received request whose response has not settled within 90
+seconds of its arrival — queue wait and flushing included — has its
+connection destroyed without a response, so a longer client timeout
+does not extend the wait. Python's `timeout` bounds each blocking
+socket operation, not the request as a whole. Either group can be empty, so handle a
 missing first entry as above.
 
 ## Response example

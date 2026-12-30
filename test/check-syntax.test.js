@@ -20,8 +20,11 @@ function write(root, rel, content) {
   return file;
 }
 
-// Symlink creation needs privileges on some Windows setups;
-// there the behavior is simply not exercised.
+// Symlink creation needs privileges on some Windows setups,
+// and some names cannot be planted on the filesystem that
+// would merge or refuse them. A planting that cannot be
+// made is a skipped subtest, named in the report, never a
+// silent pass inside a test that judged something else.
 function trySymlink(target, link, type) {
   try {
     fs.symlinkSync(target, link, type);
@@ -35,6 +38,13 @@ function trySymlink(target, link, type) {
 const relative = (dir, files) =>
   files.map((file) => path.relative(dir, file).split(path.sep).join('/'));
 
+// Judge a planted entry, or report the planting as
+// skipped when this filesystem cannot hold it.
+const planted = (t, name, canPlant, judge) =>
+  canPlant
+    ? t.test(name, judge)
+    : t.test(name, { skip: 'cannot plant this entry on this filesystem' }, () => {});
+
 // A tree with one admitted file plus one planted entry,
 // refused with a message matching pattern.
 function refused(t, rel, pattern) {
@@ -46,7 +56,7 @@ function refused(t, rel, pattern) {
   return dir;
 }
 
-test('one scan collects JavaScript from the code directories and nothing else', (t) => {
+test('one scan collects JavaScript from the code directories and nothing else', async (t) => {
   const dir = tempDir(t, 'check-syntax-scan-');
   write(dir, 'top.js', '');
   write(dir, 'src/keep.js', '');
@@ -83,15 +93,20 @@ test('one scan collects JavaScript from the code directories and nothing else', 
   write(linked, 'a.js', '');
   const gitTarget = tempDir(t, 'check-syntax-git-target-');
   write(gitTarget, 'hooks/hook.js', 'const = ;\n');
-  if (trySymlink(gitTarget, path.join(linked, '.git'), 'junction')) {
-    assert.deepEqual(relative(linked, scanTree(linked)), ['a.js']);
-    const result = runCli(linked);
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /1 JavaScript files OK/);
-  }
+  await planted(
+    t,
+    'a root .git symlink is skipped, never entered',
+    trySymlink(gitTarget, path.join(linked, '.git'), 'junction'),
+    () => {
+      assert.deepEqual(relative(linked, scanTree(linked)), ['a.js']);
+      const result = runCli(linked);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /1 JavaScript files OK/);
+    }
+  );
 });
 
-test('node_modules, .gitmodules, other module forms and a nested package.json are refused', (t) => {
+test('node_modules, .gitmodules, other module forms and a nested package.json are refused', async (t) => {
   // node_modules and .gitmodules are refused by name in
   // any letter case, nested or not: on a case-insensitive
   // filesystem they are the same entry.
@@ -110,9 +125,12 @@ test('node_modules, .gitmodules, other module forms and a nested package.json ar
   // one pointing inside the tree.
   const dir = tempDir(t, 'check-syntax-link-');
   write(dir, 'a.js', '');
-  if (trySymlink(path.join(dir, 'a.js'), path.join(dir, 'link.js'), 'file')) {
-    assert.throws(() => scanTree(dir), /link\.js is a symlink/);
-  }
+  await planted(
+    t,
+    'a symlink inside the tree is refused',
+    trySymlink(path.join(dir, 'a.js'), path.join(dir, 'link.js'), 'file'),
+    () => assert.throws(() => scanTree(dir), /link\.js is a symlink/)
+  );
   // A .GIT beside the root .git is ordinary content
   // refused by placement, not a collision with git's own
   // entry. Where the filesystem merges the pair, there is
@@ -125,9 +143,12 @@ test('node_modules, .gitmodules, other module forms and a nested package.json ar
   } catch {
     // A case-insensitive filesystem merges .GIT into .git.
   }
-  if (fs.readdirSync(withDotGit).includes('.GIT')) {
-    assert.throws(() => scanTree(withDotGit), /\.GIT is present/);
-  }
+  await planted(
+    t,
+    'a .GIT beside the root .git is refused by placement',
+    fs.readdirSync(withDotGit).includes('.GIT'),
+    () => assert.throws(() => scanTree(withDotGit), /\.GIT is present/)
+  );
 });
 
 test('an unreadable or missing directory is a readable error, not a stack trace', (t) => {
@@ -140,7 +161,7 @@ test('an unreadable or missing directory is a readable error, not a stack trace'
   assert.doesNotMatch(result.stderr, /at Object|node:internal/);
 });
 
-test('check-syntax: unverified strings cannot inject a workflow command into the log', (t) => {
+test('check-syntax: unverified strings cannot inject a workflow command into the log', async (t) => {
   // A source line spelled as a workflow command cannot
   // start a log line: diagnostic lines are indented and
   // sanitized, control characters escaped.
@@ -160,16 +181,21 @@ test('check-syntax: unverified strings cannot inject a workflow command into the
   // Planting one may itself fail on Windows.
   const named = tempDir(t, 'check-syntax-hostile-name-');
   write(named, 'a.js', '');
+  let namePlanted = true;
   try {
     write(named, 'bad\u0001name.js', '');
   } catch {
-    return;
+    namePlanted = false;
   }
-  if (!fs.readdirSync(named).includes('bad\u0001name.js')) return;
-  const nameResult = runCli(named);
-  assert.equal(nameResult.status, 1);
-  assert.ok(!nameResult.stderr.includes('\u0001'), nameResult.stderr);
-  assert.ok(nameResult.stderr.includes('bad\\u0001name.js'), nameResult.stderr);
+  if (namePlanted && !fs.readdirSync(named).includes('bad\u0001name.js')) {
+    namePlanted = false;
+  }
+  await planted(t, 'a control character in a file name is escaped', namePlanted, () => {
+    const nameResult = runCli(named);
+    assert.equal(nameResult.status, 1);
+    assert.ok(!nameResult.stderr.includes('\u0001'), nameResult.stderr);
+    assert.ok(nameResult.stderr.includes('bad\\u0001name.js'), nameResult.stderr);
+  });
 });
 
 test('checkFiles compiles in order and reports the first failure', (t) => {
@@ -283,11 +309,11 @@ test('the file-type inventory admits only the stated types and placements', (t) 
   }
 });
 
-test('case collisions and Windows-uncheckoutable names are refused', (t) => {
+test('case collisions and Windows-uncheckoutable names are refused', async (t) => {
   // Names whose lowercased NFC forms match cannot both be
   // checked out on a case-insensitive filesystem. Where
-  // the filesystem itself merges a pair, there is nothing
-  // to plant.
+  // the filesystem itself merges a pair, that pair's
+  // subtest is skipped.
   for (const [first, second] of [
     ['Foo.js', 'foo.js'],
     ['café.js'.normalize('NFC'), 'café.js'.normalize('NFD')],
@@ -297,14 +323,17 @@ test('case collisions and Windows-uncheckoutable names are refused', (t) => {
     write(dir, first, '');
     write(dir, second, '');
     const parent = path.join(dir, path.dirname(first));
-    if (fs.readdirSync(parent).length === 2) {
-      assert.throws(() => scanTree(dir), /collides with/, `${first} / ${second}`);
-    }
+    await planted(
+      t,
+      `${first} collides with ${second}`,
+      fs.readdirSync(parent).length === 2,
+      () => assert.throws(() => scanTree(dir), /collides with/, `${first} / ${second}`)
+    );
   }
   // Reserved device names (any case, any extension),
   // characters Windows forbids, and trailing dots/spaces
   // Windows strips. Planting one may itself fail on
-  // Windows; there it is not exercised.
+  // Windows; there that name's subtest is skipped.
   for (const rel of [
     'CON.js',
     'PRN.js',
@@ -336,16 +365,19 @@ test('case collisions and Windows-uncheckoutable names are refused', (t) => {
   ]) {
     const dir = tempDir(t, 'check-syntax-windows-');
     write(dir, 'a.js', '');
+    let canPlant = true;
     try {
       write(dir, rel, '');
     } catch {
-      continue;
+      canPlant = false;
     }
-    if (!fs.readdirSync(dir).includes(rel)) continue;
-    assert.throws(
-      () => scanTree(dir),
-      /Windows reserved name|Windows forbids/,
-      JSON.stringify(rel)
+    if (canPlant && !fs.readdirSync(dir).includes(rel)) canPlant = false;
+    await planted(t, `${JSON.stringify(rel)} is refused`, canPlant, () =>
+      assert.throws(
+        () => scanTree(dir),
+        /Windows reserved name|Windows forbids/,
+        JSON.stringify(rel)
+      )
     );
   }
   // COM0/LPT0 are not reserved names, and characters

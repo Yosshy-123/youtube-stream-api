@@ -232,6 +232,11 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
     // Drop an expired source's fetch-result entry, only the
     // exact value that round read or stored.
     deleteSource: (clientKey, id, data) => cache.deleteIf(cacheKey(clientKey, id), data),
+    // Keep a partial set's non-whole source only to the
+    // stated bound, only the exact value that round read or
+    // stored (cache.js's capExpiryIf).
+    capSourceExpiry: (clientKey, id, data, expiresAt) =>
+      cache.capExpiryIf(cacheKey(clientKey, id), data, expiresAt),
   };
 }
 

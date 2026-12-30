@@ -53,8 +53,9 @@ const REQUEST_TIMEOUT_MS = 90_000;
 // Inbound connections held at once, idle ones included;
 // past it Node destroys the excess connection unanswered.
 // Together with the per-socket request cap and the handler
-// admission cap (app.js), this bounds the sockets, records
-// and retained request state a connection flood can hold.
+// admission cap (app.js, held to each answer's flush), this
+// bounds the sockets, records, retained request state and
+// retained answer bodies a connection flood can hold.
 // Design choice.
 const MAX_CONNECTIONS = 512;
 // A tracked response (handler, 417 or raw answer) that has
@@ -263,9 +264,11 @@ function handleRequest(req, res) {
     res.shouldKeepAlive = false;
   }
   trackInFlight(req.socket, res);
-  // The handler answers, destroys the connection itself
-  // when even the error answer fails, or returns unanswered
-  // on a disconnect, and does not reject (app.js), so no
+  // The handler answers and settles once that answer has
+  // flushed or the connection has closed (its admission
+  // slot is held to then, app.js), destroys the connection
+  // itself when even the error answer fails, or returns
+  // unanswered on a disconnect, and does not reject, so no
   // rejection handler rides here.
   handler(req, res);
   // The handler judges a closing response synchronously on
@@ -283,8 +286,9 @@ function handleRequest(req, res) {
 // is judged like any other request (the handler, the 417
 // answer, closeQueued) instead of getting Node's own empty
 // 400. Inbound admission is bounded here and in app.js:
-// connections by MAX_CONNECTIONS, handler executions by
-// app.js's admission cap, upstream execution by the
+// connections by MAX_CONNECTIONS, handler executions and
+// their retained answer bodies by app.js's admission cap
+// (held to the flush), upstream execution by the
 // concurrency limit, and receiving by the header bound, the
 // per-socket request cap and the timeouts below. Per-caller
 // rate admission for a public deployment still belongs to

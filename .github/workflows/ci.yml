@@ -6,7 +6,15 @@ on:
   pull_request:
     # edited covers retargeting: without it, a pull request
     # retargeted at main keeps the checks computed against its
-    # old base, version bump included.
+    # old base, version bump included. The cost is that
+    # edited also fires on title and body edits, which
+    # change no code: each one reruns the whole matrix and
+    # the version job, and cancel-in-progress below cancels
+    # the pull-request run already in flight, so editing a
+    # title mid-run discards that run's checks and the
+    # required checks wait for the rerun; repeated edits
+    # can keep pushing that wait out. That is accepted for
+    # the retargeting coverage, not free.
     types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
   schedule:
@@ -24,11 +32,19 @@ concurrency:
   # what serializes their release steps.
   # Within a group GitHub keeps one pending run: a newer run
   # replaces the pending one, and only a pull-request run in
-  # progress is cancelled. Replacement loses nothing: a
-  # superseded pull request's checks are stale, and the push
-  # run that replaces a pending one rescans the whole version
-  # history, so it creates whatever releases the replaced run
-  # would have.
+  # progress is cancelled. What replacement can lose is
+  # bounded, not nothing: a superseded pull request's
+  # checks are stale, and a push run that replaces a
+  # pending push run rescans the whole version history, so
+  # it creates whatever releases the replaced run would
+  # have -- if it gets there. If the replacing run fails
+  # its tests, is cancelled, or never reaches the release
+  # job, the replaced run is not revived: its releases
+  # wait for the next push, dispatch or weekly schedule
+  # run to rescan. A pending workflow_dispatch recovery
+  # run shares the push group, so a push can likewise
+  # replace it, and the recovery then depends on that
+  # push run succeeding instead.
   group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -202,9 +218,13 @@ jobs:
     # scanning the same history at once would race to create
     # the same releases. GitHub keeps one pending job per
     # group, so a newer queued release job replaces the
-    # pending one; that loses nothing, because the job that
-    # does start re-scans the whole history and simply sees
-    # whatever the earlier one created as existing. Queueing
+    # pending one. The job that does start re-scans the
+    # whole history and simply sees whatever the earlier
+    # one created as existing, so a replaced pending job's
+    # releases are created by its replacement -- unless
+    # that job then fails or is cancelled, in which case
+    # they wait for the next run's rescan, as at the
+    # workflow level above. Queueing
     # every pending job (queue: max) would only repeat that
     # rescan, so the single pending slot is deliberate.
     concurrency:

@@ -50,16 +50,27 @@ const noHandlingGroup = process.platform === 'win32' && 'SIGTERM handling and pr
 const noFakeGh = process.platform === 'win32' && 'fake gh shell script is not executable on Windows';
 const noTrap = process.platform === 'win32' && 'SIGTERM trapping is POSIX semantics';
 
+// Commit labels in the scenarios below are shorthand:
+// cN reaches the script as the 40-hex SHA real git log
+// --format=%H, rev-parse, ls-remote and gh --target all
+// carry, so the fake's wire shape is git's, not a label
+// only the fake and the script could agree on. A label
+// that is not cN (the hostile log line) passes through
+// as written, deliberately.
+const shaOf = (n) => String(n).padStart(40, '0');
+const commitSha = (label) =>
+  /^c\d+$/.test(label) ? shaOf(label.slice(1)) : label;
+
 // A scripted runner: history is a list of [commit,
 // version|null] (null = package.json missing there, so git
 // show fails), releases maps tag -> 'exists' | 'draft' |
 // { isDraft, isPrerelease }, annotatedTags lists existing
-// releases whose tag is annotated, tags lists tags present
-// without a release. Created releases join the map, so the Latest
-// lookup answers like GitHub's: the highest published stable
-// tag, or a 404 when there is none. Every gh/git invocation
-// is recorded. History defaults to c1 at 1.0.0, then c2
-// at 1.1.0.
+// releases whose tag is annotated, tags lists lightweight
+// tags present without a release. Created releases join
+// the map, so the Latest lookup answers like GitHub's:
+// the highest published stable tag, or a 404 when there
+// is none. Every gh/git invocation is recorded. History
+// defaults to c1 at 1.0.0, then c2 at 1.1.0.
 function fakeRun({
   history = [['c1', '1.0.0'], ['c2', '1.1.0']],
   releases = {},
@@ -83,7 +94,9 @@ function fakeRun({
   mainError = null,
   mainStdout = null,
 }) {
-  const headSha = 'a'.repeat(40);
+  // HEAD is the last history commit, as rev-parse HEAD
+  // reports it when that commit is the tip.
+  const headSha = commitSha(history[history.length - 1][0]);
   const calls = [];
   const envs = [];
   const known = new Map(Object.entries(releases));
@@ -110,12 +123,14 @@ function fakeRun({
       return ok(headSha + '\n');
     }
     if (command === 'git' && args[0] === 'log') {
-      return ok(history.map(([c]) => c).join('\n') + '\n');
+      return ok(history.map(([c]) => commitSha(c)).join('\n') + '\n');
     }
     if (command === 'git' && args[0] === 'show') {
       const commit = args[1].split(':')[0];
       const entry =
-        commit === 'HEAD' ? history[history.length - 1] : history.find(([c]) => c === commit);
+        commit === 'HEAD'
+          ? history[history.length - 1]
+          : history.find(([c]) => commitSha(c) === commit);
       if (!entry || entry[1] === null) return fail(128, 'fatal');
       return ok(JSON.stringify({ version: entry[1] }));
     }
@@ -128,6 +143,7 @@ function fakeRun({
       // names the tag object, the peeled line the commit
       // it resolves to.
       const lines = [];
+      let tagObject = 0;
       for (const tag of known.keys()) {
         let target;
         if (tag in tagTargets) {
@@ -138,15 +154,28 @@ function fakeRun({
         }
         if (!target) continue;
         if (annotatedTags.includes(tag)) {
-          lines.push(`${'e'.repeat(40)}\trefs/tags/${tag}`);
-          lines.push(`${target}\trefs/tags/${tag}^{}`);
+          // Each annotated tag has its own tag object,
+          // distinct from every commit here.
+          const object = (0xd000 + tagObject++).toString(16).padStart(40, '0');
+          lines.push(`${object}\trefs/tags/${tag}`);
+          lines.push(`${commitSha(target)}\trefs/tags/${tag}^{}`);
         } else {
-          lines.push(`${target}\trefs/tags/${tag}`);
+          lines.push(`${commitSha(target)}\trefs/tags/${tag}`);
         }
       }
-      for (const tag of tags) lines.push(`${'a'.repeat(40)}\trefs/tags/${tag}`);
-      // An annotated tag also lists its peeled line.
-      if (tags.length > 0) lines.push(`${'b'.repeat(40)}\trefs/tags/${tags[0]}^{}`);
+      // A stray lightweight tag names a commit of its
+      // own -- distinct per tag, and no peeled line,
+      // which only an annotated tag lists.
+      tags.forEach((tag, i) => {
+        const target = (0xf000 + i).toString(16).padStart(40, '0');
+        lines.push(`${target}\trefs/tags/${tag}`);
+      });
+      // ls-remote lists refs in refname order.
+      lines.sort((a, b) => {
+        const refA = a.split('\t')[1];
+        const refB = b.split('\t')[1];
+        return refA < refB ? -1 : refA > refB ? 1 : 0;
+      });
       return ok(lines.join('\n') + (lines.length ? '\n' : ''));
     }
     if (command === 'gh' && args[0] === 'api' && args.some((a) => a.includes('/releases?'))) {
@@ -226,7 +255,7 @@ test('missing releases are created oldest first, existing ones skipped', async (
   await createReleases({ run, ...quiet });
   assert.deepEqual(creates(calls), [[
     'gh', 'release', 'create', 'v1.2.0',
-    '--target', 'c3', '--title', 'v1.2.0', '--latest',
+    '--target', shaOf(3), '--title', 'v1.2.0', '--latest',
     '--generate-notes', '--notes-start-tag', 'v1.1.0',
   ]]);
 });
@@ -239,14 +268,15 @@ test('every subprocess argv is pinned exactly in the fake scenarios', async () =
   // field -- would pass here and fail, or silently
   // misread, in production. Two scenarios cover every call
   // shape: one creating (no Latest read-back) and one
-  // repairing Latest; both list tags before creating.
+  // repairing Latest (creating nothing); both list tags
+  // before that tail.
   // The call sequence both scenarios share, through the
   // releases listing; each scenario's own tail follows it.
   const expectedPrefix = [
       ['git', 'rev-parse', '--is-shallow-repository'],
       ['git', 'log', '--first-parent', '--no-show-signature', '--reverse', '--format=%H', '--', ':(top)package.json'],
       ['git', 'show', 'HEAD:package.json'],
-      ['git', 'show', 'c1:package.json'],
+      ['git', 'show', `${shaOf(1)}:package.json`],
       ['git', 'rev-parse', 'HEAD'],
       ['gh', 'api', 'repos/:owner/:repo/git/ref/heads/main', '--jq', '.object.sha'],
       [
@@ -263,7 +293,7 @@ test('every subprocess argv is pinned exactly in the fake scenarios', async () =
     ['git', 'ls-remote', '--tags', 'https://github.com/owner/repo.git'],
     [
       'gh', 'release', 'create', 'v1.1.0',
-      '--target', 'c2', '--title', 'v1.1.0', '--latest',
+      '--target', shaOf(2), '--title', 'v1.1.0', '--latest',
       '--generate-notes', '--notes-start-tag', 'v1.0.0',
     ],
   ]);
@@ -386,7 +416,10 @@ test('an existing release with a missing or mispointed tag stops the scan', asyn
   });
   await assert.rejects(
     createReleases({ run: mispointed.run, ...quiet }),
-    /tag v1\.0\.0 points at c2, not the first commit stating 1\.0\.0 \(c1\)/
+    new RegExp(
+      `tag v1\\.0\\.0 points at ${shaOf(2)}, not the first commit ` +
+        `stating 1\\.0\\.0 \\(${shaOf(1)}\\)`
+    )
   );
   assert.equal(creates(mispointed.calls).length, 0);
 });
@@ -482,7 +515,7 @@ test('a malformed package.json is skipped in history, fatal at HEAD', async () =
   const warnings = [];
   const historical = fakeRun({ history: [['c1', '0.9.0'], ['c2', '1.0.0']] });
   await createReleases({
-    run: malformedAt(historical, 'c1'),
+    run: malformedAt(historical, shaOf(1)),
     ...quiet,
     warn: (m) => warnings.push(m),
   });
@@ -504,7 +537,7 @@ test('a version that reappears keeps its first commit as target', async () => {
   const versions = await collectVersions(run, () => {});
   assert.deepEqual(
     versions.map((v) => [v.version, v.commit]),
-    [['1.0.0', 'c1'], ['1.1.0', 'c2']]
+    [['1.0.0', shaOf(1)], ['1.1.0', shaOf(2)]]
   );
 });
 
@@ -523,11 +556,11 @@ test('an invalid version at HEAD fails even when HEAD did not touch package.json
   // historical.
   const history = [['c1', '1.0.0'], ['c2', 'oops'], ['c3', 'oops']];
   const { run, calls } = fakeRun({ history });
-  // The log lists only c1 and c2, as git log -- package.json
-  // would when HEAD did not touch the file.
+  // The log lists only the first two commits, as git log
+  // -- package.json would when HEAD did not touch the file.
   const wrapped = async (command, args) => {
     if (command === 'git' && args[0] === 'log') {
-      return { code: 0, stdout: 'c1\nc2\n', stderr: '' };
+      return { code: 0, stdout: `${shaOf(1)}\n${shaOf(2)}\n`, stderr: '' };
     }
     return run(command, args);
   };
@@ -1162,11 +1195,12 @@ test('the default runner starts from an allowlisted environment', async () => {
   // as part of the set. The set is only what a child needs
   // to start, plus the locale its messages are read in.
   // The construction is judged by behavior as well: the
-  // child's environment key set must be exactly that list
-  // (plus explicit overrides and the names the platform
-  // itself adds past the stated environment, below), so
-  // the builder reaching past the list for any name, or
-  // setting a constant of its own, fails here.
+  // child's environment must be exactly that list, values
+  // included (plus explicit overrides and the names the
+  // platform itself adds past the stated environment,
+  // below), so the builder reaching past the list for any
+  // name, setting a constant of its own, or rewriting an
+  // allowlisted value fails here.
   assert.deepEqual([...CHILD_ENV_KEYS].sort(), [
     'APPDATA',
     'ComSpec',
@@ -1184,6 +1218,19 @@ test('the default runner starts from an allowlisted environment', async () => {
     'windir',
   ]);
   const ambient = {
+    // Allowlisted names carry sentinel values, so their
+    // arrival is judged on every platform, not only where
+    // the ambient environment happens to set them. PATH
+    // and the Windows startup names keep their real
+    // values, which the child needs to start.
+    HOME: '/sentinel/home',
+    LANG: 'sentinel-lang',
+    LC_ALL: 'sentinel-lc-all',
+    TMPDIR: '/sentinel/tmpdir',
+    TEMP: '/sentinel/temp',
+    TMP: '/sentinel/tmp',
+    APPDATA: '/sentinel/appdata',
+    USERPROFILE: '/sentinel/userprofile',
     CREATE_RELEASES_TEST_GONE: 'present',
     NODE_OPTIONS: '--no-warnings',
     GIT_DIR: '/evil',
@@ -1227,31 +1274,36 @@ test('the default runner starts from an allowlisted environment', async () => {
   const result = await withEnv(ambient, () =>
     defaultRun(
       process.execPath,
-      [
-        '-e',
-        'console.log(' +
-          'process.env.CREATE_RELEASES_TEST_SET + "|" +' +
-          'Boolean(process.env.PATH) + "|" +' +
-          'Object.keys(process.env).sort().join(","))',
-      ],
+      ['-e', 'console.log(JSON.stringify(process.env))'],
       { CREATE_RELEASES_TEST_SET: 'set' },
       { timeoutMs: 10000 }
     )
   );
   assert.equal(result.code, 0, result.stderr);
-  // The override lands and PATH is inherited from the
-  // allowlist, and the child's key set is exactly the
-  // allowlist keys present in the ambient environment plus
-  // the explicit override and the platform's own names
-  // above: an addition the builder makes on its own --
-  // copying an ambient name past the list, or setting a
-  // constant -- appears as an extra key here whatever
-  // its name is, rather than only when it is one of a
-  // listed few.
-  assert.equal(
-    result.stdout.trim(),
-    `set|true|${expectedKeys.join(',')}`
-  );
+  // The child's key set is exactly the allowlist keys
+  // present in the ambient environment plus the explicit
+  // override and the platform's own names above: an
+  // addition the builder makes on its own -- copying an
+  // ambient name past the list, or setting a constant --
+  // appears as an extra key here whatever its name is,
+  // rather than only when it is one of a listed few.
+  // Every value but the platform's own is judged too:
+  // the override lands as stated and each allowlisted
+  // value arrives as the ambient one, so a builder that
+  // rewrote a value in place (a constant HOME, a trimmed
+  // PATH) under the same key set fails here as well.
+  const childEnvSeen = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(childEnvSeen).sort(), expectedKeys);
+  for (const key of expectedKeys) {
+    if (platformKeys.includes(key)) continue;
+    const expected =
+      key === 'CREATE_RELEASES_TEST_SET'
+        ? 'set'
+        : key in ambient
+          ? ambient[key]
+          : process.env[key];
+    assert.equal(childEnvSeen[key], expected, `${key} value`);
+  }
 });
 
 test('the default runner deletes an undefined environment override', async () => {
@@ -1281,9 +1333,17 @@ test('the CLI entry creates releases through real git and a fake gh', { skip: no
   // would need. The history scan runs real git; the tag
   // check names its explicit https URL, which no local
   // repository can answer, so the git shim answers that
-  // one call (no tags) and delegates the rest to real git,
-  // recording the argv and isolation environment it was
-  // handed.
+  // one call (no tags) and delegates the rest to real git.
+  // Both shims record every call's argv and the whole
+  // override-relevant environment they were handed, with
+  // <unset> spelled out, so the real CLI path judges the
+  // same exact override sets the scripted runner test
+  // judges -- not only the two ls-remote names and
+  // GH_REPO. The CLI's own ambient environment below
+  // carries hostile values for every one of those names,
+  // so an override that merely inherited, or a name the
+  // allowlist leaked, records the hostile value instead
+  // of the stated one.
   const dir = tempDir(t, 'create-releases-cli-');
   const git = gitIn(dir);
   git(['init', '-b', 'main']);
@@ -1309,12 +1369,24 @@ test('the CLI entry creates releases through real git and a fake gh', { skip: no
     });
   assert.ok(realGit, 'git on PATH');
   const gitCallsFile = path.join(dir, 'git-calls.txt');
+  const gitEnvEcho =
+    'echo "GIT_DIR=${GIT_DIR-<unset>}|' +
+    'GIT_ALLOW_PROTOCOL=${GIT_ALLOW_PROTOCOL-<unset>}|' +
+    'GIT_CONFIG_NOSYSTEM=${GIT_CONFIG_NOSYSTEM-<unset>}|' +
+    'GIT_CONFIG_GLOBAL=${GIT_CONFIG_GLOBAL-<unset>}|' +
+    'GIT_CONFIG_COUNT=${GIT_CONFIG_COUNT-<unset>}|' +
+    'GIT_CONFIG_KEY_0=${GIT_CONFIG_KEY_0-<unset>}|' +
+    'GIT_CONFIG_VALUE_0=${GIT_CONFIG_VALUE_0-<unset>}|' +
+    'GIT_WORK_TREE=${GIT_WORK_TREE-<unset>}|' +
+    'GH_TOKEN=${GH_TOKEN-<unset>}|' +
+    'GH_REPO=${GH_REPO-<unset>}|' +
+    'GH_HOST=${GH_HOST-<unset>}|$*"';
   fs.writeFileSync(
     path.join(bin, 'git'),
     [
       '#!/bin/sh',
+      `${gitEnvEcho} >> "${gitCallsFile}"`,
       'if [ "$1" = "ls-remote" ]; then',
-      `  echo "GIT_DIR=$GIT_DIR GIT_ALLOW_PROTOCOL=$GIT_ALLOW_PROTOCOL $*" >> "${gitCallsFile}"`,
       '  exit 0',
       'fi',
       `exec ${JSON.stringify(realGit)} "$@"`,
@@ -1327,9 +1399,15 @@ test('the CLI entry creates releases through real git and a fake gh', { skip: no
     path.join(bin, 'gh'),
     [
       '#!/bin/sh',
-      `echo "GH_REPO=$GH_REPO $*" >> "${callsFile}"`,
+      'echo "GH_REPO=${GH_REPO-<unset>}|GH_HOST=${GH_HOST-<unset>}|' +
+        'GH_TOKEN=${GH_TOKEN-<unset>}|GIT_DIR=${GIT_DIR-<unset>}|' +
+        'GIT_CONFIG_COUNT=${GIT_CONFIG_COUNT-<unset>}|' +
+        'GITHUB_REPOSITORY=${GITHUB_REPOSITORY-<unset>}|' +
+        `GITHUB_TOKEN=\${GITHUB_TOKEN-<unset>}|$*" >> "${callsFile}"`,
       'case "$*" in',
-      '  *"/git/ref/heads/main"*) git rev-parse HEAD ;;',
+      // Real git by absolute path: the shim's own lookup
+      // is not a call the script made and must not record.
+      `  *"/git/ref/heads/main"*) ${JSON.stringify(realGit)} rev-parse HEAD ;;`,
       '  *"/releases?"*) ;;',
       '  "release create"*) ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
@@ -1345,18 +1423,64 @@ test('the CLI entry creates releases through real git and a fake gh', { skip: no
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
       GH_TOKEN: 'cli-test-token',
       GITHUB_REPOSITORY: 'owner/repo',
+      // Hostile ambient values for every recorded name:
+      // none may reach a subprocess except as the stated
+      // override that replaces it.
+      GH_REPO: 'evil/evil',
+      GH_HOST: 'evil.example.com',
+      GITHUB_TOKEN: 'evil-token',
+      GIT_DIR: '/evil',
+      GIT_WORK_TREE: '/evil',
+      GIT_ALLOW_PROTOCOL: 'file',
+      GIT_CONFIG_NOSYSTEM: '0',
+      GIT_CONFIG_GLOBAL: '/evil/gitconfig',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.fsmonitor',
+      GIT_CONFIG_VALUE_0: 'evil',
     },
     timeoutMs: 30_000,
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /created release v1\.0\.0/);
-  const ghCalls = fs.readFileSync(callsFile, 'utf8');
-  assert.match(ghCalls, /GH_REPO=owner\/repo api repos\/:owner\/:repo\/git\/ref\/heads\/main/);
-  assert.match(ghCalls, /GH_REPO=owner\/repo release create v1\.0\.0 .*--latest( |$)/m);
-  assert.equal(
-    fs.readFileSync(gitCallsFile, 'utf8'),
-    'GIT_DIR=/dev/null GIT_ALLOW_PROTOCOL=https ' +
-      'ls-remote --tags https://github.com/owner/repo.git\n'
+  const ghPrefix =
+    'GH_REPO=owner/repo|GH_HOST=github.com|GH_TOKEN=cli-test-token|' +
+    'GIT_DIR=<unset>|GIT_CONFIG_COUNT=<unset>|' +
+    'GITHUB_REPOSITORY=<unset>|GITHUB_TOKEN=<unset>|';
+  const ghCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
+  assert.equal(ghCalls.length, 3, ghCalls.join('\n'));
+  for (const line of ghCalls) {
+    assert.ok(line.startsWith(ghPrefix), line);
+  }
+  assert.match(ghCalls[0], /api repos\/:owner\/:repo\/git\/ref\/heads\/main/);
+  assert.match(ghCalls[2], /release create v1\.0\.0 .*--latest( |$)/);
+  const gitLocalPrefix =
+    'GIT_DIR=<unset>|GIT_ALLOW_PROTOCOL=<unset>|' +
+    'GIT_CONFIG_NOSYSTEM=1|GIT_CONFIG_GLOBAL=/dev/null|' +
+    'GIT_CONFIG_COUNT=<unset>|GIT_CONFIG_KEY_0=<unset>|' +
+    'GIT_CONFIG_VALUE_0=<unset>|GIT_WORK_TREE=<unset>|' +
+    'GH_TOKEN=<unset>|GH_REPO=<unset>|GH_HOST=<unset>|';
+  const basic = Buffer.from('x-access-token:cli-test-token').toString('base64');
+  const gitRemotePrefix =
+    'GIT_DIR=/dev/null|GIT_ALLOW_PROTOCOL=https|' +
+    'GIT_CONFIG_NOSYSTEM=1|GIT_CONFIG_GLOBAL=/dev/null|' +
+    'GIT_CONFIG_COUNT=1|' +
+    'GIT_CONFIG_KEY_0=http.https://github.com/.extraheader|' +
+    `GIT_CONFIG_VALUE_0=AUTHORIZATION: basic ${basic}|` +
+    'GIT_WORK_TREE=<unset>|GH_TOKEN=<unset>|' +
+    'GH_REPO=<unset>|GH_HOST=<unset>|';
+  const gitCalls = fs.readFileSync(gitCallsFile, 'utf8').trim().split('\n');
+  // The shallow check, log, HEAD show and HEAD rev-parse
+  // are local; only ls-remote carries the remote set.
+  assert.equal(gitCalls.length, 5, gitCalls.join('\n'));
+  for (const line of gitCalls) {
+    const prefix = line.includes('|ls-remote ') ? gitRemotePrefix : gitLocalPrefix;
+    assert.ok(line.startsWith(prefix), line);
+  }
+  assert.ok(
+    gitCalls.some((line) =>
+      line.endsWith('|ls-remote --tags https://github.com/owner/repo.git')
+    ),
+    gitCalls.join('\n')
   );
 
   // Without GITHUB_REPOSITORY the CLI fails before git is

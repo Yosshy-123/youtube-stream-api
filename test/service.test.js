@@ -1333,6 +1333,36 @@ test('every route throwing internally surfaces the first in route order', async 
   );
 });
 
+test('an abort round records the internal error hidden beside it', async () => {
+  // VISIONOS fails internally at once; ANDROID_VR hangs
+  // until the disconnect aborts the round. The round
+  // surfaces the abort alone, so the completed internal
+  // failure beside it surfaces nowhere -- exactly as beside
+  // a usable sibling, it is recorded once, not hidden by
+  // the abort ending the round before assembly.
+  const svc = makeService(async (id, name, session, options) => {
+    if (name === 'VISIONOS') throw new Error('visionos internal error');
+    return hangOnAbort(options.signal);
+  });
+  const realError = console.error;
+  const logged = [];
+  console.error = (e) => logged.push(e);
+  try {
+    const controller = new AbortController();
+    const pending = svc.getStreams('ABCDEFGHIJK', { signal: controller.signal });
+    await flush();
+    controller.abort();
+    await assert.rejects(pending, (e) => e.name === 'AbortError');
+    // The subscriber settles at the abort; the round's own
+    // finalization, which records the hidden error, lands
+    // as the round unwinds behind it.
+    await waitFor(() => logged.length === 1, 'the hidden internal error to be recorded');
+  } finally {
+    console.error = realError;
+  }
+  assert.deepEqual(logged.map((e) => e.message), ['visionos internal error']);
+});
+
 test('an assembly throw after finalization finalizes the round once', async () => {
   // VISIONOS answers video-only from cache, ANDROID_VR
   // refuses fresh, and IOS complements the missing audio.
