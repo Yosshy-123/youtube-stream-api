@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { runSync, tempDir, withEnv, realSleep, waitFor } = require('../test-helpers/common');
+const { runSync, tempDir, withEnv, realSleep, waitFor, raceTimeout } = require('../test-helpers/common');
 const {
   CHILD_ENV_KEYS,
   childEnv,
@@ -594,11 +594,11 @@ test('an invalid version at HEAD fails even when HEAD did not touch package.json
   const { run, calls } = fakeRun({ history });
   // The log lists only the first two commits, as git log
   // -- package.json would when HEAD did not touch the file.
-  const wrapped = async (command, args) => {
+  const wrapped = async (command, args, env) => {
     if (command === 'git' && args[0] === 'log') {
       return { code: 0, stdout: `${shaOf(1)}\n${shaOf(2)}\n`, stderr: '' };
     }
-    return run(command, args);
+    return run(command, args, env);
   };
   await assert.rejects(createReleases({ run: wrapped, ...quiet }), /at HEAD/);
   assert.equal(creates(calls).length, 0);
@@ -770,6 +770,37 @@ test('the default runner kills a subprocess that outlives its timeout', async ()
   const result = await runChild('setTimeout(() => {}, 10000)', { timeoutMs: 500 });
   assert.equal(result.code, 1);
   assert.match(result.stderr, /timed out after 500ms/);
+});
+
+test('the default runner timeout is 60s when the options are omitted', async (t) => {
+  // Judged on a mocked clock, so the 60s bound is crossed
+  // by ticking, not by waiting it out: still pending one
+  // millisecond short of it, timed out on it, with the
+  // verdict naming the bound. The race bounds the wait
+  // for the close, so a loosened default fails here
+  // instead of sitting out the child's own sleep; the
+  // sleep outlasts the real time this test takes either
+  // way, so only the runner's timer can settle it.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const pending = defaultRun(
+      process.execPath,
+      ['-e', 'setTimeout(() => {}, 10000)'],
+      { NODE_V8_COVERAGE: '' }
+    );
+    let settled = false;
+    pending.then(() => { settled = true; });
+    t.mock.timers.tick(59_999);
+    await realSleep(50);
+    assert.equal(settled, false, 'still pending short of the 60s default');
+    t.mock.timers.tick(1);
+    const result = await raceTimeout(pending, 5_000, null);
+    assert.ok(result, 'the 60s default timeout settles the run');
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /timed out after 60000ms/);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('the default runner timeout bounds a SIGTERM-trapping child and its grandchild', { skip: noTrapGroup }, async () => {
@@ -1716,6 +1747,23 @@ test('the default runner still times out when the group kill fails', { skip: noP
   } finally {
     process.kill = realKill;
   }
+});
+
+test('the default runner output limit is 16MiB when the options are omitted', async () => {
+  // One byte past the default limit, with no options
+  // stated: the run fails with the overflow verdict
+  // naming the limit and keeps exactly the limit's
+  // worth, so a loosened or tightened default moves the
+  // kept length or the verdict and fails here.
+  const limit = 16 * 1_024 * 1_024;
+  const result = await defaultRun(
+    process.execPath,
+    ['-e', `require("node:fs").writeSync(1, "x".repeat(${limit + 1}))`],
+    { NODE_V8_COVERAGE: '' }
+  );
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout.length, limit);
+  assert.match(result.stderr, /output exceeded the 16777216-byte limit/);
 });
 
 test('the default runner keeps output exactly at the maxBuffer limit and truncates past it', async () => {

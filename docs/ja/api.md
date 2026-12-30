@@ -92,7 +92,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（watch URLの `v` �
 |---|---|---|
 | `id` | string | 動画ID |
 | `title` | string \| null | 動画タイトル。[経路の優先順位](architecture.md#用語)で、組み立て時点で有効な経路のうち最初に空でない文字列を述べる経路の値をそのまま使います。空文字列だけの場合は `""`、どれもなければ `null` |
-| `duration` | number \| null | 秒単位の長さ。`title` と同じ順序でフォールバックし、使える値がなければ `null` |
+| `duration` | number \| null | 秒単位の長さ。`title` と同じ順序で、使える値を述べる最初の経路へフォールバックします。0や負の値も述べた値としてそのまま返し、後行の経路へはフォールバックしません。使える値がなければ `null` |
 | `expiresInSeconds` | number | 有効期間（秒） |
 | `streams` | object | ストリーム一覧（下記の2グループ） |
 

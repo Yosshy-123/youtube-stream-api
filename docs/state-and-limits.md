@@ -45,7 +45,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Counted size of a received request's URL and headers | The same header-size bound as the upstream row above, counted over the URL instead of a reason phrase; see [Errors](api.md#errors) for the number and the counted-size definition (reaching the bound gives 431) |
 | CONNECT response headers | Cumulative 128 KiB including interim responses |
 | CONNECT + TLS handshake | 10 seconds (or a shorter request deadline if there is one) |
-| Formats per route | No limit (bounded by the player response body limit). The cost is synchronous shaping time that grows with the stated count: a response near the byte cap stating on the order of a hundred thousand minimal formats blocks the event loop for on the order of a second across classification, copying, shaping and serialization, delaying other requests meanwhile. A count cap would instead drop formats upstream stated |
+| Formats per route | No limit (bounded by the player response body limit). The cost is synchronous shaping time that grows with the stated count: a response near the byte cap stating on the order of two hundred thousand minimal formats takes on the order of a second of synchronous time in total across classification, copying, shaping and serialization (the exact time depends on the machine), delaying other requests meanwhile. A count cap would instead drop formats upstream stated |
 | Draining of non-200 response bodies | Up to 64 KiB / 100 ms |
 
 ## How cache expiries are decided

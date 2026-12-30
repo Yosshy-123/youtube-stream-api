@@ -479,12 +479,23 @@ test('a plain response does not wait for the gzip work beside it', async () => {
         headers: { 'accept-encoding': 'gzip' },
         res: gzipRes,
       });
-      await callHandler(handle, { res: plainRes });
+      // Raced: a plain answer that waited for the held
+      // compression would hang here, as the release below
+      // is only reached past it.
+      await raceTimeout(
+        callHandler(handle, { res: plainRes }),
+        5_000,
+        () => { throw new Error('plain answer still pending behind the held gzip'); }
+      );
       assert.equal(plainRes.code, 200);
       assert.equal(plainRes.headers['Content-Encoding'], undefined);
       assert.equal(gzipRes.code, null, 'gzip answer still pending');
       releaseGzip();
-      await gzipDone;
+      await raceTimeout(
+        gzipDone,
+        5_000,
+        () => { throw new Error('gzip answer still pending after release'); }
+      );
     }
   );
   assert.equal(gzipRes.headers['Content-Encoding'], 'gzip');
@@ -716,7 +727,14 @@ test('handler admission: past 128 concurrent executions, 503 closing, no service
     return { res, pending: callHandler(handle, { res }) };
   });
   assert.equal(calls, 128, 'every admitted execution reached the service');
-  const excess = await callHandler(handle);
+  // Every wait in this test is raced: an answer whose
+  // flush never settles the handler fails here in
+  // seconds instead of hanging to the test timeout.
+  const excess = await raceTimeout(
+    callHandler(handle),
+    5_000,
+    () => { throw new Error('turned-away answer still pending'); }
+  );
   assert.equal(excess.code, 503);
   assert.deepEqual(JSON.parse(excess.body.toString()), { error: 'server busy' });
   assert.equal(excess.headers.Connection, 'close');
@@ -724,11 +742,19 @@ test('handler admission: past 128 concurrent executions, 503 closing, no service
   assert.equal(excess.shouldKeepAlive, false, 'the turned-away connection closes');
   assert.equal(calls, 128, 'the turned-away request spent no round');
   gate.resolve();
-  await Promise.all(admitted.map(({ pending }) => pending));
+  await raceTimeout(
+    Promise.all(admitted.map(({ pending }) => pending)),
+    5_000,
+    () => { throw new Error('admitted executions still pending'); }
+  );
   assert.ok(admitted.every(({ res }) => res.code === 200), 'admitted executions answer');
   // Slots free as executions settle: the next request is
   // admitted and answered, not turned away.
-  const after = await callHandler(handle);
+  const after = await raceTimeout(
+    callHandler(handle),
+    5_000,
+    () => { throw new Error('answer after the gate still pending'); }
+  );
   assert.equal(after.code, 200);
   assert.equal(calls, 129);
 });
@@ -757,20 +783,47 @@ test('handler admission is held to the answer flush, not the handoff', async () 
     'every admitted answer handed to its response'
   );
   assert.equal(calls, 128);
-  const excess = await callHandler(handle);
+  // Every wait in this test is raced: a flush or close
+  // that never settles its handler fails here in seconds
+  // instead of hanging to the test timeout.
+  const excess = await raceTimeout(
+    callHandler(handle),
+    5_000,
+    () => { throw new Error('turned-away answer still pending'); }
+  );
   assert.equal(excess.code, 503, 'unflushed answers still hold every slot');
   assert.equal(calls, 128, 'the turned-away request spent no round');
   held[0].res.emit('finish');
-  await held[0].pending;
-  const admitted = await callHandler(handle);
+  await raceTimeout(
+    held[0].pending,
+    5_000,
+    () => { throw new Error('flushed answer still pending'); }
+  );
+  const admitted = await raceTimeout(
+    callHandler(handle),
+    5_000,
+    () => { throw new Error('answer after one flush still pending'); }
+  );
   assert.equal(admitted.code, 200, 'one flush frees one slot');
   assert.equal(calls, 129);
   held[1].res.emit('close');
-  await held[1].pending;
-  const afterClose = await callHandler(handle);
+  await raceTimeout(
+    held[1].pending,
+    5_000,
+    () => { throw new Error('closed answer still pending'); }
+  );
+  const afterClose = await raceTimeout(
+    callHandler(handle),
+    5_000,
+    () => { throw new Error('answer after one close still pending'); }
+  );
   assert.equal(afterClose.code, 200, 'a close under an unflushed answer frees its slot');
   for (const { res } of held.slice(2)) res.emit('finish');
-  await Promise.all(held.slice(2).map(({ pending }) => pending));
+  await raceTimeout(
+    Promise.all(held.slice(2).map(({ pending }) => pending)),
+    5_000,
+    () => { throw new Error('flushed answers still pending'); }
+  );
 });
 
 test('disconnect during a gzip wait frees the handler at once', async () => {

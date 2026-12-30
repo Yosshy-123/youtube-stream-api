@@ -105,7 +105,7 @@ The following is an excerpt; the formats included and their values may change be
 |---|---|---|
 | `id` | string | Video ID |
 | `title` | string \| null | Video title, taken from the first route still valid at assembly time in [route priority order](architecture.md#terminology) that states a non-empty string, used unchanged; `""` if only an empty string is stated, `null` if none is |
-| `duration` | number \| null | Length in seconds, falling back in the same order as `title`; `null` if no route states a usable value |
+| `duration` | number \| null | Length in seconds, falling back in the same order as `title` to the first route that states a usable value; a stated 0 or negative value is returned as stated and does not fall back to a later route, and `null` if no route states a usable value |
 | `expiresInSeconds` | number | Validity period in seconds |
 | `streams` | object | Stream list (the two groups below) |
 

@@ -1166,11 +1166,25 @@ test('an upstream 101 upgrade fails at once as 502 and destroys the socket', asy
     };
     req.emit('upgrade', stubHttpRes(101, ''), socket, Buffer.alloc(0));
   }, {}, 30_000); // a deadline far away: settling well before it is the point
+  const controller = new AbortController();
   const started = Date.now();
-  await assert.rejects(
-    () => fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos),
-    (e) => e.code === 502 && e.upstreamStatusCode === undefined
+  // Raced, so a fetch that sits out its deadline fails
+  // here in seconds instead of at the deadline; the
+  // abort then settles that fetch, so its deadline timer
+  // does not hold the process for the rest of the 30s.
+  const outcome = await raceTimeout(
+    fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos, async () => null, controller.signal).then(
+      () => 'resolved',
+      (e) => e
+    ),
+    5_000,
+    'still-pending'
   );
+  if (outcome === 'still-pending') controller.abort();
+  assert.ok(outcome instanceof Error,
+    `an upstream 101 upgrade must fail at once, got ${outcome}`);
+  assert.equal(outcome.code, 502);
+  assert.equal(outcome.upstreamStatusCode, undefined);
   assert.equal(socketDestroyed, 1, 'the upgraded socket is destroyed, not pooled');
   assert.ok(Date.now() - started < 5_000, 'fails at once, not at the fetch deadline');
 });

@@ -71,10 +71,11 @@ const NUMERIC_FINAL_LABEL_RE = /(?:^|\.)(?:\d+|0x[0-9a-f]*)$/;
 // bounds what one source can state, and a cap would drop
 // formats upstream stated. The cost is synchronous shaping
 // time growing with the stated count: a response near the
-// byte cap stating on the order of a hundred thousand
-// minimal formats blocks the event loop for on the order
-// of a second across classification, copying, shaping and
-// serialization, delaying every other request meanwhile.
+// byte cap stating on the order of two hundred thousand
+// minimal formats takes on the order of a second of
+// synchronous time in total across classification, copying,
+// shaping and serialization (the exact time depends on the
+// machine), delaying every other request meanwhile.
 // Null when the kind/subtype head is absent. The container
 // is lower-cased. codecs is the measured spelling's value
 // as stated, or null when that spelling is absent.
