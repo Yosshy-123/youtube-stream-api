@@ -108,14 +108,14 @@ const bigPayloadService = (fields = {}) =>
 
 // One handler call with the ordinary request spelled once: a
 // GET of the usual video id, no headers, a fresh stubRes. The
-// request carries on(), as a real request does: the handler
-// subscribes to its error event when a body is declared. A
-// test states only what it varies, and gets the response back.
+// handler reads only method, url, and headers from the
+// request. A test states only what it varies, and gets the
+// response back.
 const callHandler = async (
   handle,
   { method = 'GET', url = '/api/stream?id=ABCDEFGHIJK', headers = {}, res = stubRes() } = {}
 ) => {
-  await handle({ method, url, headers, on() {} }, res);
+  await handle({ method, url, headers }, res);
   return res;
 };
 

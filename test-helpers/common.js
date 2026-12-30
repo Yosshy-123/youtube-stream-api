@@ -144,13 +144,16 @@ const waitFor = async (cond, what, timeoutMs = 10_000) => {
 // readings move together: Date.now for the test's own
 // assertions, and performance.now, which src/clock.js's
 // internal monotonic clock reads, so the code under test
-// sees the same offset time. Mocking Date.now alone is a
-// wall-clock jump and moves no internal stamp.
+// sees the same offset time. The performance reading stays
+// monotonic, offset from the real one, so a wall-clock step
+// during the run does not jump the internal clock with it.
+// Mocking Date.now alone is a wall-clock jump and moves no
+// internal stamp.
 const withDateOffset = async (offset, fn) => {
   const realNow = Date.now;
   const realPerformanceNow = performance.now;
   Date.now = () => realNow() + offset;
-  performance.now = () => realNow() + offset - performance.timeOrigin;
+  performance.now = () => realPerformanceNow.call(performance) + offset;
   try {
     return await fn((value) => { offset = value; });
   } finally {
