@@ -4,6 +4,7 @@
 const zlib = require('node:zlib');
 const { EventEmitter } = require('node:events');
 const { createHandler } = require('../src/app');
+const { nowMs } = require('../src/clock');
 const { testConfig } = require('./common');
 
 // A minimal response stub: it records the status, headers
@@ -72,9 +73,11 @@ const serviceResult = (fields = {}) => ({
 // The absolute body-cache deadline a complete (or partial)
 // result carries, minted per call: a deadline fixed at module
 // load would expire under a long test run and quietly change
-// what later calls store.
+// what later calls store. Read on the production clock: the
+// wall clock can sit a millisecond ahead of it, which would
+// store a zero-span deadline the handler then serves as a hit.
 const bodyCacheFields = (spanMs = 60_000) => ({
-  bodyCacheUntilAt: Date.now() + spanMs,
+  bodyCacheUntilAt: nowMs() + spanMs,
 });
 
 // A service stub in the shape app.js consumes.

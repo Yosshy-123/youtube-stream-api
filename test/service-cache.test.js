@@ -620,7 +620,7 @@ test('bodyCacheUntilAt is the earliest failure bound when plain and long windows
     const result = await svc.getStreams('ABCDEFGHIJK');
     assert.equal(
       result.bodyCacheUntilAt,
-      Date.now() + 1_000,
+      nowMs() + 1_000,
       'the earliest (plain) bound, not the long one'
     );
   });
