@@ -13,7 +13,7 @@ const { createPlayerClient } = require('../src/player');
 const { createRouteFetcher } = require('../src/route');
 const { createTtlCache } = require('../src/cache');
 const { nowMs } = require('../src/clock');
-const { flush, realSleep, testConfig, waitFor, withDateOffset, withFixedNow, hangOnAbort, stubHttpRes, rejectsCode, rejectsCodeMessage, rejectsCodeMessageIncludes } = require('../test-helpers/common');
+const { flush, realSleep, raceTimeout, testConfig, waitFor, withDateOffset, withFixedNow, hangOnAbort, stubHttpRes, rejectsCode, rejectsCodeMessage, rejectsCodeMessageIncludes } = require('../test-helpers/common');
 const { makeProvider } = require('../test-helpers/session');
 const {
   okAnswer,
@@ -38,10 +38,15 @@ const {
 
 // A route fetcher over a fresh success/failure cache pair,
 // answering each fetch with answer(clientName) and counting
-// fetches; fetchRoute states the one video and route both
+// fetches; fetchRoute states the one video and route the
 // route-level tests below use, bypassing the failure cache
-// only when told to.
-const makeRouteHarness = (answer) => {
+// only when told to. The session resolution and signal are
+// stated only by the abort test; the rest resolve no session
+// on a live signal.
+const makeRouteHarness = (answer, {
+  ensureSession = async () => null,
+  signal = new AbortController().signal,
+} = {}) => {
   let fetches = 0;
   const route = createRouteFetcher({
     fetchPlayer: async (id, client, resolveSession) => {
@@ -55,15 +60,46 @@ const makeRouteHarness = (answer) => {
       maxCharge: testConfig.failureCacheMaxCharge,
     }),
   });
-  const signal = new AbortController().signal;
   const fetchRoute = (bypassFailureCache = false) =>
-    route.fetchRoute('ABCDEFGHIJK', 'visionos', async () => null, {
+    route.fetchRoute('ABCDEFGHIJK', 'visionos', ensureSession, {
       signal,
       bypassFailureCache,
       priorityLane: false,
     });
   return { route, fetchRoute, fetches: () => fetches };
 };
+
+test('abort during session resolution ends the route wait', async () => {
+  // Route-level: the shared session resolution hangs, and
+  // the disconnect must end this route's wait for it at
+  // once, as a no-status abort outcome. The resolution
+  // itself is not cancelled; it is released after the
+  // judgment so the abandoned wait settles either way.
+  const gate = Promise.withResolvers();
+  const controller = new AbortController();
+  let resolutions = 0;
+  const { fetchRoute, fetches } = makeRouteHarness((name) => okData(name), {
+    ensureSession: () => {
+      resolutions++;
+      return gate.promise;
+    },
+    signal: controller.signal,
+  });
+  const pending = fetchRoute();
+  await waitFor(() => resolutions === 1, 'session resolution to start');
+  controller.abort();
+  try {
+    const outcome = await raceTimeout(pending, 1_000, 'still-pending');
+    assert.notEqual(outcome, 'still-pending',
+      'the route wait ended on the abort, not on the resolution');
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.record, null, 'an abort states no outward status');
+    assert.equal(outcome.error.name, 'AbortError');
+    assert.equal(fetches(), 1, 'the one route fetch was the aborted wait');
+  } finally {
+    gate.resolve(sessionOf('v1'));
+  }
+});
 
 test('failure-cache hits do not re-arm the refusal cooldown', async () => {
   // The background replacement is throttled (same session
@@ -251,6 +287,84 @@ test('failure-cache refusals do not spend a session-replacement retry', async ()
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   assert.equal(called.length, fetchesAfterFirst, 'repeat served from the failure cache');
   assert.deepEqual(refreshes, refreshesAfterFirst, 'no session replacement for a cached refusal');
+});
+
+test('cache-only and known-only rounds resolve no session', async () => {
+  // Session resolution is lazy: a round answered wholly
+  // from the fetch-result cache, wholly from the failure
+  // cache, or with its fallback candidates read known-only
+  // spends no provider get() at all. Each first round
+  // resolves once, shared by its routes; the repeat must
+  // not move the count.
+  const countedGetSession = () => {
+    let gets = 0;
+    const base = sessionStub();
+    return {
+      gets: () => gets,
+      session: {
+        get: async () => {
+          gets++;
+          return base.get();
+        },
+        refresh: (old, options) => base.refresh(old, options),
+      },
+    };
+  };
+
+  const completeCount = countedGetSession();
+  const complete = recordingService(async (id, name) => okData(name), {
+    session: completeCount.session,
+  });
+  await complete.svc.getStreams('ABCDEFGHIJK');
+  assert.equal(completeCount.gets(), 1, 'the fetching round resolved once');
+  const completeRepeat = await complete.svc.getStreams('ABCDEFGHIJK');
+  assert.equal(completeRepeat.cached, true, 'the repeat is a complete cache hit');
+  assert.deepEqual(complete.called, ['VISIONOS', 'ANDROID_VR'],
+    'the repeat spent no upstream fetch');
+  assert.equal(completeCount.gets(), 1,
+    'a complete cache hit resolves no session');
+
+  const failureCount = countedGetSession();
+  const failure = recordingService(async () => gone(), {
+    session: failureCount.session,
+  });
+  await rejectsCode(() => failure.svc.getStreams('ABCDEFGHIJK'), 404);
+  assert.equal(failureCount.gets(), 1, 'the fetching round resolved once');
+  await assert.rejects(
+    () => failure.svc.getStreams('ABCDEFGHIJK'),
+    { code: 404, cached: true },
+    'the repeat replays the failure cache'
+  );
+  assert.deepEqual(failure.called, ['VISIONOS', 'ANDROID_VR', 'IOS'],
+    'the repeat spent no upstream fetch');
+  assert.equal(failureCount.gets(), 1,
+    'a failure replay resolves no session');
+
+  // VISIONOS is age-restricted and ANDROID_VR answers
+  // video-only, so the merged set is missing audio and both
+  // completion candidates (IOS, then the producer) are read
+  // known-only under the restriction: no known answer
+  // stands for either, so neither sends. The repeat's main
+  // routes are the failure replay and cache hit pinned
+  // above; the known-only attempts are its only other route
+  // attempts, and they must not resolve a session either.
+  const knownOnlyCount = countedGetSession();
+  const knownOnly = recordingService(async (id, name) => {
+    if (name === 'VISIONOS') return ageRestricted();
+    if (name === 'ANDROID_VR') return videoOnlyData(name);
+    return okData(name);
+  }, { session: knownOnlyCount.session });
+  const first = await knownOnly.svc.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [248]);
+  assert.deepEqual(first.payload.streams.audio, [],
+    'the known-only candidates sent nothing to fill the group');
+  assert.equal(knownOnlyCount.gets(), 1, 'the fetching round resolved once');
+  const repeat = await knownOnly.svc.getStreams('ABCDEFGHIJK');
+  assert.equal(repeat.cached, true, 'the repeat is answered from known answers');
+  assert.deepEqual(knownOnly.called, ['VISIONOS', 'ANDROID_VR'],
+    'the repeat spent no upstream fetch');
+  assert.equal(knownOnlyCount.gets(), 1,
+    'known-only attempts resolve no session');
 });
 
 test('failures completed before a disconnect are still failure-cached', async () => {
@@ -1258,7 +1372,7 @@ test('a source stating non-positive expiresInSeconds is a failed fetch', async (
   const { svc: allExpired, called: fetches } = recordingService(async (id, name) => okData(name, '-10'));
   await rejectsCode(() => allExpired.getStreams('ABCDEFGHIJK'), 502);
   const afterFail = fetches.length;
-  assert.ok(afterFail >= 4, 'all four clients were tried');
+  assert.equal(afterFail, 4, 'all four clients were tried once each');
   await assert.rejects(() => allExpired.getStreams('ABCDEFGHIJK'), { code: 502, cached: true });
   assert.equal(fetches.length, afterFail, 'repeat served from the failure cache');
 });
@@ -1588,8 +1702,8 @@ test('an over-budget 404 does not slide the standing entries', async () => {
   // stored sides must be re-fetched, not slid forward.
   await realSleep(1200);
   await rejectsCode(svc.getStreams('ABCDEFGHIJK'), 404);
-  assert.ok(called.filter((n) => n === 'ANDROID_VR').length >= 4, 'over-budget side re-fetched every round');
-  assert.ok(called.filter((n) => n === 'VISIONOS').length >= 2, 'stored side not slid past its window');
+  assert.equal(called.filter((n) => n === 'ANDROID_VR').length, 4, 'over-budget side re-fetched every round');
+  assert.equal(called.filter((n) => n === 'VISIONOS').length, 2, 'stored side not slid past its window');
 });
 
 test('a failure expired by round end is not recorded again over live entries', async () => {

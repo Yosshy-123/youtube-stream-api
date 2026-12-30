@@ -27,7 +27,9 @@ for making a change.
 
 1. Work on a branch and open a pull request.
 2. Bump `version` in `package.json` in line with the size of the change,
-   including for documentation-, test-, and CI-only changes. See
+   including for documentation-, test-, and CI-only changes. The one
+   exception is a Dependabot pull request that changes only files under
+   `.github/`, which needs no bump. See
    [Changes and versioning](docs/development.md#changes-and-versioning).
 3. Update the English and Japanese documentation in the same change. The
    English text is authoritative and the Japanese is a translation of it;

@@ -252,36 +252,61 @@ test('withEnv sets, deletes and restores, even on throw', async () => {
   }
 });
 
-test('withDateOffset offsets, answers, and restores even on throw', async () => {
+test('withDateOffset offsets both clocks, answers, and restores even on throw', async () => {
   const before = Date.now();
+  const realPerformanceNow = performance.now;
   const inside = await withDateOffset(3_600_000, async (setOffset) => {
     const first = Date.now();
+    // performance.now reads the same offset wall time
+    // (its timeOrigin added back), so the monotonic clock
+    // src/clock.js reads moves with Date.now.
+    assert.ok(
+      Math.abs(performance.now() + performance.timeOrigin - Date.now()) < 1_000,
+      'performance.now carries the offset too'
+    );
     setOffset(7_200_000);
     assert.ok(Date.now() >= first + 3_600_000, 'the setter moves the offset');
+    assert.ok(
+      Math.abs(performance.now() + performance.timeOrigin - Date.now()) < 1_000,
+      'the setter moves performance.now with Date.now'
+    );
     return Date.now();
   });
   assert.ok(inside >= before + 7_200_000, 'the offset applies inside');
   assert.ok(Math.abs(Date.now() - before) < 60_000, 'the real clock is restored');
+  assert.equal(performance.now, realPerformanceNow,
+    'the real performance.now is restored');
   await assert.rejects(
     withDateOffset(3_600_000, async () => { throw new Error('inside broke'); }),
     /inside broke/
   );
   assert.ok(Math.abs(Date.now() - before) < 60_000, 'restored even on throw');
+  assert.equal(performance.now, realPerformanceNow,
+    'performance.now restored even on throw');
 });
 
-test('withFixedNow pins, moves by setNow, and restores even on throw', async () => {
+test('withFixedNow pins both clocks, moves by setNow, and restores even on throw', async () => {
   const before = Date.now();
+  const realPerformanceNow = performance.now;
   await withFixedNow(1_000_000, async (setNow) => {
     assert.equal(Date.now(), 1_000_000);
+    assert.equal(performance.now(), 1_000_000 - performance.timeOrigin,
+      'performance.now is pinned to the same moment');
     setNow(1_001_000);
     assert.equal(Date.now(), 1_001_000);
+    assert.equal(performance.now(), 1_001_000 - performance.timeOrigin,
+      'setNow moves performance.now with Date.now');
   });
   assert.ok(Math.abs(Date.now() - before) < 60_000, 'the real clock is restored');
+  assert.equal(performance.now, realPerformanceNow,
+    'the real performance.now is restored');
   await assert.rejects(
     withFixedNow(1_000_000, async () => { throw new Error('inside broke'); }),
     /inside broke/
   );
   assert.ok(Math.abs(Date.now() - before) < 60_000, 'restored even on throw');
+  assert.equal(performance.now, realPerformanceNow,
+    'performance.now restored even on throw');
 });
 
 test('testConfig loads under a hostile ambient environment and restores it', () => {

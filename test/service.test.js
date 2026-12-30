@@ -716,6 +716,45 @@ test('a foreground replacement that does not land in time does not hold the roun
   await waitFor(() => backgroundRefreshes === 1, 'the background replacement ask');
 });
 
+test('disconnect during the foreground replacement wait unwinds without the wait bound', async () => {
+  // Both main routes refuse and the foreground replacement
+  // hangs. The departing subscriber rejects either way (the
+  // coalescer races it), so the pin is finalization's
+  // background ask: it runs only once the round itself has
+  // unwound, which the disconnect must cut short instead of
+  // leaving it to the five-second replacement wait bound.
+  const foregroundStarted = Promise.withResolvers();
+  let backgroundRefreshes = 0;
+  const session = {
+    get: async () => sessionOf('v1'),
+    refresh: (old, options) => {
+      if (options?.background) {
+        backgroundRefreshes++;
+        return Promise.resolve(old);
+      }
+      foregroundStarted.resolve();
+      return new Promise(() => {}); // never lands
+    },
+  };
+  const { svc, called } = recordingService(
+    async (id, name) => (name === 'IOS' ? okData(name) : refused()),
+    { session, foregroundRefreshWaitMs: 5_000 }
+  );
+  const controller = new AbortController();
+  const pending = svc.getStreams('ABCDEFGHIJK', { signal: controller.signal });
+  pending.catch(() => {});
+  await foregroundStarted.promise;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await waitFor(
+    () => backgroundRefreshes === 1,
+    'background replacement after the disconnect unwound the round',
+    1_000
+  );
+  assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
+    'no fallback fetch after the disconnect');
+});
+
 test('a replacement landing after the foreground wait is adopted by unstarted fallbacks', async () => {
   // Both main routes refuse on v1 and the foreground
   // replacement outlasts its wait bound, so the round falls

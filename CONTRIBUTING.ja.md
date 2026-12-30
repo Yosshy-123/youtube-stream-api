@@ -27,7 +27,9 @@
 
 1. ブランチで作業し、Pull Request を開いてください。
 2. ドキュメント・テスト・CIのみの変更も含め、変更規模に応じて
-   `package.json` の `version` を上げてください。
+   `package.json` の `version` を上げてください。例外は、`.github/`
+   配下のファイルだけを変更するDependabotのPull Requestであり、
+   バージョンの引き上げは不要です。
    [変更とバージョン運用](docs/ja/development.md#変更とバージョン運用)を
    参照してください。
 3. 英語と日本語のドキュメントを同じ変更で更新してください。英語が正本で

@@ -224,9 +224,9 @@ jobs:
     # releases are created by its replacement -- unless
     # that job then fails or is cancelled, in which case
     # they wait for the next run's rescan, as at the
-    # workflow level above. Queueing
-    # every pending job (queue: max) would only repeat that
-    # rescan, so the single pending slot is deliberate.
+    # workflow level above. Queueing up to 100 pending
+    # jobs (queue: max) would only repeat that rescan,
+    # so the single pending slot is deliberate.
     concurrency:
       group: ${{ github.workflow }}-release-${{ github.ref }}
     runs-on: ubuntu-latest

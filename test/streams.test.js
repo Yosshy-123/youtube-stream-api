@@ -477,6 +477,25 @@ test('non-default audio tracks stay grouped when best bitrates tie', () => {
     ['https://x.example.com/es140', 'https://x.example.com/es128', 'https://x.example.com/fr140', 'https://x.example.com/fr128']);
 });
 
+test("a displaced DRC copy still marks its track's first appearance for a group tie", () => {
+  // The es track first appears as the DRC copy its plain
+  // copy later displaces; the fr track appears between the
+  // two. Best bitrates tie, so the group order follows the
+  // tracks' first appearance among the fetched formats,
+  // DRC copy included, not the retained plain copy's
+  // position.
+  const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
+    audioFmt({ itag: 251, bitrate: 140_000, audioTrack: track('es'), url: 'https://x.example.com/es-drc?xtags=drc=1' }),
+    audioFmt({ itag: 251, bitrate: 140_000, audioTrack: track('fr'), url: 'https://x.example.com/fr140' }),
+    audioFmt({ itag: 251, bitrate: 140_000, audioTrack: track('es'), url: 'https://x.example.com/es140' }),
+    audioFmt({ itag: 250, bitrate: 128_000, audioTrack: track('fr'), url: 'https://x.example.com/fr128' }),
+    audioFmt({ itag: 250, bitrate: 128_000, audioTrack: track('es'), url: 'https://x.example.com/es128' }),
+  ] })]);
+  assert.deepEqual(p.streams.audio.map((a) => a.url),
+    ['https://x.example.com/es140', 'https://x.example.com/es128',
+      'https://x.example.com/fr140', 'https://x.example.com/fr128']);
+});
+
 test('a non-default track group is ranked by its best entry, not its first', () => {
   // The es group's first entry is below the fr group; its
   // later entry is above it, so es leads as a group.
