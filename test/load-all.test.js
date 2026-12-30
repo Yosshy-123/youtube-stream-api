@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { scanTree } = require('../scripts/check-syntax');
+const { configEnvNames } = require('../test-helpers/common');
 
 const root = path.join(__dirname, '..');
 // The syntax checker's scan is the one tree walk that
@@ -17,30 +18,11 @@ const jsFiles = scanTree(root).map((file) =>
   path.relative(root, file).split(path.sep).join('/'));
 
 test('every module outside test/ except server.js loads', () => {
-  // src/config.js is the only production environment reader. The
-  // names it reads are derived in the process.env.NAME form used
-  // there, the bracket forms process.env['NAME'] and
-  // process.env["NAME"], and a destructuring
-  // { NAME, OTHER: alias } = process.env, so a name added in any
-  // of those forms fails here until the cleared list states it.
-  // An alias (const env = process.env), a rest binding, and a
-  // computed or template-literal name state no name in that
-  // reading and are not tracked.
-  const cleared = ['HTTPS_PROXY', 'https_proxy', 'PORT', 'CACHE_TTL_MS'];
-  const config = fs.readFileSync(path.join(root, 'src/config.js'), 'utf8');
-  const names = [];
-  for (const match of config.matchAll(
-    /\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*\])/g)) {
-    names.push(match[1] ?? match[2] ?? match[3]);
-  }
-  for (const match of config.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b/g)) {
-    for (const entry of match[1].split(',')) {
-      const name = /^\s*([A-Za-z_]\w*)\s*(?::|=|$)/.exec(entry);
-      if (name) names.push(name[1]);
-    }
-  }
-  assert.deepEqual([...new Set(names)].sort(), [...cleared].sort(),
-    'cleared env list must match src/config.js reads');
+  // src/config.js is the only production environment reader;
+  // the names it reads stand derived once in
+  // test-helpers/common.js (configEnvNames), and those are
+  // the names cleared below.
+  const cleared = configEnvNames;
   for (const rel of jsFiles.filter((rel) => rel.startsWith('src/') || rel === 'server.js')) {
     if (rel === 'src/config.js') continue;
     const source = fs.readFileSync(path.join(root, rel), 'utf8');

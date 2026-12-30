@@ -282,8 +282,21 @@ function handleRequest(req, res) {
 // NODE_OPTIONS cannot move it: maxHeaderSize (config.js) is
 // the size bound, and maxHeadersCount 0 below removes
 // Node's header-count bound, so the size bound is the only
-// one. Host is never judged here or in the handler, so
-// requireHostHeader is off: a request without a Host header
+// one. The bound counts the URL length plus each header's
+// name and value lengths (a value from its first byte that
+// is not a space or tab, trailing spaces and tabs
+// included), not the wire total: the method, version and
+// separators are not counted, and neither are leading
+// spaces or tabs in a value or empty lines before the
+// request, so many small headers -- or those uncounted
+// bytes -- can put the wire total past the bound, with
+// only headersTimeout bounding the uncounted bytes.
+// Acceptance is a counted size below the bound; reaching
+// it is the 431. The same counted bound, over the reason
+// phrase instead of the URL, applies to upstream responses
+// (player.js/session.js). Host is never judged here or in
+// the handler, so requireHostHeader is off: a request
+// without a Host header
 // is judged like any other request (the handler, the 417
 // answer, closeQueued) instead of getting Node's own empty
 // 400. Inbound admission is bounded here and in app.js:
@@ -489,7 +502,7 @@ function expectationFailed(req, res) {
 server.on('checkExpectation', expectationFailed);
 // A request the parser cannot interpret never reaches the
 // handler. The parser's own verdicts keep their status --
-// 431 past the pinned header cap, 408 when receiving runs
+// 431 at the pinned header cap, 408 when receiving runs
 // past requestTimeout (including while a handler wait is in
 // flight on that socket) -- and everything else is a 400.
 const CLIENT_ERROR_ANSWERS = {

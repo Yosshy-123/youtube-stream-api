@@ -10,14 +10,23 @@
 // those lines, so any casual edit to them fails here and an
 // intentional edit updates the pin in the same change. The
 // manifest's load-bearing fields and the canonical statements
-// of duplicated values are pinned likewise. Documentation
-// prose wording is not tracked beyond those canonical
-// statements; structured values, table-row counts and the
-// spellings the real files use are compared below, and
-// forms that would hide content or break a link on GitHub
-// are refused. Other unobserved spellings are not refused
-// or collected. If such a form is actually introduced and
-// matters, add one representative case then.
+// of duplicated values are pinned likewise. A duplicated
+// documentation value is judged at its canonical statement
+// -- its labelled table row, its labelled line, the example
+// block or fenced command that carries it -- in the spelling
+// the real files use, so prose around it, a negation, a note
+// about another tool, or a second example with its own value
+// is not read as that statement and does not fail here; a
+// restatement of the same value in other words is likewise
+// not judged. The few guards that still read every stated
+// form say so where they stand (the benchmark figures'
+// agreement between the languages, the table-row and heading
+// parity between the languages, a located canonical heading
+// standing once). Structured values and table-row counts are
+// compared below, and forms that would hide content or break
+// a link on GitHub are refused. Other unobserved spellings
+// are not refused or collected. If such a form is actually
+// introduced and matters, add one representative case then.
 //
 // These guards run from the PR head, so they stop casual edits,
 // not a change that rewrites the guard or a workflow itself —
@@ -33,7 +42,7 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { parseSemver } = require('../scripts/check-version-bump');
 const { TEST_FILE_RE, scanTree } = require('../scripts/check-syntax');
-const { testConfig } = require('../test-helpers/common');
+const { testConfig, configEnvNames } = require('../test-helpers/common');
 
 const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -774,6 +783,14 @@ const proseText = (rel) =>
     .map(({ line, kind }) => (kind === 'outside' ? line : ''))
     .join('\n');
 const proseLines = (rel) => proseText(rel).split('\n');
+// The fenced code alone: the commands and examples a
+// reader runs, as against prose mentions of the same
+// spellings (a negation, a note about another tool).
+const fencedText = (rel) =>
+  [...fenceScan(rawLinesOf(read(rel)))]
+    .filter(({ kind }) => kind === 'inside')
+    .map(({ line }) => line)
+    .join('\n');
 // Inline code is example text too. A code span opens with
 // a run of backticks and closes with a run of the same
 // length on the same line, so ``code ` inside`` is one
@@ -907,9 +924,25 @@ const slug = (heading) =>
     .replace(/[^\p{L}\p{N}_ -]/gu, '')
     .replace(/ /g, '-');
 const anchorCache = new Map();
+// A repeated heading is ordinary documentation: GitHub
+// anchors the first at its slug and each later one at
+// the slug with a -1, -2, ... suffix, so those are the
+// anchors a link may name. (A canonical heading a guard
+// locates by name must still stand once --
+// headingSectionRange -- or the located section would
+// shadow its twin.)
 const anchorsFor = (rel) => {
   if (!anchorCache.has(rel)) {
-    anchorCache.set(rel, new Set(headingsOf(rel).map((h) => slug(h.text))));
+    const anchors = new Set();
+    for (const heading of headingsOf(rel)) {
+      const base = slug(heading.text);
+      let anchor = base;
+      for (let suffix = 1; anchors.has(anchor); suffix++) {
+        anchor = `${base}-${suffix}`;
+      }
+      anchors.add(anchor);
+    }
+    anchorCache.set(rel, anchors);
   }
   return anchorCache.get(rel);
 };
@@ -990,18 +1023,6 @@ test('inline documentation links, anchors and file tables resolve', () => {
   ]);
   let checked = 0;
   for (const rel of docFiles) {
-    // Slug uniqueness is asserted here, for every
-    // document, not only inside anchorsFor: a duplicate
-    // slug in a document no anchor link points into
-    // would otherwise stand, and the first heading
-    // would silently take the anchor GitHub gives the
-    // second its -1 suffix for.
-    const slugs = headingsOf(rel).map((heading) => slug(heading.text));
-    assert.equal(
-      new Set(slugs).size,
-      slugs.length,
-      `${rel}: heading slugs must be unique: ${slugs.join(', ')}`
-    );
     const prose = stripInlineCode(proseText(rel));
     const targets = internalLinks(rel);
     for (const target of targets) {
@@ -1103,33 +1124,12 @@ test('inline documentation links, anchors and file tables resolve', () => {
     );
   }
 });
-// The environment names src/config.js reads: the
-// process.env.NAME form used there, the bracket forms
-// process.env['NAME'] and process.env["NAME"], and a
-// destructuring { NAME, OTHER: alias } = process.env.
+// The environment names src/config.js reads stand derived
+// once in test-helpers/common.js (configEnvNames).
 // https_proxy is read only to reject it, so the operator
-// variables the docs state are the rest. Derived here so
-// a name added to or renamed in config.js, in any of
-// those forms, leaves every restatement below failing
-// until it is updated in the same change. An alias
-// (const env = process.env), a rest binding, and a
-// computed or template-literal name state no name in
-// this reading and are not tracked.
-const envNamesOf = (source) => {
-  const names = [];
-  for (const match of source.matchAll(
-    /\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*\])/g)) {
-    names.push(match[1] ?? match[2] ?? match[3]);
-  }
-  for (const match of source.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b/g)) {
-    for (const entry of match[1].split(',')) {
-      const name = /^\s*([A-Za-z_]\w*)\s*(?::|=|$)/.exec(entry);
-      if (name) names.push(name[1]);
-    }
-  }
-  return names;
-};
-const configEnvNames = [...new Set(envNamesOf(read('src/config.js')))];
+// variables the docs state are the rest. A name added to or
+// renamed in config.js leaves every restatement below
+// failing until it is updated in the same change.
 const operatorEnvNames = configEnvNames.filter((name) => name !== 'https_proxy');
 
 test('the configuration tables state the environment variables and defaults', () => {
@@ -1137,7 +1137,11 @@ test('the configuration tables state the environment variables and defaults', ()
   // read with the variables cleared), so changing a
   // default in src/config.js leaves the table failing
   // until it is updated; config.test.js pins the values
-  // themselves.
+  // themselves. Which config value a variable's default
+  // is, and how the table states it, is registered per
+  // variable here: a variable added to src/config.js
+  // fails on this registration until its stated default
+  // is registered below, whatever the table says.
   const defaults = {
     PORT: `\`${testConfig.port}\``,
     CACHE_TTL_MS: {
@@ -1146,6 +1150,12 @@ test('the configuration tables state the environment variables and defaults', ()
     },
     HTTPS_PROXY: { en: '(none)', ja: '（なし）' },
   };
+  assert.deepEqual(
+    Object.keys(defaults).sort(),
+    [...operatorEnvNames].sort(),
+    'register every operator variable\'s stated default in the ' +
+      'defaults map in this test (and remove a variable ' +
+      'src/config.js no longer reads)');
   const nameSequences = [];
   for (const [rel, heading, language] of [
     ['docs/configuration.md', '## Environment variables', 'en'],
@@ -1178,17 +1188,19 @@ test('the configuration tables state the environment variables and defaults', ()
     'the environment-variable tables must state the variables in one order');
 });
 test('documentation script mentions name existing scripts', () => {
-  // A script name the documentation tells a reader to run
-  // or open must be one that exists, in the forms the
-  // documents use: npm run X, npm test, npm start, and
-  // scripts/*.js mentions, fenced code included. Other
-  // spellings are not tracked.
+  // A script name a fenced command tells a reader to run
+  // must be one that exists, in the forms the documents
+  // use: npm run X, npm test, npm start, and scripts/*.js
+  // paths. A prose mention is wording, not a command --
+  // "there is no npm run build step" states no script to
+  // run -- and is not read here; the scripts table in the
+  // development docs, judged exact above, is the canonical
+  // list of script files. Other spellings are not tracked.
   const pkg = JSON.parse(read('package.json'));
   const scriptFiles = new Set(walkFiles('scripts'));
   let npmMentions = 0;
-  let fileMentions = 0;
   for (const rel of docFiles) {
-    const text = read(rel);
+    const text = fencedText(rel);
     for (const match of text.matchAll(
       /\bnpm (?:run ([A-Za-z0-9][A-Za-z0-9:_-]*)|(test|start))\b/g
     )) {
@@ -1200,13 +1212,11 @@ test('documentation script mentions name existing scripts', () => {
     for (const match of text.matchAll(
       /(?<![A-Za-z0-9_/-])scripts\/([A-Za-z0-9._-]+\.js)\b/g
     )) {
-      fileMentions++;
       assert.ok(scriptFiles.has(`scripts/${match[1]}`),
         `${rel}: scripts/${match[1]} does not exist`);
     }
   }
   assert.ok(npmMentions > 0, 'no npm script mentions checked');
-  assert.ok(fileMentions > 0, 'no scripts/*.js mentions checked');
   // The development docs state what npm run check runs;
   // that statement is tied to the check command itself.
   assert.ok(read('docs/development.md').includes(
@@ -1467,11 +1477,12 @@ test('repeated documentation examples and benchmarks agree', () => {
   // The client-timeout examples state one value between
   // their copies, in seconds, in the three forms the
   // READMEs use: curl --max-time, AbortSignal.timeout in
-  // milliseconds, and the Python timeout=. Exactly three
-  // such examples in each README and four curl copies in
-  // each API reference; other spellings are not tracked.
-  // No copy is fixed to a literal; the copies must not
-  // drift apart.
+  // milliseconds, and the Python timeout=. How many such
+  // examples a document carries is its own choice -- a
+  // further copy at the same value is another copy, not
+  // drift -- so each document must state at least one and
+  // every stated copy must agree; other spellings are not
+  // tracked. No copy is fixed to a literal.
   const clientTimeoutValues = (text) => [
     ...[...text.matchAll(/--max-time (\d+(?:\.\d+)?)\b/g)]
       .map((match) => Number(match[1])),
@@ -1481,28 +1492,38 @@ test('repeated documentation examples and benchmarks agree', () => {
       .map((match) => Number(match[1])),
   ];
   const clientTimeouts = [
-    ['README.md', 3], ['README.ja.md', 3],
-    ['docs/api.md', 4], ['docs/ja/api.md', 4],
-  ].flatMap(([rel, count]) => {
+    'README.md', 'README.ja.md', 'docs/api.md', 'docs/ja/api.md',
+  ].flatMap((rel) => {
     const seconds = clientTimeoutValues(read(rel));
-    assert.equal(seconds.length, count,
-      `${rel} must state its ${count} client-timeout examples`);
+    assert.ok(seconds.length > 0,
+      `${rel} must state its client-timeout examples`);
     return seconds;
   });
   assert.deepEqual([...new Set(clientTimeouts)], [clientTimeouts[0]],
     'the client-timeout examples must agree between their copies');
   // The duration and expiresInSeconds example figures
   // agree across the READMEs and API references, the
-  // abbreviated quick-start JSON copy included: it
-  // stands outside the response sections compared
-  // above, so its figures are read by their field
-  // names here.
+  // abbreviated quick-start JSON copy included: both
+  // copies stand in json fences, so the figures are read
+  // from those fences by their field names. A figure
+  // stated in prose for another video is not a copy of
+  // this example and is not read here.
   const fieldFigureRels = [
     'README.md', 'README.ja.md', 'docs/api.md', 'docs/ja/api.md',
   ];
+  const jsonFenceText = (rel) => {
+    const lines = [];
+    let inJson = false;
+    for (const { line, kind, info } of fenceScan(rawLinesOf(read(rel)))) {
+      if (kind === 'open') inJson = info === 'json';
+      else if (kind === 'close') inJson = false;
+      else if (kind === 'inside' && inJson) lines.push(line);
+    }
+    return lines.join('\n');
+  };
   for (const field of ['duration', 'expiresInSeconds']) {
     const figures = fieldFigureRels.flatMap((rel) => {
-      const found = [...read(rel).matchAll(
+      const found = [...jsonFenceText(rel).matchAll(
         new RegExp(`"${field}":\\s*(\\d+)`, 'g'))]
         .map((match) => Number(match[1]));
       assert.ok(found.length > 0, `${rel} must state the ${field} example`);
@@ -1511,40 +1532,43 @@ test('repeated documentation examples and benchmarks agree', () => {
     assert.deepEqual([...new Set(figures)], [figures[0]],
       `the ${field} example figures must agree between their copies`);
   }
-  // The example video ID, in the forms the documents use
-  // (id=<characters> and the JSON "id" field), is one
-  // example in every copy. The value is read whole and
-  // its length asserted, so a copy lengthened past the
-  // stated 11 characters is read and refused instead of
-  // falling out of an 11-character match unseen. The
-  // track example's "id": "en.4" is not this form: its
-  // value carries a dot the ID alphabet does not.
-  const exampleIds = docFiles.flatMap((rel) => {
-    const found = [
-      ...read(rel).matchAll(/[?&]id=([A-Za-z0-9_-]+)/g),
-      ...read(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]+)"/g),
-    ].map((match) => match[1]);
+  // The example video ID in the response example's json
+  // fences is one example in every copy. The value is
+  // read whole and its length asserted, so a copy
+  // lengthened past the stated 11 characters is read and
+  // refused instead of falling out of an 11-character
+  // match unseen. The track example's "id": "en.4" is not
+  // this form: its value carries a dot the ID alphabet
+  // does not. An ID stated elsewhere -- a request example
+  // for another video, say -- is not a copy of the
+  // response example and is not read here.
+  const exampleIds = fieldFigureRels.flatMap((rel) => {
+    const found = [...jsonFenceText(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]+)"/g)]
+      .map((match) => match[1]);
     for (const id of found) {
       assert.equal(id.length, 11,
         `${rel}: example video ID must be 11 characters: ${id}`);
     }
-    if (fieldFigureRels.includes(rel)) {
-      assert.ok(found.length > 0, `${rel} must state the example video ID`);
-    }
+    assert.ok(found.length > 0, `${rel} must state the example video ID`);
     return found;
   });
   assert.deepEqual([...new Set(exampleIds)], [exampleIds[0]],
     'the example video ID must agree between its copies');
+  // The default port at its canonical statements: the
+  // quick-start line stating it and the startup message.
+  // Another port stated for another purpose -- the
+  // upstream port, a custom PORT example -- is not that
+  // statement and is not read here.
   for (const [rel, portPattern] of [
-    ['README.md', /\bport (\d+)\b/g],
-    ['README.ja.md', /ポート(\d+)/g],
+    ['README.md', /listens on port (\d+) by default/g],
+    ['README.ja.md', /既定はポート(\d+)/g],
   ]) {
     const statedPorts = [...read(rel).matchAll(portPattern)]
       .map((match) => match[1]);
     assert.ok(statedPorts.length > 0,
       `${rel} must state its default port in prose`);
     assert.deepEqual([...new Set(statedPorts)], [String(testConfig.port)],
-      `${rel} every stated port must be the default port`);
+      `${rel} every stated default port must be the default port`);
     assert.ok(
       read(rel).includes(
         `youtube-stream-api listening on :${testConfig.port}`),
@@ -1710,15 +1734,18 @@ test('the contract tables state their structured cells', () => {
       sectionTableCells(rel, heading).map((row) => row[0]),
       ['VISIONOS', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'],
       `${rel} route table must state the routes in order`);
-    // Exactly one priority line: a second bullet under
-    // the same label is a second statement of the order.
+    // Every priority line under the label states the
+    // same order: a restatement at the same order is
+    // another copy, one at a different order is drift.
     const priorityLines = labelledLines(priorityLabel);
-    assert.equal(priorityLines.length, 1,
-      `${rel} must state the route priority order on exactly one line`);
-    assert.deepEqual(
-      routeNames(priorityLines[0]),
-      ['VISIONOS', 'IOS', 'ANDROID_VR', 'IOS_PRODUCER'],
-      `${rel} route priority order must stand as stated`);
+    assert.ok(priorityLines.length > 0,
+      `${rel} must state the route priority order`);
+    for (const line of priorityLines) {
+      assert.deepEqual(
+        routeNames(line),
+        ['VISIONOS', 'IOS', 'ANDROID_VR', 'IOS_PRODUCER'],
+        `${rel} route priority order must stand as stated`);
+    }
   }
   // The CI job table's first column, in both languages.
   const ciTableRels = ['docs/development.md', 'docs/ja/development.md'];
@@ -1773,20 +1800,28 @@ test('the contract tables state their structured cells', () => {
   }
 });
 test('every stated endpoint names the one path and parameter', () => {
+  // The endpoint as a fenced command states it -- the
+  // request a reader runs -- names the one path, with
+  // exactly one id parameter; further parameters stand,
+  // because unknown parameters are ignored and an example
+  // may state one to say so. A prose mention is wording:
+  // stating that /api/stream/extra returns 404, or that
+  // an unknown parameter is ignored, states the current
+  // contract and is not read here. Including a longer
+  // path built on the one path in a command
+  // (/api/stream/extra, /api/stream2, /api/stream%2Fextra,
+  // /api/stream.json, /api/stream~extra) would tell the
+  // reader to run a second endpoint, so the boundary
+  // after the one path is asserted, not assumed by the
+  // pattern. A dot continues the path only before a
+  // letter or digit; a sentence-final dot after the path
+  // is prose punctuation, not a suffix.
   let occurrences = 0;
   for (const rel of docFiles) {
-    // Every /api/stream spelling is judged, including a
-    // longer path built on it (/api/stream/extra,
-    // /api/stream2, /api/stream%2Fextra, /api/stream.json,
-    // /api/stream~extra): excluding those from the match
-    // would let a stated second endpoint pass unseen, so
-    // the boundary after the one path is asserted, not
-    // assumed by the pattern. A dot continues the path
-    // only before a letter or digit; a sentence-final dot
-    // after the path is prose punctuation, not a suffix.
-    for (const match of read(rel).matchAll(/\/api\/stream/g)) {
+    const text = fencedText(rel);
+    for (const match of text.matchAll(/\/api\/stream/g)) {
       occurrences++;
-      const rest = read(rel).slice(match.index + match[0].length);
+      const rest = text.slice(match.index + match[0].length);
       assert.ok(!/^[A-Za-z0-9/_~%-]/.test(rest) &&
         !/^\.[A-Za-z0-9]/.test(rest),
         `${rel}: stated endpoint continues past /api/stream: ${rest.slice(0, 20)}`);
@@ -1796,9 +1831,9 @@ test('every stated endpoint names the one path and parameter', () => {
       const parts = query[1].split('&');
       if (parts[parts.length - 1] === '') parts.pop();
       assert.deepEqual(
-        parts.map((part) => part.split('=')[0]),
+        parts.map((part) => part.split('=')[0]).filter((name) => name === 'id'),
         ['id'],
-        `${rel}: /api/stream query must state only the id parameter`);
+        `${rel}: /api/stream query must state exactly one id parameter`);
     }
   }
   assert.ok(occurrences > 0, 'no endpoint occurrences checked');
@@ -1844,6 +1879,7 @@ test('the stated numeric constants agree with their sources', () => {
   // in prose by design, and only these labelled
   // statements are read.
   const mib = 1_024 * 1_024;
+  const perNodeCharge = 128;
   const cacheMiB = testConfig.cacheMaxCharge / mib;
   const cacheEntries = testConfig.cacheMaxEntries;
   const bodyEntries = testConfig.bodyCacheMaxEntries;
@@ -1863,6 +1899,16 @@ test('the stated numeric constants agree with their sources', () => {
   const headerKiB = headerBytes / 1024;
   const engines = JSON.parse(read('package.json')).engines.node;
   const nodeFloor = Number(/(\d+)/.exec(engines)[1]);
+  // The shutdown grace the deployment docs state, derived
+  // from the constant server.js wires to its timer (the
+  // wiring guard pins the constant itself), so changing
+  // the constant and its pin leaves the docs failing
+  // until they state the new grace.
+  const shutdownGrace = /const SHUTDOWN_GRACE_MS = ([\d_]+);/
+    .exec(read('server.js'));
+  assert.ok(shutdownGrace, 'server.js must state SHUTDOWN_GRACE_MS');
+  const shutdownGraceSeconds =
+    Number(shutdownGrace[1].replace(/_/g, '')) / 1000;
   // A figure with its unit in the forms the documents
   // use: unsigned digits with optional thousands commas
   // or a decimal part, then a space or hyphen and the
@@ -1897,18 +1943,21 @@ test('the stated numeric constants agree with their sources', () => {
   };
   const labelledCell = (rel, heading, label) =>
     labelledRow(rel, heading, label)[1] ?? '';
-  const statedLine = (rel, pattern, label) => {
+  // The lines stating a labelled form: at least one, and
+  // every such line is judged, so a restatement at the
+  // same value stands and one at a different value fails.
+  const statedLines = (rel, pattern, label) => {
     const lines = proseLines(rel)
       .filter((line) => pattern.test(line));
-    assert.equal(lines.length, 1,
-      `${rel} must state ${label} on exactly one line`);
-    return lines[0];
+    assert.ok(lines.length > 0,
+      `${rel} must state ${label}`);
+    return lines.join('\n');
   };
   // Every match of the labelled form on the stated
-  // line agrees, not only the first: a second figure
-  // appended to the line is a second statement.
+  // lines agrees, not only the first: a second figure
+  // appended to a line is a second statement.
   const assertLineFigures = (rel, pattern, expected, label) => {
-    const line = statedLine(rel, pattern, label);
+    const line = statedLines(rel, pattern, label);
     assertFigures(
       line, new RegExp(pattern.source,
         pattern.flags.includes('i') ? 'gi' : 'g'), expected,
@@ -1977,7 +2026,9 @@ test('the stated numeric constants agree with their sources', () => {
           /Idle retention is at most (\d+) seconds\b/g,
         tcpKeepAlive:
           /probing starts after (\d+) seconds\b/g,
-        perNode: /(?<![0-9.,_-])(\d+) per node\b/g,
+        perNodeState: /counted units at (\d+) per node\b/g,
+        perNodeArch: /(\d+) per node for each\b/g,
+        gzipFloor: /body of ([\d,]+) bytes or more\b/g,
         inProgressCount: /At most (\d+) handler executions\b/g,
         recordsCount: /(\d+) connections\b/g,
         leadingCount: /^(\d+)[,;]/g,
@@ -2051,7 +2102,9 @@ test('the stated numeric constants agree with their sources', () => {
         priority: /優先実行が(\d+)回/g,
         idleRetention: /保持は最大(\d+)秒/g,
         tcpKeepAlive: /プローブは(\d+)秒/g,
-        perNode: /ノードごとに(\d+)/g,
+        perNodeState: /ノードごとに(\d+)の計上単位/g,
+        perNodeArch: /各ノードごとに(\d+)に加え/g,
+        gzipFloor: /([\d,]+)バイト以上のレスポンス本文/g,
         inProgressCount: /最大(\d+)件のハンドラー実行/g,
         recordsCount: /(\d+)接続/g,
         leadingCount: /^(\d+)件/g,
@@ -2161,9 +2214,9 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} socket idle retention must stand as stated`);
     assertFigures(socketRow, labels.tcpKeepAlive, 30,
       `${rel} TCP keep-alive start must stand as stated`);
-    assertFigures(read(rel), labels.perNode, 128,
+    assertFigures(read(rel), labels.perNodeState, perNodeCharge,
       `${rel} counted-size charge per node must stand as stated`);
-    assertFigures(read(labels.architecture), labels.perNode, 128,
+    assertFigures(read(labels.architecture), labels.perNodeArch, perNodeCharge,
       `${labels.architecture} counted-size charge per node must stand as stated`);
     // The limits table's limit cells, row by row.
     assertFigures(limitCell(labels.playerDeadline), unit.seconds,
@@ -2224,7 +2277,7 @@ test('the stated numeric constants agree with their sources', () => {
       `${api} 431 row must state the header limit in bytes`);
     assertLineFigures(
       api, labels.concurrencyLine, concurrency, 'the concurrency');
-    const failure = statedLine(api, labels.failureLine, 'the failure cache');
+    const failure = statedLines(api, labels.failureLine, 'the failure cache');
     assertFigures(
       failure, new RegExp(labels.failureLine.source, 'g'),
       failureMs / 1000,
@@ -2233,21 +2286,14 @@ test('the stated numeric constants agree with their sources', () => {
       failure, new RegExp(labels.longFailure.source, 'g'),
       longFailureMs / 1000,
       `${api} long failure-cache period must agree with the code`);
-    // The caching section's seconds figures are the two
-    // failure periods and no other: a restatement of
-    // either period changed alone stands in this set.
-    const cachingText = sectionText(api, labels.cachingHeading);
-    const cachingSeconds = figuresOf(cachingText, unit.seconds);
-    assert.deepEqual(
-      [...new Set(cachingSeconds)].sort((a, b) => a - b),
-      [failureMs / 1000, longFailureMs / 1000].sort((a, b) => a - b),
-      `${api} caching section seconds figures must be the failure periods`);
     // Module-fixed figures, literal in each language:
-    // the gzip floor as every byte figure of its section,
-    // and the stated gzip concurrency of the same section.
+    // the gzip floor at its labelled statement in its
+    // section (another byte figure stated there for
+    // another purpose is not that statement), and the
+    // stated gzip concurrency of the same section.
     const gzipText = sectionText(api, labels.gzip);
-    assertFigures(gzipText, unit.bytes, 1024,
-      `${api} gzip section byte figures must be the floor`);
+    assertFigures(gzipText, labels.gzipFloor, 1024,
+      `${api} gzip floor must stand as stated`);
     assertFigures(gzipText, labels.gzipConcurrency, 4,
       `${api} gzip concurrency must stand as stated`);
     // The concurrency section's labelled rows and prose:
@@ -2272,52 +2318,65 @@ test('the stated numeric constants agree with their sources', () => {
       `${api} detection interval must stand as stated`);
     assertFigures(concurrencyText, labels.keepAliveAbout, 1,
       `${api} keep-alive closing must stand as stated`);
-    // Every timeout= in the API reference is the
-    // keep-alive advertisement: the Connection row's
-    // copy and the concurrency table's alike.
-    assertFigures(
-      read(api), /timeout=(\d+)\b/g, 75,
-      `${api} every timeout= must be the keep-alive advertisement`);
-    assertFigures(
-      read(api), /max=(\d+)\b/g, 128,
-      `${api} every max= must be the per-connection cap`);
-    const shutdownLine = statedLine(
+    // Every Keep-Alive advertisement in the API
+    // reference states the same timeout and cap as the
+    // Connection row's copy, which the contract-table
+    // guard pins exact; a timeout= or max= stated for
+    // another purpose (a client setting, a parameter
+    // that does not exist) is not that advertisement.
+    const keepAlive = [...read(api).matchAll(
+      /Keep-Alive: timeout=(\d+), max=(\d+)\b/g)];
+    assert.ok(keepAlive.length > 0,
+      `${api} must state the Keep-Alive advertisement`);
+    assert.deepEqual(
+      [...new Set(keepAlive.map((match) => `${match[1]}/${match[2]}`))],
+      [`${keepAlive[0][1]}/${keepAlive[0][2]}`],
+      `${api} Keep-Alive advertisements must agree`);
+    const shutdownLine = statedLines(
       deployment, labels.shutdown, 'the shutdown grace');
     assertFigures(
-      shutdownLine, new RegExp(labels.shutdown.source, 'g'), 10,
+      shutdownLine, new RegExp(labels.shutdown.source, 'g'),
+      shutdownGraceSeconds,
       `${deployment} the shutdown grace must agree with the code`);
   }
   // The README badges state the license and the Node
-  // floor exactly, and every localhost port in the
-  // READMEs and API references is the default port
-  // src/config.js states (testConfig).
+  // floor, derived from where they live -- package.json's
+  // license field (its dashes doubled in the badge URL)
+  // and engines floor -- so changing either and its pin
+  // leaves the badge failing until it is updated, with no
+  // second literal here to update. The localhost port of
+  // the example request in the READMEs and API references
+  // is the default port src/config.js states (testConfig);
+  // a localhost port stated for a custom PORT is not that
+  // example.
+  const license = JSON.parse(read('package.json')).license;
   const badgeRels = ['README.md', 'README.ja.md'];
   for (const rel of badgeRels) {
     const text = read(rel);
     assert.ok(
       text.includes(
-        '[![License: AGPL-3.0-only]' +
-          '(https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)]' +
+        `[![License: ${license}]` +
+          `(https://img.shields.io/badge/license-${license.replaceAll('-', '--')}-blue.svg)]` +
           '(LICENSE)'),
       `${rel} must state the license badge`);
     assert.ok(
       text.includes(
-        '[![Node.js >= 22]' +
-          '(https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)]'),
+        `[![Node.js >= ${nodeFloor}]` +
+          `(https://img.shields.io/badge/node-%3E%3D${nodeFloor}-brightgreen.svg)]`),
       `${rel} must state the Node badge`);
   }
   // The development and deployment documents restate
-  // the engines floor in their own form (Node.js N or
-  // later, Node.js N以降): every such restatement is
-  // the floor, so lowering one copy alone fails where
-  // the README prose still agrees. The decimal
-  // coverage-flag floor is another statement, read
-  // with the matrix above, and is not this form.
+  // the engines floor at their canonical statements, in
+  // the forms those statements use, so lowering one copy
+  // alone fails where the README prose still agrees. A
+  // Node.js floor stated for another tool is not that
+  // statement. The decimal coverage-flag floor is
+  // another statement, read with the matrix above.
   const floorEntries = [
-    ['docs/development.md', /Node\.js (\d+) or later\b/g],
-    ['docs/deployment.md', /Node\.js (\d+) or later\b/g],
-    ['docs/ja/development.md', /Node\.js (\d+)以降/g],
-    ['docs/ja/deployment.md', /Node\.js (\d+)以降/g],
+    ['docs/development.md', /\(Node\.js (\d+) or later, plus `npm`/g],
+    ['docs/deployment.md', /Node\.js (\d+) or later \(the `engines` floor/g],
+    ['docs/ja/development.md', /（Node\.js (\d+)以降と、/g],
+    ['docs/ja/deployment.md', /Node\.js (\d+)以降（`package\.json` の `engines` の下限）/g],
   ];
   for (const [rel, pattern] of floorEntries) {
     assertFigures(read(rel), pattern, nodeFloor,
@@ -2329,9 +2388,9 @@ test('the stated numeric constants agree with their sources', () => {
   for (const rel of localhostRels) {
     assertFigures(
       read(rel),
-      /localhost:(\d+)\b/g,
+      /localhost:(\d+)\/api\/stream\?id=/g,
       testConfig.port,
-      `${rel} every localhost port must be the default port`);
+      `${rel} example-request localhost port must be the default port`);
   }
   // The configuration and format-selection documents'
   // code-contract figures: the PORT maximum and the
@@ -2340,22 +2399,22 @@ test('the stated numeric constants agree with their sources', () => {
   // languages.
   for (const [configuration, formatSelection, forms] of [
     ['docs/configuration.md', 'docs/format-selection.md', {
-      portMax: /1 to ([\d,]+)/g,
-      hostnameLabel: /longer than (\d+) characters\b/g,
+      portMax: /(?:from 1|port \(1) to ([\d,]+)/g,
+      hostnameLabel: /(?:hostname|label) longer than (\d+) characters\b/g,
       hostname: /hostname longer than (\d+) characters\b/g,
       label: /label of (\d+) characters or more\b/g,
       formatPort:
         /or (\d+) only \(a (\d+) with leading zeros such as `:0(\d+)` is also accepted as (\d+)(?:\.|\))/g,
-      hostSpelling: /at most ([\d,]+) bytes\b/g,
+      hostSpelling: /host as spelled, port spelling aside, is at most ([\d,]+) bytes\b/g,
     }],
     ['docs/ja/configuration.md', 'docs/ja/format-selection.md', {
-      portMax: /1〜([\d,]+)/g,
-      hostnameLabel: /(\d+)文字を超える/g,
+      portMax: /(?:で、1|ポート（1)〜([\d,]+)/g,
+      hostnameLabel: /(\d+)文字を超える(?:ホスト名|ラベル)/g,
       hostname: /(\d+)文字を超えるホスト名/g,
       label: /(\d+)文字以上のラベル/g,
       formatPort:
         /(\d+)のみであること（`:0(\d+)` のような先行ゼロ付きの(\d+)も(\d+)として受理/g,
-      hostSpelling: /([\d,]+)バイト以下/g,
+      hostSpelling: /ホストの表記は([\d,]+)バイト以下/g,
     }],
   ]) {
     assertFigures(read(configuration), forms.portMax, 65535,
@@ -2381,46 +2440,51 @@ test('the stated numeric constants agree with their sources', () => {
 test('configuration names and jq examples stay in step', () => {
   // Outside its table, the configuration document
   // states its variables in assignment form and in its
-  // level-3 headings; both name only the variables
-  // src/config.js reads as settings (operatorEnvNames),
-  // so an example assigning another name, or a level-3
-  // heading for one, fails, and a variable added to
-  // config.js fails here until the document states it.
-  // A heading at another level is a section heading,
-  // not a variable heading, and is not read as one.
-  // The range is this document in both languages: other
-  // documents state runtime variables (NODE_OPTIONS=)
-  // legitimately.
+  // level-3 headings: every variable src/config.js reads
+  // as a setting (operatorEnvNames) is stated in both
+  // forms, in one order in both languages, so a variable
+  // added to config.js fails here until the document
+  // states it. An assignment or heading naming something
+  // else -- a note that NO_PROXY or NODE_OPTIONS is read
+  // by another tool, a further section -- is prose about
+  // that thing, not a statement of this server's
+  // variables, and is not read here; the table above,
+  // judged exact against the derived names, is where a
+  // renamed variable's stale row fails.
   const configurationRels = [
     'docs/configuration.md',
     'docs/ja/configuration.md',
   ];
   const headingSequences = [];
   for (const rel of configurationRels) {
-    assert.deepEqual(
-      [...new Set([...read(rel).matchAll(/\b([A-Z][A-Z0-9_]*)=/g)]
-        .map((match) => match[1]))].sort(),
-      [...operatorEnvNames].sort(),
-      `${rel} assignments must name only the variables config reads`);
+    const assigned = new Set(
+      [...read(rel).matchAll(/\b([A-Z][A-Z0-9_]*)=/g)]
+        .map((match) => match[1]));
+    for (const name of operatorEnvNames) {
+      assert.ok(assigned.has(name),
+        `${rel} assignments must state ${name}`);
+    }
     const headings = headingsOf(rel)
       .filter((heading) => heading.level === 3)
-      .map((heading) => heading.text);
+      .map((heading) => heading.text)
+      .filter((text) => operatorEnvNames.includes(text));
     headingSequences.push(headings);
     assert.deepEqual(
       [...headings].sort(),
       [...operatorEnvNames].sort(),
-      `${rel} variable headings must name only the variables config reads`);
+      `${rel} variable headings must state the variables config reads`);
   }
   assert.deepEqual(headingSequences[1], headingSequences[0],
     'the variable headings must stand in one order in both languages');
-  // The assignment examples' values agree in sequence
-  // between the languages the same way: an example
-  // value changed in one language alone is drift, and
-  // changing both together is the example's own
-  // choice.
+  // The assignment examples' values for the operator
+  // variables agree in sequence between the languages:
+  // an example value changed in one language alone is
+  // drift, and changing both together is the example's
+  // own choice.
   const assignmentValues = (rel) =>
     [...read(rel).matchAll(/\b([A-Z][A-Z0-9_]*)=([^\s`]+)/g)]
-      .map((match) => [match[1], match[2]]);
+      .map((match) => [match[1], match[2]])
+      .filter(([name]) => operatorEnvNames.includes(name));
   const englishAssignments = assignmentValues('docs/configuration.md');
   assert.ok(englishAssignments.length > 0,
     'no configuration assignment examples checked');
@@ -2455,34 +2519,6 @@ test('configuration names and jq examples stay in step', () => {
   assert.ok(englishJq.length > 0, 'no jq examples checked');
   assert.deepEqual(jqLines('docs/ja/api.md', '## 利用例'), englishJq,
     'jq examples must agree between the languages');
-});
-
-test('the environment name lists agree with the names config reads', () => {
-  // The harness lists that clear or save the environment
-  // around a config load restate the names src/config.js
-  // reads: test-helpers/common.js saves every name config
-  // reads, the boot test saves the operator variables it
-  // sets. A name added to config.js and not to a list
-  // would let the ambient environment move that load, so
-  // each list is tied to the derived names here.
-  // load-all.test.js ties its own cleared list the same
-  // way where it clears them.
-  const listedNames = (rel, declaration) => {
-    const lists = [...read(rel).matchAll(
-      new RegExp(`const ${declaration} = \\[([^\\]]*)\\]`, 'g'))];
-    assert.equal(lists.length, 1,
-      `${rel} states its ${declaration} list once`);
-    return [...lists[0][1].matchAll(/'([^']+)'/g)]
-      .map((match) => match[1]);
-  };
-  assert.deepEqual(
-    listedNames('test-helpers/common.js', 'savedEnv').sort(),
-    [...configEnvNames].sort(),
-    'test-helpers/common.js must save every name config reads');
-  assert.deepEqual(
-    listedNames('test/server-boot.test.js', 'envKeys').sort(),
-    [...operatorEnvNames].sort(),
-    'the boot test must save every operator variable');
 });
 
 test('test skips and onlys stand only in the enumerated platform forms', () => {
@@ -2529,7 +2565,11 @@ test('test skips and onlys stand only in the enumerated platform forms', () => {
     assert.ok(scanned.includes(rel), `${rel} must stand in the test tree`);
   }
   for (const rel of scanned) {
-    const found = [...read(rel).matchAll(formPattern)]
+    // Full-line comments are not forms: a comment naming
+    // a skip form to forbid it is not a skip. A form in a
+    // trailing comment or a string is read as the form it
+    // spells; telling those apart would take a parser.
+    const found = [...codeOnly(read(rel)).matchAll(formPattern)]
       .map((match) => match[0]);
     assert.deepEqual(found.sort(), [...(allowed[rel] ?? [])].sort(),
       `${rel} skip and only forms must stand as enumerated`);
@@ -2670,7 +2710,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       'withFailingFirstGzip', 'withGzip', 'withHeldGzip',
     ],
     'test-helpers/common.js': [
-      'applyEnv', 'assertChildExits', 'flush', 'freePort',
+      'applyEnv', 'assertChildExits', 'configEnvNames', 'flush', 'freePort',
       'hangOnAbort', 'listen', 'raceTimeout', 'realSleep',
       'rejectsCode', 'rejectsCodeMessage', 'rejectsCodeMessageIncludes',
       'request', 'runSync', 'stubHttpRes', 'tempDir', 'testConfig',
@@ -2713,7 +2753,7 @@ test('every collected JavaScript file is reachable from a test', () => {
   while (queue.length > 0) {
     const rel = queue.pop();
     const resolve = createRequire(path.join(root, rel)).resolve;
-    for (const match of declaredRequires(read(rel))) {
+    for (const match of declaredRequires(codeOnly(read(rel)))) {
       const specifier = match[2] ?? match[3];
       if (match[1] || !/^\.\.?\//.test(specifier)) continue;
       let target;

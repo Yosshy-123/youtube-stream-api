@@ -4,6 +4,7 @@
 // in their real forms; unobserved spelling variants of
 // the same kind are not.
 const test = require('node:test');
+const { after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -38,14 +39,33 @@ function trySymlink(target, link, type) {
 const relative = (dir, files) =>
   files.map((file) => path.relative(dir, file).split(path.sep).join('/'));
 
+// Every top-level test in this file registers through
+// countedTest, so the after() judgment below can tell a
+// whole-file run from a subset run (a name pattern, say):
+// only a run where every registered test ran has planted
+// the whole inventory, and only there are the counts
+// judged. A subset run plants part of the inventory and
+// judges none of it; the whole-file run in npm test is
+// where the inventory stands or falls, in any execution
+// order.
+let topLevelRegistered = 0;
+let topLevelRan = 0;
+const countedTest = (name, fn) => {
+  topLevelRegistered++;
+  return test(name, async (t) => {
+    topLevelRan++;
+    await fn(t);
+  });
+};
+
 // Judge a planted entry, or report the planting as
 // skipped when this filesystem cannot hold it. The counts
-// are judged by the last test in this file: a skip is
-// legitimate only where canPlant said the entry cannot be
-// held, so every plantable entry must actually have been
-// judged -- a planted that skipped unconditionally would
-// otherwise turn the whole inventory green by omission,
-// named skips or not.
+// are judged in after() below: a skip is legitimate only
+// where canPlant said the entry cannot be held, so every
+// plantable entry must actually have been judged -- a
+// planted that skipped unconditionally would otherwise
+// turn the whole inventory green by omission, named
+// skips or not.
 let plantedCalls = 0;
 let plantedPlantable = 0;
 let plantedJudged = 0;
@@ -72,7 +92,7 @@ function refused(t, rel, pattern) {
   return dir;
 }
 
-test('one scan collects JavaScript from the code directories and nothing else', async (t) => {
+countedTest('one scan collects JavaScript from the code directories and nothing else', async (t) => {
   const dir = tempDir(t, 'check-syntax-scan-');
   write(dir, 'top.js', '');
   write(dir, 'src/keep.js', '');
@@ -122,7 +142,7 @@ test('one scan collects JavaScript from the code directories and nothing else', 
   );
 });
 
-test('node_modules, .gitmodules, other module forms and a nested package.json are refused', async (t) => {
+countedTest('node_modules, .gitmodules, other module forms and a nested package.json are refused', async (t) => {
   // node_modules and .gitmodules are refused by name in
   // any letter case, nested or not: on a case-insensitive
   // filesystem they are the same entry.
@@ -167,7 +187,7 @@ test('node_modules, .gitmodules, other module forms and a nested package.json ar
   );
 });
 
-test('an unreadable or missing directory is a readable error, not a stack trace', (t) => {
+countedTest('an unreadable or missing directory is a readable error, not a stack trace', (t) => {
   const dir = tempDir(t, 'check-syntax-missing-');
   const missing = path.join(dir, 'no-such-dir');
   assert.throws(() => scanTree(missing), /cannot read directory/);
@@ -177,7 +197,7 @@ test('an unreadable or missing directory is a readable error, not a stack trace'
   assert.doesNotMatch(result.stderr, /at Object|node:internal/);
 });
 
-test('check-syntax: unverified strings cannot inject a workflow command into the log', async (t) => {
+countedTest('check-syntax: unverified strings cannot inject a workflow command into the log', async (t) => {
   // A source line spelled as a workflow command cannot
   // start a log line: diagnostic lines are indented and
   // sanitized, control characters escaped.
@@ -214,7 +234,7 @@ test('check-syntax: unverified strings cannot inject a workflow command into the
   });
 });
 
-test('checkFiles compiles in order and reports the first failure', (t) => {
+countedTest('checkFiles compiles in order and reports the first failure', (t) => {
   const dir = tempDir(t, 'check-syntax-files-');
   const good = write(dir, 'good.js', 'const x = 1;\n');
   checkFiles([good]);
@@ -257,7 +277,7 @@ test('checkFiles compiles in order and reports the first failure', (t) => {
   );
 });
 
-test('the CLI refuses an empty tree and extra arguments, and defaults to the working directory', (t) => {
+countedTest('the CLI refuses an empty tree and extra arguments, and defaults to the working directory', (t) => {
   const dir = tempDir(t, 'check-syntax-cli-');
   const empty = runCli(dir);
   assert.equal(empty.status, 1);
@@ -273,7 +293,7 @@ test('the CLI refuses an empty tree and extra arguments, and defaults to the wor
   assert.match(result.stdout, /1 JavaScript files OK/);
 });
 
-test('the file-type inventory admits only the stated types and placements', (t) => {
+countedTest('the file-type inventory admits only the stated types and placements', (t) => {
   const dir = tempDir(t, 'check-syntax-inventory-');
   for (const rel of [
     'a.js', 'README.md', 'docs/guide.md', 'LICENSE', '.gitignore',
@@ -325,7 +345,7 @@ test('the file-type inventory admits only the stated types and placements', (t) 
   }
 });
 
-test('case collisions and Windows-uncheckoutable names are refused', async (t) => {
+countedTest('case collisions and Windows-uncheckoutable names are refused', async (t) => {
   // Names whose lowercased NFC forms match cannot both be
   // checked out on a case-insensitive filesystem. Where
   // the filesystem itself merges a pair, that pair's
@@ -414,7 +434,7 @@ test('case collisions and Windows-uncheckoutable names are refused', async (t) =
   ]);
 });
 
-test('the root package.json is parsed', (t) => {
+countedTest('the root package.json is parsed', (t) => {
   const dir = tempDir(t, 'check-syntax-json-');
   write(dir, 'a.js', '');
   write(dir, 'package.json', '{"ok":}\n');
@@ -424,7 +444,7 @@ test('the root package.json is parsed', (t) => {
   assert.match(result.stderr, /package\.json is not valid JSON/);
 });
 
-test('a non-regular file is refused, not skipped', (t) => {
+countedTest('a non-regular file is refused, not skipped', (t) => {
   if (process.platform === 'win32') {
     t.skip('no mkfifo on Windows');
     return;
@@ -439,15 +459,18 @@ test('a non-regular file is refused, not skipped', (t) => {
   assert.throws(() => scanTree(dir), /pipe\.js is not a regular file/);
 });
 
-// The skip gate for the planted inventory above. The call
-// count is the inventory's size as enumerated in this file
-// (adding an entry updates it in the same change); the
-// judged count must equal the plantable count on whatever
-// filesystem this runs, so no plantable entry was skipped
-// and no entry was dropped from the inventory silently.
-// Top-level tests in this file run in order, so this last
-// test sees the final counts.
-test('every plantable planted entry was judged, none skipped', () => {
+// The skip gate for the planted inventory above, judged
+// after every test in this file has run, in whatever
+// order they ran. The call count is the inventory's size
+// as enumerated in this file (adding an entry updates it
+// in the same change); the judged count must equal the
+// plantable count on whatever filesystem this runs, so no
+// plantable entry was skipped and no entry was dropped
+// from the inventory silently. A subset run, where not
+// every registered test ran, planted only part of the
+// inventory and is not judged here.
+after(() => {
+  if (topLevelRan < topLevelRegistered) return;
   assert.equal(plantedCalls, 34, 'the planted inventory stands whole');
   assert.equal(plantedJudged, plantedPlantable,
     'every entry this filesystem can hold was judged');

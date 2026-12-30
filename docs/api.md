@@ -270,7 +270,7 @@ If anything could be fetched, even partially, the response is a 200 — unless a
 | 405 | A method other than GET on the correct path, and CONNECT |
 | 408 | Incomplete reception ran past the receive timeout; after an earlier non-closing response it is sent behind that response |
 | 417 | An `Expect` value other than a lone `100-continue` |
-| 431 | The request line and headers together exceeded 16 KiB (16,384 bytes) |
+| 431 | The counted size of the request URL and headers reached 16 KiB (16,384 bytes). The counted size is the URL length plus each header's name length and value length, in bytes — a value counted from its first byte that is not a space or tab, trailing spaces and tabs included — with the method, HTTP version, and separators not counted. Only a counted size below that bound is accepted, so the bytes on the wire can exceed it: with many small headers, or with leading spaces or tabs in a value or empty lines before the request, which have no size bound and are bounded only by the header-reception time limit (see [Concurrency and wait time](#concurrency-and-wait-time)) |
 | 500 | Internal server error |
 | 501 | An upgrade request (WebSocket, h2c, and the like) |
 | 502 | See below |

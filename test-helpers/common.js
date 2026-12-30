@@ -45,18 +45,50 @@ const applyEnv = (entries) => {
   }
 };
 
+// The environment names src/config.js reads, derived
+// here once from its source -- the process.env.NAME form
+// used there, the bracket forms process.env['NAME'] and
+// process.env["NAME"], and a destructuring
+// { NAME, OTHER: alias } = process.env -- so every harness
+// list that saves or clears the environment around a
+// config load states this one list instead of restating
+// the names. https_proxy is read only to reject it; it
+// stands first, because where names fold case (Windows)
+// it is HTTPS_PROXY itself. An alias
+// (const env = process.env), a rest binding, and a
+// computed or template-literal name state no name in
+// this reading and are not tracked.
+const configEnvNames = (() => {
+  const source = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'config.js'), 'utf8');
+  const names = [];
+  for (const match of source.matchAll(
+    /\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*\])/g)) {
+    names.push(match[1] ?? match[2] ?? match[3]);
+  }
+  for (const match of source.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b/g)) {
+    for (const entry of match[1].split(',')) {
+      const name = /^\s*([A-Za-z_]\w*)\s*(?::|=|$)/.exec(entry);
+      if (name) names.push(name[1]);
+    }
+  }
+  const unique = [...new Set(names)];
+  return [
+    ...unique.filter((name) => name === 'https_proxy'),
+    ...unique.filter((name) => name !== 'https_proxy'),
+  ];
+})();
+
 // The production wiring values the harness needs, taken
 // from src/config itself so no copy can drift. Config
 // reads its environment at load, so it is loaded here
 // with those variables cleared -- the ambient environment
 // can neither move nor fail a test that only needs a
 // bound -- and the saved environment and any prior
-// module-cache entry are restored afterwards. Lowercase
-// https_proxy goes first: where names fold case
-// (Windows) it is HTTPS_PROXY itself.
+// module-cache entry are restored afterwards.
 const testConfig = (() => {
   const configPath = require.resolve('../src/config');
-  const savedEnv = ['https_proxy', 'HTTPS_PROXY', 'PORT', 'CACHE_TTL_MS']
+  const savedEnv = configEnvNames
     .map((key) => [key, process.env[key]]);
   for (const [key] of savedEnv) delete process.env[key];
   const cachedModule = require.cache[configPath];
@@ -367,6 +399,7 @@ const stubHttpRes = (statusCode, body, headers = {}) => {
 };
 
 module.exports = {
+  configEnvNames,
   testConfig,
   realSleep,
   flush,
