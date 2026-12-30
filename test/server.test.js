@@ -890,9 +890,10 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
   // handler defers its 400 and pauses reading
   // (rawJsonAnswer), so a malformed flood behind it is
   // never parsed into further answers: only the first
-  // 400 is sent -- it closes the connection -- dated at
-  // its arrival, not the flood's, over two seconds
-  // later, and no listener warning is emitted. The flood
+  // 400 is sent -- it closes the connection -- and when
+  // it reaches the client it is dated at its arrival,
+  // not the flood's, over two seconds later, and no
+  // listener warning is emitted. The flood
   // is paced writes, spaced to arrive separately and give
   // the parser-error path its chance to re-emit, then
   // unpaced writes of volume; pacing all of them would
@@ -930,33 +931,43 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
     false,
     'flooded raw answers: server closed after both answers, not timed out'
   );
-  assert.deepEqual(
-    bothAnswers.data.match(/HTTP\/1\.1 \d+/g),
-    ['HTTP/1.1 502', 'HTTP/1.1 400'],
-    'flooded raw answers: handler answer first, first raw answer second'
-  );
-  const rawAnswer = bothAnswers.data.slice(bothAnswers.data.indexOf('HTTP/1.1 400'));
   // The flood sits unread behind the pause, so the destroy
   // after the flush can reset the connection and cut the
-  // tail the client has not read yet: the body may arrive
-  // truncated, and an endsWith pin would flake on that.
-  // What is pinned instead is that the body starts and
-  // nothing follows it -- the received tail is a prefix of
-  // the body -- so a second answer or any other bytes
-  // after it still fail here, on top of the status lines
-  // pinned above.
-  const rawBodyAt = rawAnswer.indexOf('{"error"');
+  // tail the client has not read yet (rawJsonAnswer states
+  // that delivery cost): the 400 may arrive truncated, or
+  // be lost whole when the reset lands before the client
+  // reads it, the same outcome assertClosingAnswerAlone
+  // allows a closing answer under a flood. What is pinned
+  // is that no second raw answer follows the handler
+  // answer, and that a 400 which does arrive is the first
+  // deferred one: its body starts, nothing follows it --
+  // the received tail is a prefix of the body -- and its
+  // Date is its arrival. Delivery without a flood behind
+  // it is pinned by the malformed case above.
+  const floodedStatuses = bothAnswers.data.match(/HTTP\/1\.1 \d+/g) ?? [];
   assert.ok(
-    rawBodyAt !== -1 &&
-      '{"error":"bad request"}'.startsWith(rawAnswer.slice(rawBodyAt)),
-    'flooded raw answers: the raw body starts and nothing follows it'
+    floodedStatuses.length >= 1 &&
+      floodedStatuses.length <= 2 &&
+      floodedStatuses[0] === 'HTTP/1.1 502' &&
+      (floodedStatuses.length === 1 || floodedStatuses[1] === 'HTTP/1.1 400'),
+    'flooded raw answers: handler answer first, at most the first raw ' +
+      `answer second, got ${JSON.stringify(floodedStatuses)}`
   );
-  const rawDate = /^date: (.+)$/im.exec(rawAnswer);
-  assert.ok(rawDate, 'flooded raw answers: raw answer carries Date');
-  assert.ok(
-    Date.parse(rawDate[1]) <= firstMalformedAt + 1_000,
-    `flooded raw answers: the first deferred answer is sent, dated at its arrival: ${rawDate[1]}`
-  );
+  if (floodedStatuses.length === 2) {
+    const rawAnswer = bothAnswers.data.slice(bothAnswers.data.indexOf('HTTP/1.1 400'));
+    const rawBodyAt = rawAnswer.indexOf('{"error"');
+    assert.ok(
+      rawBodyAt !== -1 &&
+        '{"error":"bad request"}'.startsWith(rawAnswer.slice(rawBodyAt)),
+      'flooded raw answers: the raw body starts and nothing follows it'
+    );
+    const rawDate = /^date: (.+)$/im.exec(rawAnswer);
+    assert.ok(rawDate, 'flooded raw answers: raw answer carries Date');
+    assert.ok(
+      Date.parse(rawDate[1]) <= firstMalformedAt + 1_000,
+      `flooded raw answers: the first deferred answer is sent, dated at its arrival: ${rawDate[1]}`
+    );
+  }
   assert.ok(
     !floodStderr.includes('MaxListenersExceededWarning'),
     `flooded raw answers: no listener warning under the flood: ${floodStderr}`
@@ -1163,8 +1174,7 @@ test('a foreign-Expect follower flood behind a closing response shuts down clean
   const shutdownAt = Date.now();
   if (!noSigterm) child.kill('SIGTERM');
   releaseProxy();
-  if (noSigterm) child.kill('SIGTERM');
-  else {
+  if (!noSigterm) {
     const { code, at } = await awaitExit(exited);
     assert.equal(code, 0, 'shutdown after the flood is clean, not forced');
     assert.ok(at - shutdownAt < 8_000,
@@ -1174,6 +1184,13 @@ test('a foreign-Expect follower flood behind a closing response shuts down clean
   const { data, timedOut } = await done;
   assertClosingAnswerAlone({ data, timedOut });
   assertOneRound(state.connects - connectsBefore, 'the flood spent no upstream round');
+  // On Windows kill() terminates the child outright, so
+  // it runs only after the round and the closing answer
+  // above have completed; killing at the gate instead
+  // would cut the round at its parallel routes and leave
+  // nothing to judge. Only the clean shutdown goes
+  // unobserved there, as in the closing-response cases.
+  if (noSigterm) child.kill('SIGTERM');
 });
 
 test('a raw answer behind a closing response is never sent', async (t) => {

@@ -5,7 +5,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { runSync, tempDir, withEnv, realSleep, waitFor } = require('../test-helpers/common');
@@ -213,7 +212,7 @@ const creates = (calls) => calls.filter((c) => c[0] === 'gh' && c[2] === 'create
 const gitIn = (dir) => (args) => {
   const result = runSync('git', args, {
     cwd: dir,
-    envOverrides: { HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull },
+    envOverrides: { HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
   });
   assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
   return result.stdout.trim();
@@ -1043,11 +1042,11 @@ test('subprocess environment overrides are exact sets: GH_REPO and GH_HOST for g
   const basic = Buffer.from(`x-access-token:${token}`).toString('base64');
   const gitLocal = {
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const gitRemote = {
     ...gitLocal,
-    GIT_DIR: os.devNull,
+    GIT_DIR: '/dev/null',
     GIT_ALLOW_PROTOCOL: 'https',
   };
   const gitAuth = {
@@ -1164,9 +1163,10 @@ test('the default runner starts from an allowlisted environment', async () => {
   // to start, plus the locale its messages are read in.
   // The construction is judged by behavior as well: the
   // child's environment key set must be exactly that list
-  // (plus explicit overrides), so the builder reaching
-  // past the list for any name, or setting a constant of
-  // its own, fails here.
+  // (plus explicit overrides and the names the platform
+  // itself adds past the stated environment, below), so
+  // the builder reaching past the list for any name, or
+  // setting a constant of its own, fails here.
   assert.deepEqual([...CHILD_ENV_KEYS].sort(), [
     'APPDATA',
     'ComSpec',
@@ -1198,11 +1198,30 @@ test('the default runner starts from an allowlisted environment', async () => {
     // child's key set the builder's alone to judge.
     NODE_V8_COVERAGE: undefined,
   };
+  // Names the platform adds to the child past the stated
+  // environment, which the builder cannot omit: on
+  // Windows the spawn fills the required system variables
+  // the environment lacks from the parent (the five below
+  // are the ones the allowlist does not already carry;
+  // the rest of that set is in the list), and on macOS
+  // CoreFoundation sets __CF_USER_TEXT_ENCODING in the
+  // child itself. Each is expected only in the shape
+  // observed: the Windows names when the parent carries
+  // them, the macOS name on every macOS child.
+  const platformKeys =
+    process.platform === 'win32'
+      ? ['HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'USERDOMAIN', 'USERNAME'].filter(
+          (key) => process.env[key] !== undefined
+        )
+      : process.platform === 'darwin'
+        ? ['__CF_USER_TEXT_ENCODING']
+        : [];
   const expectedKeys = [
     ...CHILD_ENV_KEYS.filter((key) => {
       const value = key in ambient ? ambient[key] : process.env[key];
       return value !== undefined;
     }),
+    ...platformKeys,
     'CREATE_RELEASES_TEST_SET',
   ].sort();
   const result = await withEnv(ambient, () =>
@@ -1223,11 +1242,12 @@ test('the default runner starts from an allowlisted environment', async () => {
   // The override lands and PATH is inherited from the
   // allowlist, and the child's key set is exactly the
   // allowlist keys present in the ambient environment plus
-  // the explicit override: an addition the builder makes
-  // on its own -- copying an ambient name past the list,
-  // or setting a constant -- appears as an extra key here
-  // whatever its name is, rather than only when it is one
-  // of a listed few.
+  // the explicit override and the platform's own names
+  // above: an addition the builder makes on its own --
+  // copying an ambient name past the list, or setting a
+  // constant -- appears as an extra key here whatever
+  // its name is, rather than only when it is one of a
+  // listed few.
   assert.equal(
     result.stdout.trim(),
     `set|true|${expectedKeys.join(',')}`
@@ -1235,11 +1255,21 @@ test('the default runner starts from an allowlisted environment', async () => {
 });
 
 test('the default runner deletes an undefined environment override', async () => {
-  const result = await defaultRun(
-    process.execPath,
-    ['-e', 'console.log(typeof process.env.PATH)'],
-    { PATH: undefined },
-    { timeoutMs: 10000 }
+  // APPDATA judges the deletion, not PATH: PATH is one of
+  // the required system variables a Windows spawn fills
+  // back in from the parent when the stated environment
+  // lacks it, so a deleted PATH still reaches the child
+  // there. APPDATA is allowlisted and not refilled, and
+  // the ambient value below makes the deletion observable
+  // on every platform: a builder that kept the allowlisted
+  // copy would hand the child that string.
+  const result = await withEnv({ APPDATA: 'present' }, () =>
+    defaultRun(
+      process.execPath,
+      ['-e', 'console.log(typeof process.env.APPDATA)'],
+      { APPDATA: undefined },
+      { timeoutMs: 10000 }
+    )
   );
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'undefined', 'deleted, not the string from a coerced value');

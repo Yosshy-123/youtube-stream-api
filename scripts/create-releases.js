@@ -80,7 +80,6 @@
 // Historical package.json contents are likewise lenient
 // (warned and skipped); HEAD's is strict, per above.
 const { spawn } = require('node:child_process');
-const os = require('node:os');
 const { parseSemver, compareSemver, sanitizeForLog } = require('./check-version-bump');
 
 // Only what a child needs to start; everything else reaches a
@@ -301,10 +300,14 @@ function ghEnvOverrides(env) {
   return overrides;
 }
 
+// The null device is spelled /dev/null on every platform:
+// Git for Windows rejects the Windows spelling Node's
+// os.devNull gives (\\.\nul) as a config path, and accepts
+// this one, as POSIX git does.
 function gitEnvOverrides() {
   return {
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_CONFIG_GLOBAL: '/dev/null',
   };
 }
 
@@ -316,7 +319,7 @@ function gitEnvOverrides() {
 function remoteGitEnvOverrides(env) {
   const overrides = {
     ...gitEnvOverrides(),
-    GIT_DIR: os.devNull,
+    GIT_DIR: '/dev/null',
     GIT_ALLOW_PROTOCOL: 'https',
   };
   const token = env.GH_TOKEN;
