@@ -101,6 +101,43 @@ test('video order is height before fps and bitrate', () => {
   assert.deepEqual(orderOf([highBitrate, lowBitrate]), [137, 136], 'bitrate tie-break, reversed input');
 });
 
+test('a negative height ties a missing height for ordering, returned as stated', () => {
+  // Height ordering reads a stated negative as no height
+  // at all -- the same key a missing height carries -- so
+  // fps, then bitrate, decide between the two, exactly as
+  // between two missing heights. The returned height
+  // itself is the stated value, never clamped. Each pair
+  // is stated in both input orders, so the order is the
+  // comparator's, not the input's surviving by accident.
+  const orderOf = (formats) =>
+    buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
+      ...formats,
+      audioFmt({ itag: 251 }),
+    ] })]).streams.video;
+  const negativeFps = fmt({ itag: 137, height: -1080, fps: 60, bitrate: 1_000_000 });
+  const missingFps = fmt({ itag: 136, height: null, fps: 30, bitrate: 9_000_000 });
+  assert.deepEqual(orderOf([missingFps, negativeFps]).map((v) => v.itag),
+    [137, 136], 'tied on height, fps decides');
+  assert.deepEqual(orderOf([negativeFps, missingFps]).map((v) => v.itag),
+    [137, 136], 'tied on height, fps decides, reversed input');
+  const negativeBitrate = fmt({ itag: 137, height: -1080, fps: 30, bitrate: 9_000_000 });
+  const missingBitrate = fmt({ itag: 136, height: null, fps: 30, bitrate: 1_000_000 });
+  assert.deepEqual(orderOf([missingBitrate, negativeBitrate]).map((v) => v.itag),
+    [137, 136], 'tied on height and fps, bitrate decides');
+  assert.deepEqual(orderOf([negativeBitrate, missingBitrate]).map((v) => v.itag),
+    [137, 136], 'tied on height and fps, bitrate decides, reversed input');
+  // A stated positive height still ranks ahead of both,
+  // and the negative height is returned as stated.
+  const ranked = orderOf([
+    negativeFps,
+    fmt({ itag: 248, height: 720, fps: 30, bitrate: 1_000_000 }),
+    missingFps,
+  ]);
+  assert.deepEqual(ranked.map((v) => v.itag), [248, 137, 136]);
+  assert.equal(ranked[1].height, -1080, 'the stated negative height stands');
+  assert.equal(ranked[2].height, null, 'the missing height stands');
+});
+
 test('buildPayload only takes adaptive formats from the sources', () => {
   const adaptiveWithFormats = wrap({
     formats: [fmt({ itag: 18, height: 360, width: 640, qualityLabel: '360p' })], // fallback clients carry these; must be ignored
@@ -452,14 +489,17 @@ test('a non-default track group is ranked by its best entry, not its first', () 
     ['https://x.example.com/es140', 'https://x.example.com/es100', 'https://x.example.com/fr120']);
 });
 
-test('a track whose best bitrate is negative sorts behind a null-bitrate track', () => {
+test('a track whose best bitrate is negative ties a null-bitrate track', () => {
   const p = buildPayload('ABCDEFGHIJK', [wrap({ adaptiveFormats: [
     audioFmt({ itag: 251, bitrate: -100, audioTrack: track('es'), url: 'https://x.example.com/es' }),
     audioFmt({ itag: 251, bitrate: null, audioTrack: track('fr'), url: 'https://x.example.com/fr' }),
   ] })]);
-  // null reads as 0 in the sort; a stated negative stays below it.
+  // The ordering key reads a stated negative as no bitrate
+  // at all, tying the null beside it, so the groups keep
+  // first-seen order; the returned bitrate stays stated.
   assert.deepEqual(p.streams.audio.map((a) => a.url),
-    ['https://x.example.com/fr', 'https://x.example.com/es']);
+    ['https://x.example.com/es', 'https://x.example.com/fr']);
+  assert.equal(p.streams.audio[0].bitrate, -100);
 });
 
 test('the default track sorts ahead of untracked surround, then non-default tracks', () => {
@@ -724,10 +764,13 @@ test('negative numeric fields are as stated; zero stays zero', () => {
   const a = p.streams.audio.find((x) => x.itag === 251);
   assert.equal(a.sampleRate, -48000);
   assert.equal(a.size, 0);
-  // Null reads as 0 for ordering, so it ranks ahead of a
-  // stated negative, which is never clamped up to 0.
-  assert.deepEqual(p.streams.video.map((v) => v.itag), [248, 249, -137]);
-  assert.deepEqual(p.streams.audio.map((x) => x.itag), [250, 251]);
+  // Height ordering reads a stated negative as no height
+  // at all, tying the missing height beside it (fps and
+  // bitrate tie here too, so input order stands); the
+  // returned fields above stay as stated.
+  assert.deepEqual(p.streams.video.map((v) => v.itag), [248, -137, 249]);
+  // The audio bitrate ordering key ties the same way.
+  assert.deepEqual(p.streams.audio.map((x) => x.itag), [251, 250]);
 });
 
 test('long quality and track fields pass through as stated', () => {

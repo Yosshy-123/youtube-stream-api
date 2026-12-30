@@ -12,7 +12,7 @@ const http = require('node:http');
 const zlib = require('node:zlib');
 const { httpError } = require('../src/errors');
 const { nowMs } = require('../src/clock');
-const { flush, raceTimeout, realSleep, listen, request, waitFor, withFixedNow, trackSockets } = require('../test-helpers/common');
+const { flush, raceTimeout, listen, request, waitFor, withFixedNow, trackSockets } = require('../test-helpers/common');
 const {
   withGzip,
   withHeldGzip,
@@ -43,24 +43,30 @@ function incompressibleData() {
 }
 
 test('a body with a cache deadline is served from cache only inside its window', async () => {
-  const { handle, counter } = countingHandler(() =>
-    serviceResult({ ...bodyCacheFields() })
-  );
-  const first = await callHandler(handle);
-  assert.equal(first.headers['X-Cache'], 'MISS');
-  const second = await callHandler(handle);
-  assert.equal(second.headers['X-Cache'], 'HIT');
-  assert.equal(counter.calls, 1, 'partial body serves inside its window');
-  // The partial window itself bounds the stored body.
-  const { handle: short, counter: shortCounter } = countingHandler(() =>
-    serviceResult({ payload: { id: 'ABCDEFGHIJK' }, ...bodyCacheFields(1000) })
-  );
-  await callHandler(short);
-  await callHandler(short);
-  assert.equal(shortCounter.calls, 1);
-  await realSleep(1300);
-  await callHandler(short);
-  assert.equal(shortCounter.calls, 2, 'partial body expires with the failure window');
+  // On a frozen clock: the inside-window hit is judged at
+  // the storing moment itself, so load cannot carry it
+  // past the deadline before it runs; the clock is then
+  // set past the deadline outright for the expiry probe.
+  await withFixedNow(1_000_000, async (setNow) => {
+    const { handle, counter } = countingHandler(() =>
+      serviceResult({ ...bodyCacheFields() })
+    );
+    const first = await callHandler(handle);
+    assert.equal(first.headers['X-Cache'], 'MISS');
+    const second = await callHandler(handle);
+    assert.equal(second.headers['X-Cache'], 'HIT');
+    assert.equal(counter.calls, 1, 'partial body serves inside its window');
+    // The partial window itself bounds the stored body.
+    const { handle: short, counter: shortCounter } = countingHandler(() =>
+      serviceResult({ payload: { id: 'ABCDEFGHIJK' }, ...bodyCacheFields(1000) })
+    );
+    await callHandler(short);
+    await callHandler(short);
+    assert.equal(shortCounter.calls, 1);
+    setNow(1_001_300);
+    await callHandler(short);
+    assert.equal(shortCounter.calls, 2, 'partial body expires with the failure window');
+  });
 });
 
 test('body-cache deadline is the service absolute moment: gzip time does not extend it', async () => {
@@ -668,25 +674,31 @@ test('storing a body sweeps expired bodies instead of evicting live ones', async
   // The counted-size budget fits two bodies. C (long deadline) and A
   // (short) are stored; after A expires, storing B must sweep
   // A -- if it merely evicted oldest-first for budget, C would
-  // go instead and its next request would miss.
-  const spans = { AAAAAAAAAAA: 30, BBBBBBBBBBB: 60_000, CCCCCCCCCCC: 60_000 };
-  const { handle, counter } = countingHandler(
-    (id) => serviceResult({
-      payload: { id, data: 'x'.repeat(100) },
-      ...bodyCacheFields(spans[id]),
-    }),
-    { bodyCacheMaxCharge: 800 }
-  );
-  await ask(handle, 'CCCCCCCCCCC');
-  await ask(handle, 'AAAAAAAAAAA');
-  await realSleep(60); // A's deadline passes; nobody asks for A
-  await ask(handle, 'BBBBBBBBBBB'); // the store sweeps A
-  const cAgain = await ask(handle, 'CCCCCCCCCCC');
-  assert.equal(cAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the sweep');
-  assert.equal(counter.byId.get('CCCCCCCCCCC'), 1);
-  const aAgain = await ask(handle, 'AAAAAAAAAAA');
-  assert.equal(aAgain.headers['X-Cache'], 'MISS', 'the expired body was swept');
-  assert.equal(counter.byId.get('AAAAAAAAAAA'), 2);
+  // go instead and its next request would miss. On a frozen
+  // clock, set past A's deadline outright: in real time a
+  // loaded machine could let the 30ms span lapse before A
+  // was even stored, and the same assertions would pass
+  // with no sweep exercised at all.
+  await withFixedNow(1_000_000, async (setNow) => {
+    const spans = { AAAAAAAAAAA: 30, BBBBBBBBBBB: 60_000, CCCCCCCCCCC: 60_000 };
+    const { handle, counter } = countingHandler(
+      (id) => serviceResult({
+        payload: { id, data: 'x'.repeat(100) },
+        ...bodyCacheFields(spans[id]),
+      }),
+      { bodyCacheMaxCharge: 800 }
+    );
+    await ask(handle, 'CCCCCCCCCCC');
+    await ask(handle, 'AAAAAAAAAAA');
+    setNow(1_000_060); // A's deadline passes; nobody asks for A
+    await ask(handle, 'BBBBBBBBBBB'); // the store sweeps A
+    const cAgain = await ask(handle, 'CCCCCCCCCCC');
+    assert.equal(cAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the sweep');
+    assert.equal(counter.byId.get('CCCCCCCCCCC'), 1);
+    const aAgain = await ask(handle, 'AAAAAAAAAAA');
+    assert.equal(aAgain.headers['X-Cache'], 'MISS', 'the expired body was swept');
+    assert.equal(counter.byId.get('AAAAAAAAAAA'), 2);
+  });
 });
 
 test('a gzip recharge sweeps expired bodies instead of evicting live ones', async () => {
@@ -695,28 +707,32 @@ test('a gzip recharge sweeps expired bodies instead of evicting live ones', asyn
   // deadline) and C (live) are stored plain; after B expires,
   // a gzip hit on C recharges the budget. The expired B must
   // be swept for that charge -- evicting oldest-first without
-  // pruning would drop the live A instead.
-  const spans = { AAAAAAAAAAA: 60_000, BBBBBBBBBBB: 30, CCCCCCCCCCC: 60_000 };
-  const { handle, counter } = countingHandler(
-    (id) => serviceResult({
-      payload: { id, data: 'x'.repeat(2_000) },
-      ...bodyCacheFields(spans[id]),
-    }),
-    { bodyCacheMaxCharge: 6_900 }
-  );
-  await ask(handle, 'AAAAAAAAAAA');
-  await ask(handle, 'BBBBBBBBBBB');
-  await ask(handle, 'CCCCCCCCCCC');
-  await realSleep(60); // B's deadline passes; nobody asks for B
-  const cGzip = await ask(handle, 'CCCCCCCCCCC', { 'accept-encoding': 'gzip' });
-  assert.equal(cGzip.headers['X-Cache'], 'HIT');
-  assert.equal(cGzip.headers['Content-Encoding'], 'gzip');
-  const aAgain = await ask(handle, 'AAAAAAAAAAA');
-  assert.equal(aAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the recharge');
-  assert.equal(counter.byId.get('AAAAAAAAAAA'), 1);
-  const bAgain = await ask(handle, 'BBBBBBBBBBB');
-  assert.equal(bAgain.headers['X-Cache'], 'MISS', 'the expired body was swept');
-  assert.equal(counter.byId.get('BBBBBBBBBBB'), 2);
+  // pruning would drop the live A instead. On a frozen
+  // clock, as the store sweep above: the 30ms span cannot
+  // lapse before B is stored, however loaded the machine.
+  await withFixedNow(1_000_000, async (setNow) => {
+    const spans = { AAAAAAAAAAA: 60_000, BBBBBBBBBBB: 30, CCCCCCCCCCC: 60_000 };
+    const { handle, counter } = countingHandler(
+      (id) => serviceResult({
+        payload: { id, data: 'x'.repeat(2_000) },
+        ...bodyCacheFields(spans[id]),
+      }),
+      { bodyCacheMaxCharge: 6_900 }
+    );
+    await ask(handle, 'AAAAAAAAAAA');
+    await ask(handle, 'BBBBBBBBBBB');
+    await ask(handle, 'CCCCCCCCCCC');
+    setNow(1_000_060); // B's deadline passes; nobody asks for B
+    const cGzip = await ask(handle, 'CCCCCCCCCCC', { 'accept-encoding': 'gzip' });
+    assert.equal(cGzip.headers['X-Cache'], 'HIT');
+    assert.equal(cGzip.headers['Content-Encoding'], 'gzip');
+    const aAgain = await ask(handle, 'AAAAAAAAAAA');
+    assert.equal(aAgain.headers['X-Cache'], 'HIT', 'the live oldest body survived the recharge');
+    assert.equal(counter.byId.get('AAAAAAAAAAA'), 1);
+    const bAgain = await ask(handle, 'BBBBBBBBBBB');
+    assert.equal(bAgain.headers['X-Cache'], 'MISS', 'the expired body was swept');
+    assert.equal(counter.byId.get('BBBBBBBBBBB'), 2);
+  });
 });
 
 test('a failed fresh gzip clears the stored promise so the next hit retries', async () => {

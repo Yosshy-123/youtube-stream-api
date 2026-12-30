@@ -31,6 +31,12 @@ const numText = (v) => {
 // included; only a non-string is missing (null).
 const str = (v) => (typeof v === 'string' ? v : null);
 
+// Sort keys only: a missing or negative stated value reads
+// as 0, so the two tie instead of the negative sorting
+// below the missing. The stated value itself is returned
+// as stated either way.
+const sortKey = (v) => (v > 0 ? v : 0);
+
 // Only the parts this API returns are judged: the kind, the
 // subtype token immediately after it, and the first occurrence
 // of the measured codecs spelling `; codecs="..."` after it.
@@ -174,7 +180,7 @@ function shapeVideo(formats) {
       if (seen.has(itag)) continue;
       seen.add(itag);
     }
-    // Sort keys are the entry's own fields (null reads as 0).
+    // Sort keys are the entry's own fields (sortKey).
     kept.push(videoEntry({
       f, mime, itag,
       height: num(f.height), fps: num(f.fps), bitrate: num(f.bitrate),
@@ -182,9 +188,9 @@ function shapeVideo(formats) {
   }
   kept.sort(
     (a, b) =>
-      (b.height || 0) - (a.height || 0) ||
-      (b.fps || 0) - (a.fps || 0) ||
-      (b.bitrate || 0) - (a.bitrate || 0)
+      sortKey(b.height) - sortKey(a.height) ||
+      sortKey(b.fps) - sortKey(a.fps) ||
+      sortKey(b.bitrate) - sortKey(a.bitrate)
   );
   return kept;
 }
@@ -260,8 +266,8 @@ function shapeAudio(formats) {
   for (const e of kept) {
     if (e.rank !== 2) continue;
     const stats = trackStats.get(e.groupKey);
-    if (stats) stats.best = Math.max(stats.best, e.bitrate || 0);
-    else trackStats.set(e.groupKey, { best: e.bitrate || 0, order: trackStats.size });
+    if (stats) stats.best = Math.max(stats.best, sortKey(e.bitrate));
+    else trackStats.set(e.groupKey, { best: sortKey(e.bitrate), order: trackStats.size });
   }
   kept.sort((a, b) => {
     if (a.rank !== b.rank) return a.rank - b.rank;
@@ -271,7 +277,7 @@ function shapeAudio(formats) {
       const byTrack = bStats.best - aStats.best || aStats.order - bStats.order;
       if (byTrack) return byTrack;
     }
-    return (b.bitrate || 0) - (a.bitrate || 0);
+    return sortKey(b.bitrate) - sortKey(a.bitrate);
   });
   return kept.map(audioEntry);
 }

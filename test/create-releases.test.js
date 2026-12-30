@@ -1830,7 +1830,11 @@ const runRunnerChild = (t, child, options) => new Promise((resolve, reject) => {
   proc.stdout.on('data', (chunk) => {
     stdout += chunk;
     if (settledAt === null && stdout.includes('\n')) {
-      settledAt = Date.now();
+      // Monotonic, not the wall clock: a wall-clock step
+      // between the settled line and the close would move
+      // the measured hold without the runner holding
+      // anything longer or shorter.
+      settledAt = performance.now();
     }
   });
   proc.stderr.on('data', (chunk) => { stderr += chunk; });
@@ -1838,7 +1842,7 @@ const runRunnerChild = (t, child, options) => new Promise((resolve, reject) => {
   proc.on('close', (status) => {
     resolve({
       result: { status, stdout, stderr },
-      hold: settledAt === null ? null : Date.now() - settledAt,
+      hold: settledAt === null ? null : performance.now() - settledAt,
     });
   });
 });
@@ -1855,7 +1859,13 @@ test('the default runner clears its grace timer when the child exits inside the 
   const { result, hold } = await runRunnerChild(t, child, { timeoutMs: 300 });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '1', 'the timed-out run still fails');
-  assert.ok(hold !== null && hold < 300,
+  // The bound sits between a cleared timer (the process
+  // exits on the child's exit, a hold near zero) and an
+  // uncleared one (most of the remaining grace, ~900ms):
+  // wide enough that a loaded machine delaying the close
+  // event alone cannot cross it, narrow enough that the
+  // uncleared form still fails.
+  assert.ok(hold !== null && hold < 500,
     `the grace timer was cleared on close, held ${hold}ms after settling`);
 });
 
@@ -1875,7 +1885,10 @@ test('a second stop does not arm a second grace timer', { skip: noTrap }, async 
   const { result, hold } = await runRunnerChild(t, child, { maxBuffer: 1024, timeoutMs: 300 });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), '1', 'the overflowing run still fails');
-  assert.ok(hold !== null && hold < 300,
+  // As above: a second uncleared timer would hold most
+  // of the remaining grace (~700ms here); the bound
+  // leaves load room under that.
+  assert.ok(hold !== null && hold < 500,
     `one grace timer for both stops, held ${hold}ms after settling`);
 });
 

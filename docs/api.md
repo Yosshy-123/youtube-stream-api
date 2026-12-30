@@ -315,7 +315,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 ## Quality and format availability
 
 - The available qualities vary by video; a quality the source does not have will not appear in `streams`.
-- A response may contain entries in only one group. If one group is missing, a completion fetch is attempted unless a restriction, a local-resource failure, a standing upstream HTTP 429 on an adaptive route, or a confirmed-gone result applies. An expired-route exclusion does not trigger completion, so a set completed before exclusion can still return with a group missing; if it still cannot be completed, the result is returned as-is with the missing group as an empty array.
+- A response may contain entries in only one group. If one group is missing, a completion fetch is attempted unless a restriction, a local-resource failure, a standing upstream HTTP 429, or a confirmed-gone result applies. An expired-route exclusion does not trigger completion, so a set completed before exclusion can still return with a group missing; if it still cannot be completed, the result is returned as-is with the missing group as an empty array.
 - Only entries from upstream's adaptive-format list are returned, grouped by MIME type. Choose formats by the properties you need (`height`, `fps`, `container`, `codecs`, `track`, and so on) rather than hardcoding an `itag`, which varies by video and by fetch.
 - `size` and `bitrate` are upstream's figures for the format; the server does not measure the stream itself.
 

@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 
 const { httpError } = require('../src/errors');
 const { nowMs } = require('../src/clock');
-const { flush, realSleep, waitFor, raceTimeout, hangOnAbort, rejectsCode, rejectsCodeMessage } = require('../test-helpers/common');
+const { flush, realSleep, waitFor, raceTimeout, hangOnAbort, rejectsCode, rejectsCodeMessage, withFixedNow } = require('../test-helpers/common');
 const {
   okAnswer,
   audioFormat,
@@ -20,6 +20,7 @@ const {
   sessionStub,
   countedSession,
   countedThrottledBackgroundSession,
+  throttledBackgroundSession,
   sessionOf,
   recordingService,
   makeService,
@@ -399,6 +400,84 @@ test('HTTP 429 is not retried and stops the fallbacks; a 403 beside it still ret
   assert.deepEqual(calls4.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS']);
 });
 
+test('a producer restriction or 429 standing from an earlier round stops the IOS fallback', async () => {
+  // The producer runs last, so its standing failure entry
+  // can outlast the adaptive plain failures recorded
+  // before it: a restriction on its long window, a 429
+  // recorded in a later round than the adaptive entries
+  // beside it. In the offset round the adaptive routes
+  // re-fetch and the IOS plain entry has lapsed, so only
+  // the producer's standing answer can stop the IOS send;
+  // the producer attempt itself replays its entry and
+  // sends nothing. On a frozen clock, set into each
+  // offset outright; the background replacement is
+  // throttled, so no landing deletes the plain entries
+  // early and moves the offset.
+  const scenario = (producerAnswer) => {
+    let answer = producerAnswer;
+    const { svc, called } = recordingService(
+      async (id, name) => {
+        if (name === 'ANDROID_VR') return videoOnlyData(name);
+        if (name === 'IOS_PRODUCER') return answer(name);
+        return refused();
+      },
+      {
+        session: throttledBackgroundSession(),
+        failureCacheMs: 1_000,
+        longFailureCacheMs: 10_000,
+        cache: makeCache(300),
+      }
+    );
+    return { svc, called, setProducerAnswer: (next) => { answer = next; } };
+  };
+
+  // Restriction: round 1 records it on the long window
+  // beside plain adaptive failures; at +2s the plain
+  // entries and the success cache have lapsed and the
+  // restriction alone stands.
+  await withFixedNow(1_000_000, async (setNow) => {
+    const { svc, called } = scenario(() => ageRestricted());
+    const first = await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(called.sort(),
+      ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS']);
+    assert.equal(first.payload.streams.audio.length, 0);
+    setNow(1_002_000);
+    called.length = 0;
+    const second = await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
+      'the standing producer restriction stops the IOS send; the producer replays');
+    assert.equal(second.payload.streams.audio.length, 0);
+  });
+
+  // 429: round 1's producer answers video-only, so no
+  // producer entry stands yet. At +900ms the adaptive
+  // plain entries still replay while the producer
+  // re-fetches and records its 429; at +1.1s the adaptive
+  // plain entries have lapsed and the producer 429 alone
+  // stands.
+  await withFixedNow(1_000_000, async (setNow) => {
+    const { svc, called, setProducerAnswer } =
+      scenario((name) => videoOnlyData(name));
+    await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(called.sort(),
+      ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS']);
+    setProducerAnswer(() => {
+      throw httpError(502, 'upstream HTTP 429', { upstreamStatusCode: 429 });
+    });
+    setNow(1_000_900);
+    called.length = 0;
+    await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(called, ['ANDROID_VR', 'IOS_PRODUCER'],
+      'the producer records its 429 beside replayed adaptive entries');
+    setNow(1_001_100);
+    called.length = 0;
+    const third = await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
+      'the standing producer 429 stops the IOS send; the producer replays');
+    assert.equal(third.payload.streams.audio.length, 0);
+  });
+});
+
 test('a foreground replacement that does not land in time does not hold the round', async () => {
   // Both main routes refuse; the foreground replacement
   // hangs past its wait bound. The round falls through to
@@ -770,7 +849,12 @@ test('partial refusal: background session replacement never blocks the payload',
 });
 
 test('retry backoff sleeps happen in order before each session replacement', async () => {
-  const started = Date.now();
+  // Timed on the monotonic clock, as src/clock.js times
+  // its own stamps: a wall-clock step mid-test could
+  // shrink a measured backoff below its lower bound (or
+  // stretch a reversed one past it), and neither says
+  // anything about the sleep order judged here.
+  const started = performance.now();
   const order = [];
   const refreshAts = [];
   let version = 1;
@@ -778,7 +862,7 @@ test('retry backoff sleeps happen in order before each session replacement', asy
     get: async () => sessionOf('v1'),
     refresh: async () => {
       order.push('refresh');
-      refreshAts.push(Date.now() - started);
+      refreshAts.push(performance.now() - started);
       return sessionOf(`v${++version}`);
     },
   };

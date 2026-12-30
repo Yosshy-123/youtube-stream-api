@@ -237,14 +237,19 @@ function createPlayerClient({
       try {
         await decoded.promise;
       } catch (e) {
+        // Abort and deadline first, as on the connection and
+        // non-200 paths: a cap failure standing beside either
+        // does not surface as its plain or local 502. Below
+        // them, the budget failure's identity still decides
+        // the local failure over the plain too-large one.
+        if (signal.aborted || isAbortError(e)) throw abortError();
+        if (timedOut) throw timeoutError();
         if (e === budgetFailure || e.code === 'DECODE_TOO_LARGE') {
           destroyUpstream(e);
           throw e === budgetFailure
             ? e
             : tooLargeFailure();
         }
-        if (signal.aborted || isAbortError(e)) throw abortError();
-        if (timedOut) throw timeoutError();
         // Do not return a mid-stream socket to the pool.
         destroyUpstream(e);
         throw decodeFailure();

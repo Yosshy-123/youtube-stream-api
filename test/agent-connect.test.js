@@ -223,6 +223,13 @@ test('the tunneled handshake carries the caller TLS options', async (t) => {
   assert.equal('proxyConnectSignal' in tls.options, false);
   assert.equal(tls.options.servername, 'pinned.example.com');
   assert.ok(tls.options.socket, 'the CONNECT socket is handed to TLS');
+  // The target itself rides over too, as countedConnection
+  // stated it: tls.connect judges the certificate against
+  // the host (and defaults the SNI name from it) even on
+  // the tunnelled socket, so dropping host/port here
+  // would silently change that judgment.
+  assert.equal(tls.options.host, 'www.youtube.com');
+  assert.equal(tls.options.port, 443);
 
   // Unspelled, no servername is invented here: Node's
   // https layer states it from the host before

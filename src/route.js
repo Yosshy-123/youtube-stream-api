@@ -226,6 +226,12 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
   return {
     fetchRoute,
     insertFailure,
+    // The standing failure record for a route this round has
+    // not attempted, read without replaying it: an expired
+    // entry reads as absent, and the peek moves no recency,
+    // so judging by it keeps nothing alive against eviction.
+    peekFailureRecord: (clientKey, id) =>
+      failures.peekEntry(cacheKey(clientKey, id))?.value ?? null,
     // A landed background replacement deletes the exact
     // failure entry its round recorded, never a newer one.
     deleteFailureRecord: (clientKey, id, record) =>

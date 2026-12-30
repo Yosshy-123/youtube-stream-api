@@ -202,6 +202,22 @@ test('client disconnect aborts the signal handed to the service', async (t) => {
   assert.equal(settled, 'settled');
   assert.equal(writeHeads, 0, 'an aborted round sends no error response');
   assert.equal(logged.length, 0, 'a disconnect is not recorded as an internal error');
+
+  // The close a real response emits after a normal end
+  // (finish, then close -- stubRes's order) is not a
+  // disconnect: the round's signal stands unaborted once
+  // the answer has been sent.
+  let answeredSignal = null;
+  const answering = makeHandler(
+    stubService((id, { signal } = {}) => {
+      answeredSignal = signal;
+      return serviceResult();
+    })
+  );
+  const answered = await callHandler(answering);
+  assert.equal(answered.code, 200);
+  assert.equal(answeredSignal.aborted, false,
+    'the close after a normal end does not abort the round');
 });
 
 test('a response already destroyed or ended is not written again', async () => {

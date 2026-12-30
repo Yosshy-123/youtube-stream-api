@@ -92,24 +92,31 @@ test('failure cache window is measured from the failure moment, not the round en
 });
 
 test('cooldown boundary: retries suppressed inside the window, restored after it', async () => {
-  const { refreshes, session } = countedSession();
-  // Every route refuses on every session: the retry loop's
-  // presence is judged by its foreground replacements alone.
-  // (Keying a rescue on a visitor id would not work here --
-  // the arming round's own replacements already mint the
-  // next ids, and a later round starts on one of them.)
-  const svc = makeService(
-    async () => refused(),
-    { session, refusalCooldownMs: 1000, failureCacheMs: 10_000, longFailureCacheMs: 10_000 }
-  );
-  await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
-  const afterArm = refreshes.foreground;
-  assert.ok(afterArm > 0, 'the arming round itself retried, exempt');
-  await rejectsCode(() => svc.getStreams('LMNOPQRSTUV'), 403);
-  assert.equal(refreshes.foreground, afterArm, 'inside the window: no session-replacement retry');
-  await realSleep(1280); // past the window
-  await rejectsCode(() => svc.getStreams('MNOPQRSTUVW'), 403);
-  assert.ok(refreshes.foreground > afterArm, 'after the window the retry loop runs again');
+  // On a frozen clock: the inside-window probe is judged
+  // at the arming moment itself, so a slow arming round
+  // under load cannot carry the probe past the window
+  // before it runs; the clock is then set past the window
+  // outright for the restored probe.
+  await withFixedNow(1_000_000, async (setNow) => {
+    const { refreshes, session } = countedSession();
+    // Every route refuses on every session: the retry loop's
+    // presence is judged by its foreground replacements alone.
+    // (Keying a rescue on a visitor id would not work here --
+    // the arming round's own replacements already mint the
+    // next ids, and a later round starts on one of them.)
+    const svc = makeService(
+      async () => refused(),
+      { session, refusalCooldownMs: 1000, failureCacheMs: 10_000, longFailureCacheMs: 10_000 }
+    );
+    await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
+    const afterArm = refreshes.foreground;
+    assert.ok(afterArm > 0, 'the arming round itself retried, exempt');
+    await rejectsCode(() => svc.getStreams('LMNOPQRSTUV'), 403);
+    assert.equal(refreshes.foreground, afterArm, 'inside the window: no session-replacement retry');
+    setNow(1_001_280); // past the window
+    await rejectsCode(() => svc.getStreams('MNOPQRSTUVW'), 403);
+    assert.ok(refreshes.foreground > afterArm, 'after the window the retry loop runs again');
+  });
 });
 
 test('cooldown equality: the window ends at its stated moment, a success fetched at arming clears', async () => {

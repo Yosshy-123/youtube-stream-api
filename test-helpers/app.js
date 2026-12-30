@@ -9,9 +9,13 @@ const { testConfig } = require('./common');
 
 // A minimal response stub: it records the status, headers
 // and body the handler sends, and settles as a real response
-// does -- 'finish' at end(), 'close' at destroy() -- so the
-// handler's flush wait and admission release run through it.
-// A test holding the flush open overrides end() to record
+// does -- 'finish' then 'close' at end(), 'close' at
+// destroy() -- so the handler's flush wait, admission
+// release and close judgment run through it. The close
+// after a normal end is the real order: a handler that
+// read every close as a disconnect would abort its round
+// after answering, which only this order can show. A test
+// holding the flush open overrides end() to record
 // without emitting, then emits 'finish' itself; disconnect
 // before any answer is judged with a bare EventEmitter or
 // real-HTTP responses in their own tests. A second writeHead
@@ -42,6 +46,7 @@ function stubRes() {
     res.body = body;
     res.writableEnded = true;
     res.emit('finish');
+    res.emit('close');
   };
   return res;
 }

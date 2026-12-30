@@ -648,21 +648,28 @@ test('a gone round bounds the body by a non-404 adaptive failure plain window', 
   // gone long window covers adaptive 404s only: the IOS
   // failure keeps the plain window from its own failure
   // moment and bounds the body, well past the main routes'
-  // plain window from round 1.
-  let iosRefuses = false;
-  const svc = makeService(async (id, name) => {
-    if (name === 'IOS') return iosRefuses ? { playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'x' } } : okData(name);
-    if (name === 'IOS_PRODUCER') return okData(name);
-    return gone();
-  }, { failureCacheMs: 250, longFailureCacheMs: 10_000, cache: makeCache(300) });
-  await svc.getStreams('ABCDEFGHIJK');
-  await realSleep(400); // past the main routes' plain window and the IOS success cache
-  iosRefuses = true;
-  const result = await svc.getStreams('ABCDEFGHIJK');
-  assert.ok(
-    result.bodyCacheUntilAt !== null && result.bodyCacheUntilAt > nowMs() + 100,
-    `body bounded by the fresh failure plain window: ${result.bodyCacheUntilAt}`
-  );
+  // plain window from round 1. On a frozen clock, as the
+  // two tests above: round 2 is set past the main routes'
+  // plain window and the IOS success cache outright, so
+  // the bound is the fresh plain window exactly, with no
+  // real-time margin for load to eat.
+  await withFixedNow(1_000_000, async (setNow) => {
+    let iosRefuses = false;
+    const svc = makeService(async (id, name) => {
+      if (name === 'IOS') return iosRefuses ? { playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'x' } } : okData(name);
+      if (name === 'IOS_PRODUCER') return okData(name);
+      return gone();
+    }, { failureCacheMs: 250, longFailureCacheMs: 10_000, cache: makeCache(300) });
+    await svc.getStreams('ABCDEFGHIJK');
+    setNow(1_000_400);
+    iosRefuses = true;
+    const result = await svc.getStreams('ABCDEFGHIJK');
+    assert.equal(
+      result.bodyCacheUntilAt,
+      nowMs() + 250,
+      'body bounded by the fresh failure plain window exactly'
+    );
+  });
 });
 
 test('unknown playability status is a plain 502, reason as stated', async () => {

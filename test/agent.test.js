@@ -275,6 +275,36 @@ test('settling a CONNECT clears its deadline timer', async (t) => {
   }
 });
 
+test('the CONNECT deadline timer is unref\'d', async (t) => {
+  // The connecting socket holds the process; the deadline
+  // only bounds a wait something else keeps alive, so it
+  // must not hold the process itself (agent.js). Judged
+  // on the real handle -- a mocked handle's hasRef does
+  // not follow unref -- while the CONNECT stalls.
+  const { state, url } = await refusingProxy(t, () => {
+    // Silence: the CONNECT stands until the abort below.
+  });
+  const agent = makeAgentFor(t, url);
+  const { liveTimers, restore } = trackLiveTimers();
+  try {
+    const controller = new AbortController();
+    const conn = countedConnection(agent, {
+      timeout: 10_000, proxyConnectSignal: controller.signal,
+    });
+    await waitFor(() => state.connects >= 1, 'the CONNECT to reach the proxy');
+    assert.equal(liveTimers.size, 1, 'the CONNECT deadline timer stands while connecting');
+    assert.equal(
+      [...liveTimers][0].hasRef(), false,
+      'the CONNECT deadline timer does not hold the process'
+    );
+    controller.abort();
+    assert.equal((await conn.done).e.name, 'AbortError');
+    assert.equal(liveTimers.size, 0, 'settling cleared the CONNECT deadline timer');
+  } finally {
+    restore();
+  }
+});
+
 test('IPv6 proxy literal parses to a bare hostname', () => {
   assert.equal(parseProxyUrl('http://[::1]:8080/').hostname, '::1');
 });

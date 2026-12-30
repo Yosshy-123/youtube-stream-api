@@ -723,6 +723,29 @@ test('the drain grace is 100ms: a trickling body is destroyed at it, not before'
   assert.equal(destroys, 1, 'destroyed at the 100ms grace');
 });
 
+test('the drain grace timer is unref\'d', () => {
+  // The socket being drained holds the process; the grace
+  // only bounds that drain, so it must not hold the
+  // process itself (drain.js). Judged directly on the
+  // real handle, as the drain total and grace above are.
+  const { liveTimers, restore } = trackLiveTimers();
+  try {
+    const res = new EventEmitter();
+    let destroys = 0;
+    drainErrorBody(res, { destroy: () => destroys++ });
+    assert.equal(liveTimers.size, 1, 'the drain grace timer stands while draining');
+    assert.equal(
+      [...liveTimers][0].hasRef(), false,
+      'the drain grace timer does not hold the process'
+    );
+    res.emit('end');
+    assert.equal(liveTimers.size, 0, 'a clean drain cleared the grace timer');
+    assert.equal(destroys, 0, 'a clean drain destroys nothing');
+  } finally {
+    restore();
+  }
+});
+
 test('a non-200 body erroring mid-drain destroys the request; a late error after a clean drain is swallowed', async () => {
   // Mid-drain error: the socket cannot return to the pool, so
   // the drain destroys the request at once instead of waiting
@@ -964,11 +987,15 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   const { fetchPlayer, held } = heldBudgetClient(body, { pushBody: true });
   const first = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos);
   first.catch(() => {});
-  // Let the first fetch consume and reserve its chunk.
-  await realSleep(200);
+  // Let the first fetch consume and reserve its chunk: the
+  // chunk's delivery is queued ahead of a setImmediate
+  // round, so one flush settles it however loaded the
+  // machine -- a fixed sleep only hopes it was long enough
+  // and, past it, proves nothing about the staging.
+  await flush();
   const second = fetchPlayer('ABCDEFGHIJK', CLIENTS.android_vr);
   second.catch(() => {});
-  await realSleep(200);
+  await flush();
   held[0].push(null); // first body completes inside the budget
   assert.equal((await first).playabilityStatus.status, 'OK');
   await assert.rejects(
@@ -980,7 +1007,7 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
   // Released: a fresh fetch of the same size fits again.
   const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos);
   third.catch(() => {});
-  await realSleep(200);
+  await flush();
   held[2].push(null);
   assert.equal((await third).playabilityStatus.status, 'OK');
 });
@@ -997,7 +1024,14 @@ test('a multi-chunk body releases its whole decoded-byte reservation', async () 
   await waitFor(() => held.length === 1, 'the first fetch to start');
   const half = Math.floor(body.length / 2);
   held[0].push(Buffer.from(body.slice(0, half)));
-  await realSleep(50); // the first chunk is consumed and reserved on its own
+  // The first chunk is consumed and reserved on its own
+  // before the second lands: its delivery is queued ahead
+  // of a setImmediate round, so one flush separates the
+  // chunks deterministically. A fixed sleep under load
+  // could let both chunks arrive as one, and the same
+  // assertions would pass with no per-chunk reservation
+  // exercised at all.
+  await flush();
   held[0].push(Buffer.from(body.slice(half)));
   held[0].push(null);
   assert.equal((await first).playabilityStatus.status, 'OK');
@@ -1012,6 +1046,86 @@ test('a multi-chunk body releases its whole decoded-byte reservation', async () 
     'OK',
     'the whole reservation was released, not only the last chunk'
   );
+});
+
+test('a cap failure beside a disconnect or the deadline surfaces as the abort or timeout', async (t) => {
+  // The chunk crosses the cap and settles the decode with
+  // the too-large failure; the disconnect (or deadline)
+  // lands before that failure surfaces. The abort/timeout
+  // is the answer, as on the connection and non-200
+  // paths: the cap failure -- plain or local-resource --
+  // must not mask a round nobody is waiting for, or one
+  // the deadline already ended. Both cap forms are
+  // staged: the in-flight budget (local) and the
+  // per-fetch decode cap (plain).
+  const heldClient = (options) => {
+    const held = [];
+    const fetchPlayer = makeClientRaw({
+      ...options,
+      requestImpl: stubRequest((opts, cb, req) => {
+        const res = stubHttpRes(200, null);
+        req.destroy = () => {};
+        held.push(res);
+        cb(res);
+      }),
+    });
+    return { fetchPlayer, held };
+  };
+
+  // Disconnect beside the budget failure.
+  {
+    const { fetchPlayer, held } = heldClient({ maxInFlightDecodedBytes: 1_000 });
+    const controller = new AbortController();
+    const pending = fetchPlayer(
+      'ABCDEFGHIJK', CLIENTS.visionos, async () => null, controller.signal
+    );
+    pending.catch(() => {});
+    await waitFor(() => held.length === 1, 'the fetch to start');
+    await flush(); // the decode is attached and reading
+    held[0].push(Buffer.alloc(2_000, 0x61)); // crosses the budget
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' },
+      'the disconnect surfaces, not the local cap failure');
+  }
+
+  // Disconnect beside the per-fetch decode cap.
+  {
+    const { fetchPlayer, held } = heldClient({});
+    const controller = new AbortController();
+    const pending = fetchPlayer(
+      'ABCDEFGHIJK', CLIENTS.visionos, async () => null, controller.signal
+    );
+    pending.catch(() => {});
+    await waitFor(() => held.length === 1, 'the fetch to start');
+    await flush();
+    held[0].push(Buffer.alloc(8 * 1_024 * 1_024 + 1, 0x61)); // crosses the cap
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' },
+      'the disconnect surfaces, not the plain cap failure');
+  }
+
+  // Deadline beside the budget failure: the clock is
+  // mocked and ticked to the deadline in the same turn
+  // the cap-crossing chunk lands, before either failure
+  // surfaces.
+  {
+    const { fetchPlayer, held } = heldClient({
+      timeoutMs: 1_000, maxInFlightDecodedBytes: 1_000,
+    });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const pending = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos);
+      pending.catch(() => {});
+      await waitFor(() => held.length === 1, 'the fetch to start');
+      await flush();
+      held[0].push(Buffer.alloc(2_000, 0x61)); // crosses the budget
+      t.mock.timers.tick(1_000); // the deadline lands beside it
+      await assert.rejects(pending, isUpstreamTimeout(undefined),
+        'the deadline surfaces, not the local cap failure');
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
 });
 
 test('a stream error carrying code 502 is a decode failure, not the budget failure', async () => {

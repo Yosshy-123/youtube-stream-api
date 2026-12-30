@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const https = require('node:https');
 const zlib = require('node:zlib');
 const { EventEmitter } = require('node:events');
-const { flush, raceTimeout, realSleep, testConfig, waitFor, withDateOffset, stubHttpRes } = require('../test-helpers/common');
+const { flush, raceTimeout, realSleep, testConfig, waitFor, withDateOffset, stubHttpRes, trackLiveTimers } = require('../test-helpers/common');
 const { boundFetchSession, stubFetch, makeProvider, fillBothSlots, homepageProvider, homepageSession, homepageBody } = require('../test-helpers/session');
 
 test('pool rotates sessions round-robin and caches them', async () => {
@@ -162,6 +162,36 @@ test('the homepage fetch cap aborts the proxy-connect signal', async (t) => {
   // still-pending instead of hanging to the test timeout.
   assert.equal(await raceTimeout(pending, 10_000, 'still-pending'), null);
   assert.equal(seenOptions.proxyConnectSignal.aborted, true);
+});
+
+test('the homepage fetch cap timer is unref\'d', async (t) => {
+  // The request socket holds the process; the cap only
+  // bounds a wait something else keeps alive, so it must
+  // not hold the process itself (session.js). Judged on
+  // the real handle -- a mocked handle's hasRef does not
+  // follow unref -- with the request stubbed to stall;
+  // its error then settles the fetch and clears the cap.
+  let req = null;
+  t.mock.method(https, 'request', () => {
+    req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = () => {};
+    return req;
+  });
+  const { liveTimers, restore } = trackLiveTimers();
+  try {
+    const pending = boundFetchSession(new https.Agent());
+    assert.equal(liveTimers.size, 1, 'the fetch cap timer stands while fetching');
+    assert.equal(
+      [...liveTimers][0].hasRef(), false,
+      'the fetch cap timer does not hold the process'
+    );
+    req.emit('error', new Error('socket reset'));
+    assert.equal(await pending, null);
+    assert.equal(liveTimers.size, 0, 'settling cleared the fetch cap timer');
+  } finally {
+    restore();
+  }
 });
 
 test('a settled homepage fetch leaves no cap timer to destroy its socket', async (t) => {
