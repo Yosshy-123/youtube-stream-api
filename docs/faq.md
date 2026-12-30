@@ -4,15 +4,15 @@
 
 ## I get a 400
 
-The `id` parameter is missing, duplicated, or not an 11-character video ID — passing a whole YouTube URL as `id` is the common case. A request that cannot be interpreted, such as an unrecognized method name, is also a 400. Pass only the ID itself; how to take it out of a URL is in [GET /api/stream](api.md#get-apistream).
+The `id` parameter is missing, duplicated, or not an 11-character video ID — passing a whole YouTube URL as `id` is the common case. A request that cannot be interpreted, such as an unrecognized method name, is also a 400. Pass only the ID itself; how to take it out of a URL is in [GET /api/stream](api.md#get-apistream). One exception to the 400: when 128 requests are already being handled, handler admission answers 503 before the `id` is judged, so a missing or malformed `id` can get a 503 instead (the pre-routing answers — CONNECT, upgrade, an unmet `Expect`, a parser failure — still come first; see [Decision priority](api.md#decision-priority)).
 
 ## I get a 403
 
-Upstream refused the fetch (bot detection or similar; logging in would not necessarily make it succeed), or the video is age-restricted. A 403 is returned only when no usable response remains at assembly; a partial success is a 200. See [Errors](api.md#errors) for the status contract and [Bot-detection countermeasures](architecture.md#bot-detection-countermeasures) for the automatic handling. Exposing the API publicly makes refusal more likely, so apply authentication, rate limiting, access restrictions, or a combination of these (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
+Upstream refused the fetch (bot detection or similar; logging in would not necessarily make it succeed), or the video is age-restricted. A 403 is returned only when no usable response remains at assembly; a partial success is a 200, unless assembling that response itself fails with an internal error, which is a 500. See [Errors](api.md#errors) for the status contract and [Bot-detection countermeasures](architecture.md#bot-detection-countermeasures) for the automatic handling. Exposing the API publicly makes refusal more likely, so apply authentication, rate limiting, access restrictions, or a combination of these (see [Before exposing it publicly](deployment.md#before-exposing-it-publicly)).
 
 ## Whether I get a 404 or a 502
 
-A 404 is an unknown path, a region restriction, or a video confirmed gone; most other fetch failures are a 502, with the exceptions in the priority order in [Decision priority](api.md#decision-priority). First check the spelling of the path and the video ID. For retry guidance, see [Compatibility and retries](api.md#compatibility-and-retries).
+A 404 is an unknown path, a region restriction, or a video confirmed gone, in the last two cases only when no response valid at assembly remains: a region restriction beside a successful route is a 200, and an age restriction beside a region restriction is a 403. An unknown path is a 503 instead when handler admission is full (128 requests already being handled), because admission is judged before the path. Most other fetch failures are a 502, with the exceptions in the priority order in [Decision priority](api.md#decision-priority). First check the spelling of the path and the video ID. For retry guidance, see [Compatibility and retries](api.md#compatibility-and-retries).
 
 ## Qualities or audio tracks are missing
 

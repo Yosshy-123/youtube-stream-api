@@ -7,6 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { waitFor, testConfig, withFixedNow } = require('../test-helpers/common');
 const { createTtlCache } = require('../src/cache');
+const { nowMs } = require('../src/clock');
 
 const get = (cache, key) => cache.getEntry(key)?.value;
 
@@ -30,7 +31,7 @@ const wrapCache = ({ ttlMs = 60_000, maxCharge = testConfig.cacheMaxCharge, ...r
   return {
     ...cache,
     set: (key, value, entry = {}) =>
-      cache.set(key, value, { ttlMs, storedAt: Date.now(), ...entry }),
+      cache.set(key, value, { ttlMs, storedAt: nowMs(), ...entry }),
   };
 };
 
@@ -38,7 +39,7 @@ const wrapCache = ({ ttlMs = 60_000, maxCharge = testConfig.cacheMaxCharge, ...r
 // the expiry set() reported -- condition polling, not a fixed
 // sleep that must land inside a window between two expiries.
 const waitPastExpiry = async (stored) => {
-  await waitFor(() => Date.now() >= stored.expiresAt, 'the stored entry to expire');
+  await waitFor(() => nowMs() >= stored.expiresAt, 'the stored entry to expire');
 };
 
 test('set/getEntry round-trip and TTL expiry', async () => {
@@ -62,7 +63,7 @@ test('a lookup refreshes recency: the untouched entry is evicted first', () => {
   cache.set('a', 1);
   cache.set('b', 2);
   assert.equal(get(cache, 'a'), 1); // 'a' is now the most recently used
-  const cStoredAt = Date.now();
+  const cStoredAt = nowMs();
   cache.set('c', 3, { storedAt: cStoredAt }); // evicts 'b', not 'a'
   assert.deepEqual(['a', 'b', 'c'].map((key) => get(cache, key)), [1, undefined, 3]);
   cache.deleteIf('c', 3); // explicit invalidation of that exact value
@@ -72,7 +73,7 @@ test('a lookup refreshes recency: the untouched entry is evicted first', () => {
 
 test('re-setting a key makes it the newest entry', () => {
   const cache = wrapCache({ maxEntries: 2 });
-  const now = Date.now();
+  const now = nowMs();
   cache.set('a', 1, { storedAt: now });
   cache.set('b', 2, { storedAt: now });
   cache.set('a', 10, { storedAt: now + 1 }); // 'a' is newest now; 'b' is the oldest
@@ -94,7 +95,7 @@ test('a per-entry TTL can only shorten the cache TTL', async () => {
 
 test('getEntry reports store time and expiry; set reports expiry and stored', () => {
   const cache = wrapCache({ maxEntries: 10 });
-  const storedAt = Date.now();
+  const storedAt = nowMs();
   const stored = cache.set('a', 1, { ttlMs: 5_000, storedAt });
   assert.deepEqual(stored, { expiresAt: storedAt + 5_000, stored: true });
   const entry = cache.getEntry('a');
@@ -110,28 +111,28 @@ test('expiry equality: at expiresAt an entry is dead to get, sweep and set', asy
   // millisecond before it, dead at it, whichever path asks.
   await withFixedNow(100_000, async (setNow) => {
     const cache = wrapCache({ maxEntries: 2 });
-    cache.set('live-oldest', 1, { storedAt: Date.now() });
-    cache.set('short', 2, { ttlMs: 1_000, storedAt: Date.now() });
+    cache.set('live-oldest', 1, { storedAt: nowMs() });
+    cache.set('short', 2, { ttlMs: 1_000, storedAt: nowMs() });
     setNow(100_999);
     assert.equal(get(cache, 'short'), 2, 'live a millisecond before expiry');
     setNow(101_000);
     // The insertion sweep at the expiry moment takes 'short',
     // so the bound evicts no live entry.
-    cache.set('incoming', 3, { storedAt: Date.now() });
+    cache.set('incoming', 3, { storedAt: nowMs() });
     assert.equal(get(cache, 'live-oldest'), 1, 'sweep at expiry, not bound eviction');
     assert.equal(get(cache, 'short'), undefined);
 
     const second = wrapCache({ maxEntries: 10 });
-    second.set('a', 1, { ttlMs: 1_000, storedAt: Date.now() });
+    second.set('a', 1, { ttlMs: 1_000, storedAt: nowMs() });
     setNow(101_999);
     assert.equal(get(second, 'a'), 1, 'live a millisecond before expiry');
     setNow(102_000);
     assert.equal(get(second, 'a'), undefined, 'dead at expiry');
     // An entry expiring at the insertion moment is not
     // stored and replaces no standing entry.
-    second.set('b', 1, { storedAt: Date.now() });
-    const dead = second.set('b', 2, { storedAt: Date.now() + 1, expiresAt: Date.now() });
-    assert.deepEqual(dead, { expiresAt: Date.now(), stored: false });
+    second.set('b', 1, { storedAt: nowMs() });
+    const dead = second.set('b', 2, { storedAt: nowMs() + 1, expiresAt: nowMs() });
+    assert.deepEqual(dead, { expiresAt: nowMs(), stored: false });
     assert.equal(get(second, 'b'), 1, 'the standing entry stands');
   });
 });
@@ -209,9 +210,9 @@ test('an entry larger than the whole counted-size budget is not stored', () => {
   );
   // A standing entry for the same key survives too, as in
   // the failure and body caches.
-  cache.set('small', 'x'.repeat(1_001), { storedAt: Date.now() + 1_000 });
+  cache.set('small', 'x'.repeat(1_001), { storedAt: nowMs() + 1_000 });
   assert.equal(get(cache, 'small'), 'x'.repeat(100), 'standing entry kept');
-  assert.ok(stored.expiresAt > Date.now(), 'expiry is still reported');
+  assert.ok(stored.expiresAt > nowMs(), 'expiry is still reported');
   // The charge is key length plus the value charge: a value
   // whose strings total past the budget is over it however
   // few fields it carries, and a few scalars still fit
@@ -225,7 +226,7 @@ test('an entry larger than the whole counted-size budget is not stored', () => {
 test('re-setting a key replaces its counted-size charge', () => {
   const cache = wrapCache({ maxEntries: 100, maxCharge: 1_000 });
   const big = 'x'.repeat(250);
-  const now = Date.now();
+  const now = nowMs();
   cache.set('a', big, { storedAt: now });
   cache.set('b', big, { storedAt: now });
   cache.set('a', 'y', { storedAt: now + 1 }); // 'a' shrinks: room for 'c' without evicting 'b'
@@ -263,7 +264,7 @@ test('staged expiries sweep in turn at a full cache, live entries untouched', as
   // Expiries are staged with explicit store times in the past,
   // so each sweep is judged deterministically: no fixed sleep
   // has to land between one entry expiring and the next.
-  const now = Date.now();
+  const now = nowMs();
   const cache = wrapCache({ maxEntries: 3 });
   cache.set('live-oldest', 1);
   cache.set('short-lived', 2, { ttlMs: 20, storedAt: now - 1_000 }); // already expired: not stored
@@ -288,8 +289,8 @@ test('the counted-size definition, judged at the budget boundary', () => {
   // the whole budget is stored, one unit over is not.
   const fits = (key, value, budget) =>
     createTtlCache({ maxEntries: 10, maxCharge: budget }).set(key, value, {
-      storedAt: Date.now(),
-      expiresAt: Date.now() + 60_000,
+      storedAt: nowMs(),
+      expiresAt: nowMs() + 60_000,
     }).stored;
   const chargeOf = (key, value, expected) => {
     assert.equal(fits(key, value, expected), true, `charge <= ${expected}`);
@@ -314,7 +315,7 @@ test('the counted-size definition, judged at the budget boundary', () => {
 
 test('an older or equal store time never overwrites a standing entry', () => {
   const cache = wrapCache({ maxEntries: 10 });
-  const now = Date.now();
+  const now = nowMs();
   cache.set('a', 'newer', { storedAt: now });
   const older = cache.set('a', 'older', { storedAt: now - 1_000 });
   assert.equal(get(cache, 'a'), 'newer');
@@ -328,7 +329,7 @@ test('an older or equal store time never overwrites a standing entry', () => {
 
 test('an entry already expired at insertion is not stored and evicts no live entry', () => {
   const cache = wrapCache({ maxEntries: 2 });
-  const now = Date.now();
+  const now = nowMs();
   cache.set('live-a', 1, { storedAt: now });
   cache.set('live-b', 2, { storedAt: now });
   // Expired a second ago: at the count cap, storing it would
@@ -340,7 +341,7 @@ test('an entry already expired at insertion is not stored and evicts no live ent
 
 test('deleteIf removes only the exact standing value', () => {
   const cache = wrapCache({ maxEntries: 10 });
-  const now = Date.now();
+  const now = nowMs();
   const newer = { message: 'newer' };
   cache.set('a', newer, { storedAt: now });
   cache.deleteIf('a', { message: 'newer' }); // a late round dropping its own older value
@@ -356,7 +357,7 @@ test('deleteIf removes only the exact standing value', () => {
 
 test('capExpiryIf shortens only the exact standing value, never extends or resurrects', () => {
   const cache = wrapCache({ maxEntries: 10 });
-  const now = Date.now();
+  const now = nowMs();
   const value = { message: 'source' };
   cache.set('a', value, { storedAt: now, expiresAt: now + 60_000 });
   // A value that is not standing caps nothing; a later
@@ -379,7 +380,7 @@ test('capExpiryIf shortens only the exact standing value, never extends or resur
 
 test('peekEntry does not refresh recency; order guards late landings', () => {
   const cache = wrapCache({ maxEntries: 2 });
-  const now = Date.now();
+  const now = nowMs();
   cache.set('a', 1, { storedAt: now });
   cache.set('b', 2, { storedAt: now });
   assert.equal(cache.peekEntry('a').value, 1);
@@ -395,7 +396,7 @@ test('peekEntry does not refresh recency; order guards late landings', () => {
 
 test('restating the standing value: unchanged is a no-op, changed expiry replaces', () => {
   const cache = wrapCache({ maxEntries: 2 });
-  const now = Date.now();
+  const now = nowMs();
   const record = { message: 'gone' };
   cache.set('a', record, { storedAt: now, ttlMs: 5_000 });
   cache.set('b', 2, { storedAt: now });
@@ -431,7 +432,7 @@ test('restating the standing value: unchanged is a no-op, changed expiry replace
 
 test('recharge and deleteIf act only on the standing value', () => {
   const cache = createTtlCache({ maxEntries: 10, maxCharge: 1_000 });
-  const now = Date.now();
+  const now = nowMs();
   const entry = { plain: Buffer.alloc(10) };
   const other = { plain: Buffer.alloc(10) };
   // Absolute expiry with no cache-wide TTL; chargeValue states
@@ -477,7 +478,7 @@ test('recharge reports false when the entry does not survive it', async () => {
   // it is no longer standing, so the new form is not charged
   // and the report must say so.
   const evicting = createTtlCache({ maxEntries: 10, maxCharge: 600 });
-  const now = Date.now();
+  const now = nowMs();
   const cold = { plain: Buffer.alloc(10) };
   const warm = { plain: Buffer.alloc(10) };
   setPlainEntry(evicting, now, 'cold', cold);
@@ -493,7 +494,7 @@ test('recharge reports false when the entry does not survive it', async () => {
   const expiring = createTtlCache({ maxEntries: 10, maxCharge: 1_000 });
   const lapsing = { plain: Buffer.alloc(10) };
   setPlainEntry(expiring, now, 'lapsing', lapsing, { expiresAt: now + 20 });
-  await waitFor(() => Date.now() > now + 20, 'the entry to lapse');
+  await waitFor(() => nowMs() > now + 20, 'the entry to lapse');
   assert.equal(
     expiring.recharge('lapsing', lapsing, [lapsing.plain, Buffer.alloc(10)]),
     false,
@@ -508,7 +509,7 @@ test('one recharge evicts as many cold entries as the budget requires', () => {
   // entries must evict all of them in that one call, or the
   // store stands over budget until the next insert.
   const cache = createTtlCache({ maxEntries: 10, maxCharge: 1_000 });
-  const now = Date.now();
+  const now = nowMs();
   for (const key of ['a', 'b', 'c']) {
     setPlainEntry(cache, now, key, { plain: Buffer.alloc(10) });
   }

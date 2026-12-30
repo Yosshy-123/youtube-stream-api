@@ -12,6 +12,7 @@ const { httpError, failureRecord } = require('../src/errors');
 const { createPlayerClient } = require('../src/player');
 const { createRouteFetcher } = require('../src/route');
 const { createTtlCache } = require('../src/cache');
+const { nowMs } = require('../src/clock');
 const { flush, realSleep, testConfig, waitFor, withDateOffset, withFixedNow, hangOnAbort, stubHttpRes, rejectsCode, rejectsCodeMessage, rejectsCodeMessageIncludes } = require('../test-helpers/common');
 const { makeProvider } = require('../test-helpers/session');
 const {
@@ -164,9 +165,9 @@ test('a failure newer than the standing success survives it and replays once it 
 test('the body window requires each of the track source and ANDROID_VR to carry both groups', async () => {
   // Both sources whole: complete, fresh or cached.
   const whole = makeService(async (id, name) => okData(name));
-  const beforeFirst = Date.now();
+  const beforeFirst = nowMs();
   const first = await whole.getStreams('ABCDEFGHIJK');
-  const afterFirst = Date.now();
+  const afterFirst = nowMs();
   // The 60s harness fetch-result cache bounds the body deadline, not
   // the stated 3600s URL lifetime. It ages from the fetch start
   // (between the two timestamps), so the upper bound is judged
@@ -184,7 +185,7 @@ test('the body window requires each of the track source and ANDROID_VR to carry 
   // so the body window is the plain failure span.
   const videoOnly = makeService(async (id, name) => videoOnlyData(name));
   const videoOnlyResult = await videoOnly.getStreams('ABCDEFGHIJK');
-  assert.ok(videoOnlyResult.bodyCacheUntilAt - Date.now() > 0 && videoOnlyResult.bodyCacheUntilAt - Date.now() <= testConfig.failureCacheMs);
+  assert.ok(videoOnlyResult.bodyCacheUntilAt - nowMs() > 0 && videoOnlyResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
 
   // A video-only track source merged with a whole ANDROID_VR fills both
   // payload groups, but the set is partial and must not count as
@@ -194,14 +195,14 @@ test('the body window requires each of the track source and ANDROID_VR to carry 
   });
   const partial = await partialTrack.getStreams('ABCDEFGHIJK');
   assert.ok(partial.payload.streams.video.length > 0 && partial.payload.streams.audio.length > 0);
-  assert.ok(partial.bodyCacheUntilAt - Date.now() > 0 && partial.bodyCacheUntilAt - Date.now() <= testConfig.failureCacheMs, 'partial set gets only the short window');
+  assert.ok(partial.bodyCacheUntilAt - nowMs() > 0 && partial.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs, 'partial set gets only the short window');
 
   // Symmetrically, an audio-only ANDROID_VR next to a whole track source.
   const partialVr = makeService(async (id, name) => {
     return name === 'ANDROID_VR' ? okAnswer([audioFormat()]) : okData(name);
   });
   const partialVrResult = await partialVr.getStreams('ABCDEFGHIJK');
-  assert.ok(partialVrResult.bodyCacheUntilAt - Date.now() > 0 && partialVrResult.bodyCacheUntilAt - Date.now() <= testConfig.failureCacheMs);
+  assert.ok(partialVrResult.bodyCacheUntilAt - nowMs() > 0 && partialVrResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
 
   // VISIONOS down, IOS whole, ANDROID_VR whole: complete via the fallback.
   const viaIos = makeService(visionosRefusedOthersOk);
@@ -210,7 +211,7 @@ test('the body window requires each of the track source and ANDROID_VR to carry 
   assert.ok(viaIosResult.payload.streams.audio.length > 0);
   // Complete beside the failed VISIONOS: bounded by that
   // failure window, not by the sources' full span.
-  assert.ok(viaIosResult.bodyCacheUntilAt - Date.now() > 0 && viaIosResult.bodyCacheUntilAt - Date.now() <= testConfig.failureCacheMs);
+  assert.ok(viaIosResult.bodyCacheUntilAt - nowMs() > 0 && viaIosResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
   assert.deepEqual(
     Object.keys(viaIosResult).sort(),
     ['bodyCacheUntilAt', 'cached', 'payload', 'roundSeq'],
@@ -544,7 +545,7 @@ test('fetch-result cache TTL is capped at the stated URL lifetime', async () => 
   const repeat = await svc.getStreams('ABCDEFGHIJK');
   assert.equal(called.length, afterFirst, 'inside the URL lifetime the cache serves');
   assert.equal(repeat.cached, true);
-  assert.ok(repeat.bodyCacheUntilAt - Date.now() <= 1_000, 'body deadline is capped by the stated expiry');
+  assert.ok(repeat.bodyCacheUntilAt - nowMs() <= 1_000, 'body deadline is capped by the stated expiry');
   // Past the stated expiry (but far inside the 60s cache TTL) the
   // sources are re-fetched instead of replaying expired URLs.
   await withDateOffset(2_000, async () => {
@@ -564,7 +565,7 @@ test('bodyCacheUntilAt is the earliest source bound, aged from fetch time', asyn
     { cache: makeCache(200_000) }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.ok(first.bodyCacheUntilAt - Date.now() <= 100_000 && first.bodyCacheUntilAt - Date.now() > 90_000);
+  assert.ok(first.bodyCacheUntilAt - nowMs() <= 100_000 && first.bodyCacheUntilAt - nowMs() > 90_000);
   assert.equal(first.payload.expiresInSeconds, 100, 'payload expiry is the minimum across sources');
   // Five seconds later (clock-shifted), the cached sources report
   // the very same absolute deadline: it ages with the URLs and
@@ -614,7 +615,7 @@ test('a gone round bounds the body by the producer 404 plain window', async () =
       name === 'IOS' ? videoOnlyData(name) : gone(),
     { failureCacheMs: 250, longFailureCacheMs: 10_000 });
     const result = await svc.getStreams('ABCDEFGHIJK');
-    assert.equal(result.bodyCacheUntilAt, Date.now() + 250);
+    assert.equal(result.bodyCacheUntilAt, nowMs() + 250);
   });
 });
 
@@ -638,7 +639,7 @@ test('a gone round bounds the body by a non-404 adaptive failure plain window', 
   iosRefuses = true;
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(
-    result.bodyCacheUntilAt !== null && result.bodyCacheUntilAt > Date.now() + 100,
+    result.bodyCacheUntilAt !== null && result.bodyCacheUntilAt > nowMs() + 100,
     `body bounded by the fresh failure plain window: ${result.bodyCacheUntilAt}`
   );
 });
@@ -1185,7 +1186,7 @@ test('partial and complete-beside-failure results carry a bounded body-cache win
 
   const whole = makeService(async (id, name) => okData(name));
   const complete = await whole.getStreams('ABCDEFGHIJK');
-  assert.ok(complete.bodyCacheUntilAt > Date.now(), 'complete set carries a body deadline');
+  assert.ok(complete.bodyCacheUntilAt > nowMs(), 'complete set carries a body deadline');
 
   // A complete set beside a failed route is bounded by that
   // failure window all the same.
@@ -1195,8 +1196,8 @@ test('partial and complete-beside-failure results carry a bounded body-cache win
   );
   const completeBesideFailure = await completeSvc.getStreams('ABCDEFGHIJK');
   assert.ok(
-    completeBesideFailure.bodyCacheUntilAt - Date.now() > 0 &&
-      completeBesideFailure.bodyCacheUntilAt - Date.now() <= testConfig.failureCacheMs
+    completeBesideFailure.bodyCacheUntilAt - nowMs() > 0 &&
+      completeBesideFailure.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs
   );
 
   const retrySvc = makeService(async (id, name, session) => {
@@ -1207,7 +1208,7 @@ test('partial and complete-beside-failure results carry a bounded body-cache win
     return okData(name);
   });
   const retried = await retrySvc.getStreams('ABCDEFGHIJK');
-  assert.ok(retried.bodyCacheUntilAt > Date.now());
+  assert.ok(retried.bodyCacheUntilAt > nowMs());
 });
 
 test('a source stating non-positive expiresInSeconds is a failed fetch', async () => {
@@ -1243,8 +1244,8 @@ test('partial set with no failed source still gets only a short body-cache windo
   });
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(
-    result.bodyCacheUntilAt - Date.now() > 0 && result.bodyCacheUntilAt - Date.now() <= 1200,
-    `partial deadline is the short span, not the sources' lifetime: ${result.bodyCacheUntilAt - Date.now()}`
+    result.bodyCacheUntilAt - nowMs() > 0 && result.bodyCacheUntilAt - nowMs() <= 1200,
+    `partial deadline is the short span, not the sources' lifetime: ${result.bodyCacheUntilAt - nowMs()}`
   );
 });
 
@@ -1399,8 +1400,8 @@ test('a complete set beside a failed source is body-cached only for the failure 
   );
   const a = await vrGone.getStreams('ABCDEFGHIJK');
   assert.ok(
-    a.bodyCacheUntilAt - Date.now() > 0 && a.bodyCacheUntilAt - Date.now() <= 1200,
-    `complete body bounded by the failure window: ${a.bodyCacheUntilAt - Date.now()}`
+    a.bodyCacheUntilAt - nowMs() > 0 && a.bodyCacheUntilAt - nowMs() <= 1200,
+    `complete body bounded by the failure window: ${a.bodyCacheUntilAt - nowMs()}`
   );
 
   // Same beside a refusal: IOS whole replaces a refused
@@ -1411,8 +1412,8 @@ test('a complete set beside a failed source is body-cached only for the failure 
   });
   const b = await vosRefused.getStreams('ABCDEFGHIJK');
   assert.ok(
-    b.bodyCacheUntilAt - Date.now() > 0 && b.bodyCacheUntilAt - Date.now() <= 1200,
-    `complete body bounded by the refusal window: ${b.bodyCacheUntilAt - Date.now()}`
+    b.bodyCacheUntilAt - nowMs() > 0 && b.bodyCacheUntilAt - nowMs() <= 1200,
+    `complete body bounded by the refusal window: ${b.bodyCacheUntilAt - nowMs()}`
   );
 
   // A failure with no record beside live sources has no
@@ -1503,10 +1504,10 @@ test('failure entries leave on eviction, sweep and success deletion', async () =
   await succeeding.getStreams('ABCDEFGHIJK');
   cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS'), {
     ttlMs: 200,
-    storedAt: Date.now(),
+    storedAt: nowMs(),
   });
   const after = await succeeding.getStreams('ABCDEFGHIJK');
-  assert.ok(after.bodyCacheUntilAt > Date.now(), 'nothing failed on the repeat');
+  assert.ok(after.bodyCacheUntilAt > nowMs(), 'nothing failed on the repeat');
   await realSleep(250); // the cached success lapses
   calls.length = 0;
   await succeeding.getStreams('ABCDEFGHIJK');
@@ -1611,8 +1612,8 @@ test('a local-resource failure is not recorded and spends no additional fetch', 
   assert.equal(first.payload.streams.video[0].itag, 248, 'ANDROID_VR alone answers');
   assert.deepEqual(calls.sort(), ['ANDROID_VR', 'VISIONOS'], 'no IOS replacement fetch');
   assert.ok(
-    first.bodyCacheUntilAt - Date.now() > 0 &&
-      first.bodyCacheUntilAt - Date.now() <= testConfig.failureCacheMs,
+    first.bodyCacheUntilAt - nowMs() > 0 &&
+      first.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs,
     'the body is bounded by the plain window, so a repeat spends no fallback fetch'
   );
   calls.length = 0;
@@ -1681,9 +1682,9 @@ test('the body deadline follows the round outcome, not the standing failure entr
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(
     result.bodyCacheUntilAt !== null &&
-      result.bodyCacheUntilAt - Date.now() > 0 &&
-      result.bodyCacheUntilAt - Date.now() <= 1200,
-    `body deadline is the failure window: ${result.bodyCacheUntilAt - Date.now()}`
+      result.bodyCacheUntilAt - nowMs() > 0 &&
+      result.bodyCacheUntilAt - nowMs() <= 1200,
+    `body deadline is the failure window: ${result.bodyCacheUntilAt - nowMs()}`
   );
 });
 

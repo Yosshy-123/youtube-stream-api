@@ -6,6 +6,7 @@ const zlib = require('node:zlib');
 const { httpError, isHttpError } = require('./errors');
 const { createTtlCache } = require('./cache');
 const { raceAbort } = require('./async');
+const { nowMs } = require('./clock');
 
 // Unknown query parameters are ignored, a percent-encoded
 // id name among them; exactly one id parameter, spelled
@@ -430,7 +431,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
           await send(res, startedAt, 200, held.plain, held.gzipped, sendOptions, true);
           return;
         }
-        if (Date.now() < storedEntry.expiresAt) {
+        if (nowMs() < storedEntry.expiresAt) {
           await send(res, startedAt, 200, stored.plain, landed, sendOptions, true);
           return;
         }
@@ -462,7 +463,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
           // served, not stored (cache.js's disposition).
           const entry = formEntry(plain);
           const { stored } = bodies.set(id, entry, {
-            storedAt: Date.now(),
+            storedAt: nowMs(),
             expiresAt: bodyCacheUntilAt,
             order: roundSeq,
             chargeValue: retainedForms(entry),

@@ -2,7 +2,7 @@
 
 [Documentation](README.md) | [Project README](../README.md) | English | [日本語](ja/architecture.md)
 
-A request is processed in this order: pre-routing answers and input validation ([Decision priority](api.md#decision-priority)); body-cache lookup; joining any in-progress round for the same video; parallel fetching on the main routes, with retry, fallback, completion, and the final fallback as needed; exclusion of expired routes, then merging and shaping; and storing the body and compressing it when accepted ([Content-Encoding (gzip)](api.md#content-encoding-gzip)).
+A request is processed in this order: pre-routing answers, handler admission (a request past the 128-handler cap is answered 503 before input validation), and input validation ([Decision priority](api.md#decision-priority)); body-cache lookup; joining any in-progress round for the same video; parallel fetching on the main routes, with retry, fallback, completion, and the final fallback as needed; exclusion of expired routes, then merging and shaping; and storing the body and compressing it when accepted ([Content-Encoding (gzip)](api.md#content-encoding-gzip)).
 
 ## Contents
 
@@ -111,7 +111,7 @@ A failed route fetch is generally cached per video for the period in [Caching an
 
 ## Concurrency limit
 
-Concurrent player fetches are capped ([Concurrency and wait time](api.md#concurrency-and-wait-time)); excess queues, bounded by the handler-execution admission cap, past which a request is turned away with 503 ([Concurrency and wait time](api.md#concurrency-and-wait-time)). Fallback, final-fallback, and retry jobs take priority over new main routes, bounded so a waiting main route does not starve ([State and limits](state-and-limits.md)). Each player job waiting on initial session resolution holds its concurrency slot while it waits. Simultaneous requests for one video share a round; after a disconnect-interrupted round, arriving requests wait for cleanup and a grace period before a new fetch starts, unless that wait record has been evicted at its cap.
+Concurrent player fetches are capped ([Concurrency and wait time](api.md#concurrency-and-wait-time)); excess queues with no separate queue cap. The queue is bounded indirectly by handler admission: each of at most 128 rounds can submit its 2 main-route jobs at once while 12 jobs run, so up to about 244 live jobs can be waiting (128 × 2 − 12); a request past the handler cap is turned away with 503 ([Concurrency and wait time](api.md#concurrency-and-wait-time)). Fallback, final-fallback, and retry jobs take priority over new main routes, bounded so a waiting main route does not starve ([State and limits](state-and-limits.md)). Each player job waiting on initial session resolution holds its concurrency slot while it waits. Simultaneous requests for one video share a round; after a disconnect-interrupted round, arriving requests wait for cleanup and a grace period before a new fetch starts, unless that wait record has been evicted at its cap.
 
 ## Caches
 
@@ -154,12 +154,13 @@ The table covers the server code only (`server.js` and everything under `src/`).
 | File | Role |
 |---|---|
 | `server.js` | Wiring, HTTP server startup, warm-up, graceful shutdown, pre-routing JSON answers, socket tracking |
-| `src/app.js` | Routing, input validation, JSON responses, gzip, body cache, disconnection detection |
+| `src/app.js` | Handler admission, routing, input validation, JSON responses, gzip, body cache, disconnection detection |
 | `src/service.js` | Route selection, parallel fetching, joining, retries, complete/partial classification, body expiry, triggering background replacement |
 | `src/route.js` | One route's fetch outcome, playability classification, fetch-result and failure cache interaction |
 | `src/cooldown.js` | The refusal cooldown window, its exemption slot, and the fresh-success sequence |
 | `src/coalesce.js` | Sharing one round among concurrent callers, disconnect handling, and the post-disconnection wait |
 | `src/async.js` | Abort-aware waits shared by the service, route fetcher and coalescing |
+| `src/clock.js` | The internal monotonic clock every duration and ordering reads |
 | `src/streams.js` | Merging adaptive formats, deduplication, DRC exclusion, sorting, URL/MIME validation, reading numbers, payload assembly, trimming the retained copy |
 | `src/player.js` | Innertube player requests, response limits ([Upstream connections and state](#upstream-connections-and-state)) |
 | `src/session.js` | The visitor session pool, homepage fetching and token scanning/validation, background replacement throttling and history |

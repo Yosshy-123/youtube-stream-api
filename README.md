@@ -37,7 +37,8 @@ or jump straight to the [API reference](docs/api.md).
   are cached. See [Benchmarks](#benchmarks).
 - **Partial results instead of failing outright**: if some fetch routes
   fail but the rest can answer, you still get a 200 response, possibly
-  with some formats or audio tracks missing. Details are in the
+  with some formats or audio tracks missing — unless assembling that
+  response itself fails with an internal error, which is a 500. Details are in the
   [API reference](docs/api.md).
 - **Range GET is the contract**: returned URLs are to be fetched
   with Range requests from the same egress as at fetch time; a

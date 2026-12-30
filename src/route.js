@@ -41,6 +41,7 @@
 // (message, restriction kind), never truncated.
 
 const CLIENTS = require('./clients');
+const { nowMs } = require('./clock');
 const { failureRecord, failureRecordOf } = require('./errors');
 const { raceAbort } = require('./async');
 const {
@@ -121,7 +122,7 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
       session = await raceAbort(ensureSession(), signal);
       // No URL is minted during resolution, so that wait counts
       // against neither URL lifetime nor cooldown freshness.
-      fetchedAt = Date.now();
+      fetchedAt = nowMs();
       return session;
     };
     let data;
@@ -129,10 +130,10 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
       data = await fetchPlayer(id, CLIENTS[clientKey], resolveSession, { signal, priorityLane });
     } catch (e) {
       const record = failureRecordOf(e);
-      return failed(record, record ? null : e, session, Date.now(), false);
+      return failed(record, record ? null : e, session, nowMs(), false);
     }
     const statedFailure = (code, message, details) =>
-      failed(failureRecord(code, message, details), null, session, Date.now(), false);
+      failed(failureRecord(code, message, details), null, session, nowMs(), false);
     // Identity before content: only a non-empty stated string
     // id can name a different video (a non-string or empty id
     // is missing, as with every other string field's identity),

@@ -65,7 +65,8 @@ const testConfig = (() => {
     const config = require(configPath);
     return Object.fromEntries(
       [
-        'maxHeaderSizeBytes', 'cacheMaxEntries', 'cacheMaxCharge',
+        'maxHeaderSizeBytes', 'port', 'cacheTtlMs',
+        'cacheMaxEntries', 'cacheMaxCharge',
         'bodyCacheMaxEntries', 'bodyCacheMaxCharge', 'failureCacheMaxEntries',
         'failureCacheMaxCharge', 'upstreamConcurrency', 'maxInFlightDecodedBytes',
         'failureCacheMs', 'longFailureCacheMs', 'sessionPoolSize',
@@ -104,32 +105,44 @@ const waitFor = async (cond, what, timeoutMs = 10_000) => {
   }
 };
 
-// Run fn with Date.now offset by the given span, restoring
+// Run fn with the clock offset by the given span, restoring
 // the real clock afterwards even when fn throws. fn may
 // move the offset between phases through the setter it is
-// handed; real time still passes inside the run.
+// handed; real time still passes inside the run. Both
+// readings move together: Date.now for the test's own
+// assertions, and performance.now, which src/clock.js's
+// internal monotonic clock reads, so the code under test
+// sees the same offset time. Mocking Date.now alone is a
+// wall-clock jump and moves no internal stamp.
 const withDateOffset = async (offset, fn) => {
   const realNow = Date.now;
+  const realPerformanceNow = performance.now;
   Date.now = () => realNow() + offset;
+  performance.now = () => realNow() + offset - performance.timeOrigin;
   try {
     return await fn((value) => { offset = value; });
   } finally {
     Date.now = realNow;
+    performance.now = realPerformanceNow;
   }
 };
 
 // Run fn on a clock the test sets outright (setNow), for
 // shapes a date offset cannot pin: two stamps in one
-// millisecond, an interval elapsed exactly. The real
+// millisecond, an interval elapsed exactly. Both readings
+// move together, as in withDateOffset above. The real
 // clock is restored afterwards even when fn throws.
 const withFixedNow = async (start, fn) => {
   const realNow = Date.now;
+  const realPerformanceNow = performance.now;
   let now = start;
   Date.now = () => now;
+  performance.now = () => now - performance.timeOrigin;
   try {
     return await fn((value) => { now = value; });
   } finally {
     Date.now = realNow;
+    performance.now = realPerformanceNow;
   }
 };
 

@@ -61,6 +61,8 @@
 // called bytes. Values are acyclic: internal producers build
 // JSON-shaped data and arrays of retained forms, so no cycle
 // detection is paid for here.
+const { nowMs } = require('./clock');
+
 const NODE_CHARGE = 128;
 function entryCharge(key, value) {
   let total = key.length;
@@ -104,7 +106,7 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
   const live = (key) => {
     const hit = entries.get(key);
     if (!hit) return undefined;
-    if (Date.now() >= hit.expiresAt) {
+    if (nowMs() >= hit.expiresAt) {
       remove(key);
       return undefined;
     }
@@ -130,7 +132,7 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
     set(key, value, { storedAt, ttlMs: entryTtlMs, expiresAt: statedExpiry, order, chargeValue }) {
       const expiresAt = statedExpiry ?? storedAt + Math.min(ttlMs, entryTtlMs);
       const entryOrder = order ?? storedAt;
-      const now = Date.now();
+      const now = nowMs();
       sweep(now);
       if (expiresAt <= now) return { expiresAt, stored: false };
       const standing = entries.get(key);
@@ -171,7 +173,7 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
       if (charge > maxCharge) return false;
       totalCharge += charge - hit.charge;
       hit.charge = charge;
-      sweep(Date.now());
+      sweep(nowMs());
       enforceBounds();
       return entries.get(key)?.value === value;
     },
@@ -194,7 +196,7 @@ function createTtlCache({ ttlMs, maxEntries, maxCharge }) {
     capExpiryIf(key, value, expiresAt) {
       const hit = entries.get(key);
       if (!hit || hit.value !== value || expiresAt >= hit.expiresAt) return;
-      if (expiresAt <= Date.now()) remove(key);
+      if (expiresAt <= nowMs()) remove(key);
       else hit.expiresAt = expiresAt;
     },
   };

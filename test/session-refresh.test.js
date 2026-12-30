@@ -72,14 +72,15 @@ test('an expired session whose re-fetch fails stays in use', async () => {
 });
 
 test('a failed refresh does not try the other same-id slot in the same attempt', async () => {
-  // Both slots hold X. One refresh attempt spends one
-  // homepage fetch: its failure hands the refused session
-  // back without immediately re-fetching on the other
-  // slot -- the failure is the egress/homepage's, not the
-  // slot's, and a second immediate fetch is the load the
-  // throttle exists to bound. The failed slot's cooldown
-  // then directs the next (background) attempt to the
-  // other slot, whose landing replaces both.
+  // Both slots hold X. One refresh attempt spends at most
+  // one homepage fetch it starts itself: that fetch
+  // failing hands the refused session back without
+  // immediately re-fetching on the other slot -- the
+  // failure is the egress/homepage's, not the slot's, and
+  // a second immediate fetch is the load the cooldowns
+  // exist to bound. The failed slot's cooldown then
+  // directs the next (background) attempt to the other
+  // slot, whose landing replaces both.
   const { provider, queue } = queuedProvider(['X', 'X', null, 'fresh']);
   const [gen1] = await fillBothSlots(provider);
   const failed = await provider.refresh(gen1);
@@ -90,6 +91,84 @@ test('a failed refresh does not try the other same-id slot in the same attempt',
   assert.equal(queue.length, 0);
   assert.equal((await provider.get()).visitorId, 'fresh');
   assert.equal((await provider.get()).visitorId, 'fresh', 'both slots replaced');
+});
+
+test('a foreground refresh whose joined fill fails starts its one fetch on the free slot', async () => {
+  // Both slots hold X and slot 0's expiry fill is in
+  // flight. The foreground refresh joins that fill and
+  // spends no fetch of its own, so its failure does not
+  // end the attempt: the attempt starts its one fetch on
+  // the free slot instead of handing the refused session
+  // back while that slot sits idle, and the landing
+  // replaces both slots.
+  await withBothSlotsFilled(async ({ provider, deferreds, setOffset, gen1 }) => {
+    setOffset(11_000); // both slots stale
+    assert.equal((await provider.get()).generation, gen1.generation, 'slot 0 serves stale X');
+    await flush();
+    assert.equal(deferreds.length, 3, 'slot 0 expiry fill in flight');
+    const refresh = provider.refresh(gen1);
+    await flush();
+    assert.equal(deferreds.length, 3, 'the refresh joined the expiry fill, spending no fetch');
+    deferreds[2](null); // the joined fill fails
+    await flush();
+    assert.equal(deferreds.length, 4, 'the attempt started its one fetch on the free slot');
+    deferreds[3]({ visitorId: 'fresh' });
+    const landed = await refresh;
+    assert.equal(landed.visitorId, 'fresh', 'the retry landing answers the attempt');
+    assert.equal((await provider.get()).visitorId, 'fresh');
+    assert.equal((await provider.get()).visitorId, 'fresh', 'both slots replaced');
+    assert.equal(deferreds.length, 4, 'no further fetch');
+  });
+});
+
+test('concurrent foreground refreshes coalesce onto the joined-failure retry', async () => {
+  // Refresh A starts the fill and refresh B joins it.
+  // The fill failing ends A (it spent its one fetch) and
+  // B starts its one fetch on the free slot; a refresh
+  // arriving then joins B's retry fill instead of
+  // starting a third fetch, so the concurrent attempts
+  // spend one fetch per slot, not one each.
+  const { provider, deferreds } = deferredProvider({ maxAgeMs: 3_600_000 });
+  const [gen1] = await fillBothDeferred(provider, deferreds, ['X', 'X']);
+  const refreshA = provider.refresh(gen1);
+  const refreshB = provider.refresh(gen1);
+  await flush();
+  assert.equal(deferreds.length, 3, 'B joined A\'s fill');
+  deferreds[2](null); // the shared fill fails
+  assert.equal((await refreshA).generation, gen1.generation, 'A spent its fetch and stands refused');
+  await flush();
+  assert.equal(deferreds.length, 4, 'B started its one fetch on the free slot');
+  const refreshC = provider.refresh(gen1);
+  await flush();
+  assert.equal(deferreds.length, 4, 'C joined B\'s retry fill');
+  deferreds[3]({ visitorId: 'fresh' });
+  assert.equal((await refreshB).visitorId, 'fresh');
+  assert.equal((await refreshC).visitorId, 'fresh', 'C lands with B');
+});
+
+test('a foreground refresh whose joined fill fails with no slot to try hands the refused session back', async () => {
+  // One slot, its expiry fill in flight. The joined
+  // failure leaves that slot in its failure cooldown and
+  // no other slot exists to start on or join, so the
+  // attempt ends with the refused session and spends no
+  // fetch of its own.
+  const { provider, deferreds } = deferredProvider({ poolSize: 1, maxAgeMs: 10_000 });
+  await withOffsetClock(async (setOffset) => {
+    const refused = await fillOneDeferred(provider, deferreds, 'X');
+    setOffset(11_000); // the slot is stale
+    assert.equal((await provider.get()).generation, refused.generation, 'stale X served');
+    await flush();
+    assert.equal(deferreds.length, 2, 'the expiry fill is in flight');
+    const refresh = provider.refresh(refused);
+    await flush();
+    assert.equal(deferreds.length, 2, 'the refresh joined the expiry fill');
+    deferreds[1](null); // the joined fill fails
+    assert.equal(
+      (await refresh).generation, refused.generation,
+      'the refused session stands'
+    );
+    assert.equal(deferreds.length, 2, 'no fetch was started');
+  });
 });
 
 test('VISITOR_DATA scan reads the first plain pair only', async (t) => {

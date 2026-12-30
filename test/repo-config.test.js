@@ -295,23 +295,122 @@ test('the guarded YAML files keep their exact pinned lines', () => {
   }
 });
 
+// The gate values the development docs restate, derived
+// from where they live -- package.json's scripts and the
+// workflows' matrix and job names, in the forms those
+// files use -- so changing a value and its pin in one
+// place leaves the docs' statement failing here until it
+// is updated in the same change. The values themselves
+// stay pinned where they live: the script commands and
+// the workflow lines above.
+const gateFlags = (text) => {
+  const flag = (name) => {
+    const match = new RegExp(`--${name}=(\\d+)`).exec(text);
+    return match === null ? null : Number(match[1]);
+  };
+  return {
+    timeout: flag('test-timeout'),
+    lines: flag('test-coverage-lines'),
+    branches: flag('test-coverage-branches'),
+    functions: flag('test-coverage-functions'),
+  };
+};
+const gateValues = (() => {
+  const scripts = JSON.parse(read('package.json')).scripts;
+  const local = gateFlags(scripts['test:coverage']);
+  assert.equal(gateFlags(scripts.test).timeout, local.timeout,
+    'the test and test:coverage scripts state one timeout');
+  const ciLines = rawLinesOf(read('.github/workflows/ci.yml'));
+  const ciRuns = ciLines.filter((line) =>
+    line.includes('node --test --test-timeout='));
+  assert.equal(ciRuns.length, 1, 'ci.yml states its test run once');
+  assert.deepEqual(gateFlags(ciRuns[0]), local,
+    'the CI test run states the package.json timeout and coverage thresholds');
+  // Matrix entries in the include form ci.yml uses; the
+  // coverage leg is the entry stating coverage: true.
+  const osLabels = {
+    'ubuntu-latest': 'Ubuntu',
+    'windows-latest': 'Windows',
+    'macos-latest': 'macOS',
+  };
+  const legs = [];
+  ciLines.forEach((line, index) => {
+    const os = /^ {10}- os: (\S+)$/.exec(line);
+    if (os === null) return;
+    const node = /^ {12}node: (\d+)$/.exec(ciLines[index + 1] ?? '');
+    assert.ok(node, `ci.yml matrix entry ${os[1]} states its node version`);
+    assert.ok(osLabels[os[1]], `ci.yml matrix os ${os[1]} has no docs label`);
+    legs.push({
+      os: osLabels[os[1]],
+      node: node[1],
+      coverage: ciLines[index + 2] === '            coverage: true',
+    });
+  });
+  assert.ok(legs.length > 0, 'ci.yml states its test matrix');
+  const coverageLegs = legs.filter((leg) => leg.coverage);
+  assert.equal(coverageLegs.length, 1,
+    'ci.yml states exactly one coverage leg');
+  const byOs = new Map();
+  for (const leg of legs) {
+    byOs.set(leg.os, [...(byOs.get(leg.os) ?? []), leg.node]);
+  }
+  // A job's name in the form the workflows use: the
+  // four-space name line inside the two-space job block.
+  const jobName = (rel, job) => {
+    const lines = rawLinesOf(read(rel));
+    const starts = lines.flatMap((line, index) =>
+      line === `  ${job}:` ? [index] : []);
+    assert.equal(starts.length, 1, `${rel} states the ${job} job once`);
+    for (const line of lines.slice(starts[0] + 1)) {
+      if (/^ {2}\S/.test(line)) break;
+      const name = /^ {4}name: (.+)$/.exec(line);
+      if (name !== null) return name[1];
+    }
+    assert.fail(`${rel} ${job} job states no name`);
+  };
+  return {
+    ...local,
+    legs,
+    byOs,
+    coverageLeg: coverageLegs[0],
+    requiredChecks: [
+      jobName('.github/workflows/ci.yml', 'gate'),
+      jobName('.github/workflows/ci.yml', 'version'),
+      jobName('.github/workflows/codeql.yml', 'analyze'),
+    ],
+  };
+})();
+
 test('the development docs state the gate timeout, coverage thresholds and matrix', () => {
-  // The values themselves are pinned where they live:
-  // package.json and the workflow pinned lines
-  // above. This test only keeps the development docs'
-  // statements of them from drifting.
-  for (const [rel, local, timeout, matrix] of [
-    ['docs/development.md',
-      'npm run test:coverage  # coverage gate (line 95% / branch 90% / function 90%)',
-      'each test has a timeout of 60 seconds (`--test-timeout=60000`)',
-      'in a 7-way matrix (Ubuntu × Node 22/24/26, Windows × Node 22/26, macOS × Node 22/26)'],
-    ['docs/ja/development.md',
-      'npm run test:coverage  # カバレッジゲート（行95% / 分岐90% / 関数90%）',
-      'テスト1件あたり60秒のタイムアウトが設定されます（`--test-timeout=60000`）',
-      '7通りの組み合わせ（Ubuntu×Node.js 22/24/26、Windows×Node.js 22/26、macOS×Node.js 22/26）'],
+  const matrixOf = (nodeLabel, joiner) =>
+    [...gateValues.byOs]
+      .map(([os, nodes]) => `${os}${joiner}${nodeLabel} ${nodes.join('/')}`)
+      .join(', ');
+  for (const [rel, statements] of [
+    ['docs/development.md', [
+      'npm run test:coverage  # coverage gate ' +
+        `(line ${gateValues.lines}% / branch ${gateValues.branches}% / ` +
+        `function ${gateValues.functions}%)`,
+      `each test has a timeout of ${gateValues.timeout / 1000} seconds ` +
+        `(\`--test-timeout=${gateValues.timeout}\`)`,
+      `in a ${gateValues.legs.length}-way matrix (${matrixOf('Node', ' × ')})`,
+      'runs with coverage flags on the ' +
+        `${gateValues.coverageLeg.os} × Node ${gateValues.coverageLeg.node} leg`,
+    ]],
+    ['docs/ja/development.md', [
+      'npm run test:coverage  # カバレッジゲート' +
+        `（行${gateValues.lines}% / 分岐${gateValues.branches}% / ` +
+        `関数${gateValues.functions}%）`,
+      `テスト1件あたり${gateValues.timeout / 1000}秒のタイムアウトが` +
+        `設定されます（\`--test-timeout=${gateValues.timeout}\`）`,
+      `${gateValues.legs.length}通りの組み合わせ` +
+        `（${matrixOf('Node.js', '×').replaceAll(', ', '、')}）`,
+      `${gateValues.coverageLeg.os}×Node.js ${gateValues.coverageLeg.node}` +
+        'の組み合わせでカバレッジフラグ付きで実行します',
+    ]],
   ]) {
     const text = read(rel);
-    for (const statement of [local, timeout, matrix]) {
+    for (const statement of statements) {
       assert.ok(text.includes(statement), `${rel} must state: ${statement}`);
     }
     assert.ok(text.includes('22.8'), `${rel} must state the coverage-flag floor`);
@@ -319,7 +418,7 @@ test('the development docs state the gate timeout, coverage thresholds and matri
 });
 
 test('the docs state the required checks in one table', () => {
-  const expected = ['all tests', 'version bump', 'analyze (javascript-typescript)'];
+  const expected = gateValues.requiredChecks;
   for (const [rel, heading] of [
     ['docs/development.md', '### Required checks'],
     ['docs/ja/development.md', '### 必須チェック'],
@@ -912,12 +1011,35 @@ test('inline documentation links, anchors and file tables resolve', () => {
     );
   }
 });
+// The environment names src/config.js reads, in the
+// process.env.NAME form used there. https_proxy is read
+// only to reject it, so the operator variables the docs
+// state are the rest. Derived here so a name added to or
+// renamed in config.js leaves every restatement below
+// failing until it is updated in the same change.
+const configEnvNames = [...new Set(
+  [...read('src/config.js').matchAll(/\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)/g)]
+    .map((match) => match[1]))];
+const operatorEnvNames = configEnvNames.filter((name) => name !== 'https_proxy');
+
 test('the configuration tables state the environment variables and defaults', () => {
-  for (const [rel, heading, defaults] of [
-    ['docs/configuration.md', '## Environment variables',
-      ['`8080`', '`7200000` (2 hours)', '(none)']],
-    ['docs/ja/configuration.md', '## 環境変数',
-      ['`8080`', '`7200000`（2時間）', '（なし）']],
+  // The defaults are the loaded config's own (testConfig,
+  // read with the variables cleared), so changing a
+  // default in src/config.js leaves the table failing
+  // until it is updated; config.test.js pins the values
+  // themselves.
+  const defaults = {
+    PORT: `\`${testConfig.port}\``,
+    CACHE_TTL_MS: {
+      en: `\`${testConfig.cacheTtlMs}\` (${testConfig.cacheTtlMs / 3_600_000} hours)`,
+      ja: `\`${testConfig.cacheTtlMs}\`（${testConfig.cacheTtlMs / 3_600_000}時間）`,
+    },
+    HTTPS_PROXY: { en: '(none)', ja: '（なし）' },
+  };
+  const nameSequences = [];
+  for (const [rel, heading, language] of [
+    ['docs/configuration.md', '## Environment variables', 'en'],
+    ['docs/ja/configuration.md', '## 環境変数', 'ja'],
   ]) {
     const lines = proseLines(rel);
     const range = headingSectionRange(lines, heading);
@@ -929,12 +1051,21 @@ test('the configuration tables state the environment variables and defaults', ()
         return [cellText(cells[0]),
           restoreTableCell(trimTableSpacing(cells[1] ?? ''))];
       });
-    assert.deepEqual(pairs, [
-      ['PORT', defaults[0]],
-      ['CACHE_TTL_MS', defaults[1]],
-      ['HTTPS_PROXY', defaults[2]],
-    ], `${rel} environment-variable table must state the variables and defaults`);
+    nameSequences.push(pairs.map(([name]) => name));
+    assert.deepEqual(
+      [...nameSequences[nameSequences.length - 1]].sort(),
+      [...operatorEnvNames].sort(),
+      `${rel} environment-variable table must state the variables config reads`);
+    for (const [name, stated] of pairs) {
+      const expected = typeof defaults[name] === 'string'
+        ? defaults[name]
+        : defaults[name]?.[language];
+      assert.equal(stated, expected,
+        `${rel} ${name} default must agree with src/config.js`);
+    }
   }
+  assert.deepEqual(nameSequences[1], nameSequences[0],
+    'the environment-variable tables must state the variables in one order');
 });
 test('documentation script mentions name existing scripts', () => {
   // A script name the documentation tells a reader to run
@@ -1302,12 +1433,13 @@ test('repeated documentation examples and benchmarks agree', () => {
       .map((match) => match[1]);
     assert.ok(statedPorts.length > 0,
       `${rel} must state its default port in prose`);
-    assert.deepEqual([...new Set(statedPorts)], ['8080'],
-      `${rel} every stated port must be 8080`);
+    assert.deepEqual([...new Set(statedPorts)], [String(testConfig.port)],
+      `${rel} every stated port must be the default port`);
     assert.ok(
-      read(rel).includes('youtube-stream-api listening on :8080'),
+      read(rel).includes(
+        `youtube-stream-api listening on :${testConfig.port}`),
       `${rel} must state the startup message ` +
-        'youtube-stream-api listening on :8080');
+        `youtube-stream-api listening on :${testConfig.port}`);
   }
 });
 
@@ -1517,8 +1649,8 @@ test('the contract tables state their structured cells', () => {
     assert.deepEqual(overview.map((row) => row[0]), rowLabels,
       `${rel} overview table must state its rows in order`);
     assert.deepEqual(codeSpansOf(overview[0][1] ?? ''),
-      ['http://localhost:8080'],
-      `${rel} overview base URL must stand as stated`);
+      [`http://localhost:${testConfig.port}`],
+      `${rel} overview base URL must state the default port`);
     assert.equal(overview[1][1], authentication,
       `${rel} overview authentication must stand as stated`);
     assert.equal(overview[2][1], 'HTTP/1.x',
@@ -2047,7 +2179,8 @@ test('the stated numeric constants agree with their sources', () => {
   }
   // The README badges state the license and the Node
   // floor exactly, and every localhost port in the
-  // READMEs and API references is the example port.
+  // READMEs and API references is the default port
+  // src/config.js states (testConfig).
   const badgeRels = ['README.md', 'README.ja.md'];
   for (const rel of badgeRels) {
     const text = read(rel);
@@ -2087,8 +2220,8 @@ test('the stated numeric constants agree with their sources', () => {
     assertFigures(
       read(rel),
       /localhost:(\d+)\b/g,
-      8080,
-      `${rel} every localhost port must be the example port`);
+      testConfig.port,
+      `${rel} every localhost port must be the default port`);
   }
   // The configuration and format-selection documents'
   // code-contract figures: the PORT maximum and the
@@ -2138,30 +2271,38 @@ test('the stated numeric constants agree with their sources', () => {
 test('configuration names and jq examples stay in step', () => {
   // Outside its table, the configuration document
   // states its variables in assignment form and in its
-  // level-3 headings; both name only the three variables, so
-  // an example assigning a fourth name, or a level-3
-  // heading for one, fails. A heading at another level
-  // is a section heading, not a variable heading, and
-  // is not read as one. The range is this document in
-  // both languages: other documents state runtime
-  // variables (NODE_OPTIONS=) legitimately.
+  // level-3 headings; both name only the variables
+  // src/config.js reads as settings (operatorEnvNames),
+  // so an example assigning another name, or a level-3
+  // heading for one, fails, and a variable added to
+  // config.js fails here until the document states it.
+  // A heading at another level is a section heading,
+  // not a variable heading, and is not read as one.
+  // The range is this document in both languages: other
+  // documents state runtime variables (NODE_OPTIONS=)
+  // legitimately.
   const configurationRels = [
     'docs/configuration.md',
     'docs/ja/configuration.md',
   ];
+  const headingSequences = [];
   for (const rel of configurationRels) {
     assert.deepEqual(
       [...new Set([...read(rel).matchAll(/\b([A-Z][A-Z0-9_]*)=/g)]
         .map((match) => match[1]))].sort(),
-      ['CACHE_TTL_MS', 'HTTPS_PROXY', 'PORT'],
-      `${rel} assignments must name only the three variables`);
+      [...operatorEnvNames].sort(),
+      `${rel} assignments must name only the variables config reads`);
+    const headings = headingsOf(rel)
+      .filter((heading) => heading.level === 3)
+      .map((heading) => heading.text);
+    headingSequences.push(headings);
     assert.deepEqual(
-      headingsOf(rel)
-        .filter((heading) => heading.level === 3)
-        .map((heading) => heading.text),
-      ['PORT', 'CACHE_TTL_MS', 'HTTPS_PROXY'],
-      `${rel} variable headings must name only the three variables`);
+      [...headings].sort(),
+      [...operatorEnvNames].sort(),
+      `${rel} variable headings must name only the variables config reads`);
   }
+  assert.deepEqual(headingSequences[1], headingSequences[0],
+    'the variable headings must stand in one order in both languages');
   // The assignment examples' values agree in sequence
   // between the languages the same way: an example
   // value changed in one language alone is drift, and
@@ -2204,6 +2345,248 @@ test('configuration names and jq examples stay in step', () => {
   assert.ok(englishJq.length > 0, 'no jq examples checked');
   assert.deepEqual(jqLines('docs/ja/api.md', '## 利用例'), englishJq,
     'jq examples must agree between the languages');
+});
+
+test('the environment name lists agree with the names config reads', () => {
+  // The harness lists that clear or save the environment
+  // around a config load restate the names src/config.js
+  // reads: test-helpers/common.js saves every name config
+  // reads, the boot test saves the operator variables it
+  // sets. A name added to config.js and not to a list
+  // would let the ambient environment move that load, so
+  // each list is tied to the derived names here.
+  // load-all.test.js ties its own cleared list the same
+  // way where it clears them.
+  const listedNames = (rel, declaration) => {
+    const lists = [...read(rel).matchAll(
+      new RegExp(`const ${declaration} = \\[([^\\]]*)\\]`, 'g'))];
+    assert.equal(lists.length, 1,
+      `${rel} states its ${declaration} list once`);
+    return [...lists[0][1].matchAll(/'([^']+)'/g)]
+      .map((match) => match[1]);
+  };
+  assert.deepEqual(
+    listedNames('test-helpers/common.js', 'savedEnv').sort(),
+    [...configEnvNames].sort(),
+    'test-helpers/common.js must save every name config reads');
+  assert.deepEqual(
+    listedNames('test/server-boot.test.js', 'envKeys').sort(),
+    [...operatorEnvNames].sort(),
+    'the boot test must save every operator variable');
+});
+
+test('test skips and onlys stand only in the enumerated platform forms', () => {
+  // A skipped or only test is green by omission, so the
+  // skip and only forms standing in the test tree are
+  // enumerated whole: every occurrence in the forms the
+  // tree uses (an options object, a t.skip call, a
+  // .only/.skip/.todo method call) must be one of the
+  // platform-conditioned forms below, and each such
+  // form's condition stands pinned beside it -- the
+  // win32 definitions the options name, and the
+  // plantability and mkfifo conditions around the
+  // check-syntax skips. Adding a skip or an only, or
+  // widening a condition to always skip, fails here; a
+  // legitimate new platform skip updates this
+  // enumeration in the same change. The allowed forms
+  // are built by concatenation so this file's own
+  // statement of them is not itself an occurrence.
+  const option = (value) => '{' + ` skip: ${value} }`;
+  const tSkip = (argument) => 't' + `.skip(${argument})`;
+  const allowed = {
+    'test/check-syntax.test.js': [
+      option("'cannot plant this entry on this filesystem'"),
+      tSkip("'no mkfifo on Windows'"),
+      tSkip('`cannot create a fifo here: ${made.stderr}`'),
+    ],
+    'test/create-releases.test.js': [
+      ...Array(2).fill(option('noTrapGroup')),
+      ...Array(2).fill(option('noProcessGroup')),
+      option('noHandlingGroup'),
+      option('noFakeGh'),
+      ...Array(3).fill(option('noTrap')),
+    ],
+    'test/server.test.js': [
+      ...Array(7).fill(option('noSigterm')),
+      option('noFdLimit'),
+    ],
+  };
+  const formPattern =
+    /\{\s*(?:skip|only|todo)\s*:[^}]*\}|\bt\.skip\([^)]*\)|\b(?:test|describe|it|t)\.(?:only|skip|todo)\s*\(/g;
+  const scanned = [...walkFiles('test'), ...walkFiles('test-helpers')]
+    .filter((rel) => rel.endsWith('.js'));
+  for (const rel of Object.keys(allowed)) {
+    assert.ok(scanned.includes(rel), `${rel} must stand in the test tree`);
+  }
+  for (const rel of scanned) {
+    const found = [...read(rel).matchAll(formPattern)]
+      .map((match) => match[0]);
+    assert.deepEqual(found.sort(), [...(allowed[rel] ?? [])].sort(),
+      `${rel} skip and only forms must stand as enumerated`);
+  }
+  // The conditions the enumerated forms name, exact: a
+  // definition widened past win32, or a check-syntax
+  // condition widened past plantability or the mkfifo
+  // outcome, is a skip the enumeration alone would bless.
+  const definitions = {
+    'test/create-releases.test.js': [
+      "const noTrapGroup = process.platform === 'win32' && 'SIGTERM trapping and process groups are POSIX semantics';",
+      "const noProcessGroup = process.platform === 'win32' && 'process groups are POSIX semantics';",
+      "const noHandlingGroup = process.platform === 'win32' && 'SIGTERM handling and process groups are POSIX semantics';",
+      "const noFakeGh = process.platform === 'win32' && 'fake gh shell script is not executable on Windows';",
+      "const noTrap = process.platform === 'win32' && 'SIGTERM trapping is POSIX semantics';",
+    ],
+    'test/server.test.js': [
+      "const noSigterm = process.platform === 'win32' && 'no SIGTERM on Windows';",
+      "const noFdLimit = process.platform === 'win32' && 'no ulimit on Windows';",
+    ],
+  };
+  for (const [rel, lines] of Object.entries(definitions)) {
+    const stated = rawLinesOf(read(rel));
+    for (const line of lines) {
+      assert.equal(stated.filter((candidate) => candidate === line).length, 1,
+        `${rel} must state its skip condition exactly: ${line}`);
+    }
+  }
+  const checkSyntax = read('test/check-syntax.test.js');
+  for (const snippet of [
+    '  if (!canPlant) {\n' +
+      `    return t.test(name, ${option("'cannot plant this entry on this filesystem'")}, () => {});\n` +
+      '  }',
+    "  if (process.platform === 'win32') {\n" +
+      `    ${tSkip("'no mkfifo on Windows'")};\n` +
+      '    return;\n' +
+      '  }',
+    '  if (made.status !== 0) {\n' +
+      `    ${tSkip('`cannot create a fifo here: ${made.stderr}`')};\n` +
+      '    return;\n' +
+      '  }',
+  ]) {
+    assert.ok(checkSyntax.includes(snippet),
+      `test/check-syntax.test.js must keep its skip condition: ${snippet}`);
+  }
+});
+
+test('config, export and testConfig key sets stand as enumerated', () => {
+  // An unused config key or a dead export is green by
+  // omission the same way: nothing reads it, so no
+  // behavior test moves. The key sets are pinned whole
+  // -- every module under src/, scripts/ and
+  // test-helpers/, its exported names exact, and
+  // testConfig's keys exact -- so adding or dropping a
+  // key or a file updates this enumeration in the same
+  // change. Modules load for real, as load-all.test.js
+  // loads them; src/config.js loads with the names it
+  // reads cleared, so the ambient environment can
+  // neither move nor fail the load.
+  const configPath = path.join(root, 'src/config.js');
+  const savedEnv = configEnvNames.map((key) => [key, process.env[key]]);
+  for (const [key] of savedEnv) delete process.env[key];
+  const cachedModule = require.cache[configPath];
+  delete require.cache[configPath];
+  let configKeys;
+  try {
+    configKeys = Object.keys(require(configPath)).sort();
+  } finally {
+    delete require.cache[configPath];
+    if (cachedModule) require.cache[configPath] = cachedModule;
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const actual = {};
+  for (const dir of ['src', 'scripts', 'test-helpers']) {
+    for (const rel of walkFiles(dir)
+      .filter((file) => file.endsWith('.js')).sort()) {
+      actual[rel] = rel === 'src/config.js'
+        ? configKeys
+        : Object.keys(require(path.join(root, rel))).sort();
+    }
+  }
+  assert.deepEqual(actual, {
+    'src/agent.js': ['createAgent', 'parseProxyUrl'],
+    'src/app.js': ['createHandler', 'jsonResponseHeaders'],
+    'src/async.js': ['raceAbort', 'raceAbortTimeout', 'sleep'],
+    'src/cache.js': ['createTtlCache'],
+    'src/clients.js': ['android_vr', 'ios', 'ios_producer', 'visionos'],
+    'src/clock.js': ['nowMs'],
+    'src/coalesce.js': ['createCoalescer'],
+    'src/config.js': [
+      'apiKey', 'bodyCacheMaxCharge', 'bodyCacheMaxEntries',
+      'cacheMaxCharge', 'cacheMaxEntries', 'cacheTtlMs',
+      'failureCacheMaxCharge', 'failureCacheMaxEntries',
+      'failureCacheMs', 'httpsProxy', 'longFailureCacheMs',
+      'maxHeaderSizeBytes', 'maxInFlightDecodedBytes', 'port',
+      'refusalCooldownMs', 'retryDelaysMs', 'sessionMaxAgeMs',
+      'sessionPoolSize', 'upstreamConcurrency', 'upstreamTimeoutMs',
+    ],
+    'src/cooldown.js': ['createRefusalCooldown'],
+    'src/decode.js': ['decodeCapped'],
+    'src/drain.js': ['drainErrorBody'],
+    'src/errors.js': [
+      'abortError', 'failureRecord', 'failureRecordOf',
+      'httpError', 'isAbortError', 'isHttpError',
+    ],
+    'src/hostname.js': ['IPV4_RE', 'bareHost', 'isWellFormedHostname'],
+    'src/limit.js': ['limitConcurrency'],
+    'src/player.js': ['createPlayerClient'],
+    'src/route.js': ['createRouteFetcher'],
+    'src/service.js': ['createStreamService'],
+    'src/session.js': ['createSessionProvider', 'fetchSession', 'sameSession'],
+    'src/streams.js': [
+      'buildPayload', 'cacheablePlayerResponse',
+      'expiresInSecondsOf', 'streamGroups',
+    ],
+    'scripts/check-syntax.js': ['TEST_FILE_RE', 'checkFiles', 'scanTree'],
+    'scripts/check-version-bump.js': [
+      'checkVersionBump', 'compareSemver', 'parseSemver', 'sanitizeForLog',
+    ],
+    'scripts/create-releases.js': [
+      'CHILD_ENV_KEYS', 'childEnv', 'collectVersions',
+      'createReleases', 'defaultRun',
+    ],
+    'test-helpers/agent.js': [
+      'connectOnce', 'countedConnection', 'makeAgent', 'makeAgentFor',
+      'makeTunneledAgent', 'rawProxy', 'refusingProxy', 'stubTlsConnect',
+    ],
+    'test-helpers/app.js': [
+      'ask', 'bigPayload', 'bigPayloadService', 'bodyCacheFields',
+      'callHandler', 'countingHandler', 'makeHandler', 'payloadService',
+      'serviceResult', 'stubRes', 'stubService', 'throwingHandler',
+      'withFailingFirstGzip', 'withGzip', 'withHeldGzip',
+    ],
+    'test-helpers/common.js': [
+      'applyEnv', 'assertChildExits', 'flush', 'freePort',
+      'hangOnAbort', 'listen', 'raceTimeout', 'realSleep',
+      'rejectsCode', 'rejectsCodeMessage', 'rejectsCodeMessageIncludes',
+      'request', 'runSync', 'stubHttpRes', 'tempDir', 'testConfig',
+      'trackLiveTimers', 'trackSockets', 'waitFor', 'withDateOffset',
+      'withEnv', 'withFixedNow',
+    ],
+    'test-helpers/service.js': [
+      'ageRestricted', 'audioFormat', 'countedSession',
+      'countedThrottledBackgroundSession', 'gone', 'makeCache',
+      'makeRawService', 'makeService', 'okAnswer', 'okData',
+      'recordingPlayer', 'recordingService', 'refused', 'sessionOf',
+      'sessionStub', 'throttledBackgroundSession', 'videoOnlyData',
+      'visionosRefusedOthersOk',
+    ],
+    'test-helpers/session.js': [
+      'boundFetchSession', 'deferredProvider', 'fillBothDeferred',
+      'fillBothSlots', 'fillOneDeferred', 'homepageBody',
+      'homepageChunks', 'homepageProvider', 'homepageSession',
+      'makeProvider', 'queuedProvider', 'stubFetch',
+    ],
+  }, 'exported names must stand as enumerated');
+  assert.deepEqual(Object.keys(testConfig).sort(), [
+    'bodyCacheMaxCharge', 'bodyCacheMaxEntries', 'cacheMaxCharge',
+    'cacheMaxEntries', 'cacheTtlMs', 'failureCacheMaxCharge',
+    'failureCacheMaxEntries', 'failureCacheMs', 'longFailureCacheMs',
+    'maxHeaderSizeBytes', 'maxInFlightDecodedBytes', 'port',
+    'refusalCooldownMs', 'retryDelaysMs', 'sessionMaxAgeMs',
+    'sessionPoolSize', 'upstreamConcurrency', 'upstreamTimeoutMs',
+  ], 'testConfig keys must stand as enumerated');
 });
 
 test('every collected JavaScript file is reachable from a test', () => {

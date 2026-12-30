@@ -57,6 +57,8 @@ In `npm test` and `npm run test:coverage`, each test has a timeout of 60 seconds
 
 The CI workflow runs on pushes to main, Pull Requests (including base retargeting), manual runs, and a weekly schedule.
 
+Two trigger and concurrency costs are deliberate. Pull Request `edited` events are included so that retargeting a pull request at main recomputes its checks against the new base, version bump included; the cost is that `edited` also fires on title and body edits, which change no code — each one reruns the whole test matrix and the version job (and, in the CodeQL workflow, the analysis), and cancels the pull-request run already in flight, so editing a title mid-run discards that run's checks and the required checks wait for the rerun, and repeated edits can keep pushing that wait out. Workflow-level concurrency keeps one pending run per group (per workflow and ref, with the weekly schedule in its own group): a newer run replaces a pending push or manual-dispatch run instead of queueing behind it, and only a pull-request run in progress is cancelled. A replaced push or dispatch run is not revived if the replacing run then fails its tests, is cancelled, or never reaches the release job; any releases it would have created wait for the next push, dispatch, or weekly run to rescan the history.
+
 | Job | Contents |
 |---|---|
 | `test` | Runs syntax checks and tests directly with node in a 7-way matrix (Ubuntu × Node 22/24/26, Windows × Node 22/26, macOS × Node 22/26). The coverage gate (see [Local checks](#local-checks) for the thresholds) runs with coverage flags on the Ubuntu × Node 26 leg |

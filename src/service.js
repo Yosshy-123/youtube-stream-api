@@ -60,6 +60,7 @@ const { createRefusalCooldown } = require('./cooldown');
 const { createCoalescer } = require('./coalesce');
 const { raceAbortTimeout, sleep } = require('./async');
 const { buildPayload } = require('./streams');
+const { nowMs } = require('./clock');
 
 // IOS is not a main route (see its call sites). The adaptive
 // clients in route priority order (IOS in VISIONOS's slot); the
@@ -412,7 +413,7 @@ function createStreamService({
           record: null,
           error: e,
           sessionUsed: null,
-          failedAt: Date.now(),
+          failedAt: nowMs(),
           fromFailureCache: false,
         };
       }
@@ -546,7 +547,7 @@ function createStreamService({
       recordGoneWindow();
       const entries = Object.entries(byClientKey);
       refreshRefusalSessionsInBackground(id, entries);
-      const now = Date.now();
+      const now = nowMs();
       let refusals = 0;
       let freshFetchedAt = null;
       for (const [clientKey, r] of entries) {
@@ -732,7 +733,7 @@ function createStreamService({
       // Drop sources expiring mid-round, with their cache
       // entries; nothing replaces them this round, and no
       // failure entry is left.
-      const payloadNow = Date.now();
+      const payloadNow = nowMs();
       let droppedExpiredCount = 0;
       const liveByClientKey = new Map();
       for (const [clientKey, r] of entries) {
@@ -766,7 +767,7 @@ function createStreamService({
       // below is computed from this round's outcomes alone.
       finalizeRound();
 
-      const now = Date.now();
+      const now = nowMs();
       // Fixed once per round: the earliest reported cache
       // expiry. That expiry already caps each source at its
       // URL lifetime and the cache-wide TTL from its fetch

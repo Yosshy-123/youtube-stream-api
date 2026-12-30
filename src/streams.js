@@ -43,6 +43,18 @@ const str = (v) => (typeof v === 'string' ? v : null);
 const MIME_HEAD_RE = /^(video|audio)\/([!#$%&'+.^_`|~0-9A-Za-z-]+)/i;
 const MIME_CODECS_RE = /; codecs="([^"]*)"/;
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
+// A plain authority: lowercase dotted DNS labels of 1-63
+// chars, alphanumeric with interior hyphens only, no port,
+// userinfo, percent-encoding, non-ASCII or trailing dot
+// (isUsableUrl's fast path).
+const PLAIN_AUTHORITY_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+// A final label the URL parser reads as an IPv4 number --
+// decimal or hex spelling -- is not a plain authority for
+// isUsableUrl's fast path: the parser rewrites 1.2.3 to
+// 1.2.0.3 and refuses a.123 outright, so its hostname is
+// not the spelling itself.
+const NUMERIC_FINAL_LABEL_RE = /(?:^|\.)(?:\d+|0x[0-9a-f]*)$/;
 
 // No host allowlist: isUsableUrl accepts a dotted DNS name
 // on the default port with no userinfo or IP literal, and
@@ -50,7 +62,13 @@ const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 // Nothing in this code fixes the set of upstream hostnames, so
 // an allowlist would be an invented restriction. There is no
 // format-count cap either: the response byte cap (player.js)
-// bounds what one source can state.
+// bounds what one source can state, and a cap would drop
+// formats upstream stated. The cost is synchronous shaping
+// time growing with the stated count: a response near the
+// byte cap stating on the order of a hundred thousand
+// minimal formats blocks the event loop for on the order
+// of a second across classification, copying, shaping and
+// serialization, delaying every other request meanwhile.
 // Null when the kind/subtype head is absent. The container
 // is lower-cased. codecs is the measured spelling's value
 // as stated, or null when that spelling is absent.
@@ -318,6 +336,28 @@ const isUsableUrl = (url) => {
   const segment = url.slice('https://'.length).split(/[/?#]/, 1)[0];
   const backslash = segment.indexOf('\\');
   if (backslash !== -1 && segment.indexOf('@', backslash) !== -1) return false;
+  // A plain authority (PLAIN_AUTHORITY_RE) within the
+  // 167-byte spelling bound below is judged by the
+  // non-public check alone: its percent-decoded form is
+  // itself, with no IDNA deviation character in it, its
+  // byte length is its length, and the parser reads its
+  // hostname as itself with no port, well-formed as
+  // spelled -- so the decoding, byte-length, parsing and
+  // hostname judgments below would each pass it, and only
+  // the non-public judgment can refuse it. Every other
+  // spelling takes those judgments unchanged. This is the
+  // measured shape upstream states, and classification
+  // runs once per format in a response the byte cap bounds
+  // by size, not by format count: the full judgments per
+  // format are the longest synchronous stretch a large
+  // format list imposes.
+  if (
+    authority.length <= 167 &&
+    PLAIN_AUTHORITY_RE.test(authority) &&
+    !NUMERIC_FINAL_LABEL_RE.test(authority)
+  ) {
+    return !isNonPublicHost(authority);
+  }
   // The IDNA deviation characters are read as different
   // hosts by reader: the URL parser applies UTS #46
   // non-transitional processing (faß.de becomes

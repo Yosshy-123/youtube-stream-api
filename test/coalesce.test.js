@@ -58,12 +58,31 @@ function hangingFirstRound() {
   return { getCoalesced, fetches: () => fetches };
 }
 
+// Mock the timer clock and the internal clock
+// (src/clock.js, reading performance.now) together and
+// tick them as one: ticking is time passing, exactly as
+// the cleanup timer and a waiting round read it. The
+// internal clock is frozen between ticks, so no real
+// wait can stretch past the grace. Restored with the
+// test, as the mocked timers are.
+const mockTime = (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const realPerformanceNow = performance.now;
+  const start = performance.now();
+  let offset = 0;
+  performance.now = () => start + offset;
+  t.after(() => { performance.now = realPerformanceNow; });
+  return (ms) => {
+    offset += ms;
+    t.mock.timers.tick(ms);
+  };
+};
+
 test('tombstone cleanup drops it once the grace elapses, waiting round or not', async (t) => {
   // The tombstone grace is a fixed 1s with no injection
-  // point, so the timer clock and Date.now are mocked
-  // together and ticked as one: ticking is time passing,
-  // exactly as the cleanup and the waiting round read it.
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  // point, so time is mocked and ticked as one
+  // (mockTime above).
+  const tick = mockTime(t);
   // A round waiting out the tombstone fetches once the
   // grace elapses: the cleanup dropping the tombstone
   // neither delays it nor lets it fetch early.
@@ -74,10 +93,10 @@ test('tombstone cleanup drops it once the grace elapses, waiting round or not', 
     const secondRound = freshRound(getCoalesced);
     await flush();
     assert.equal(fetches(), 1, 'waiting round starts no fetch inside the grace');
-    t.mock.timers.tick(999);
+    tick(999);
     await flush();
     assert.equal(fetches(), 1, 'waiting round still waits 1ms before the grace ends');
-    t.mock.timers.tick(1);
+    tick(1);
     assert.equal(await raceTimeout(secondRound, 10_000, 'still-pending'), 'fresh');
     assert.equal(fetches(), 2, 'exactly one fetch after the grace');
   }
@@ -95,7 +114,7 @@ test('tombstone cleanup drops it once the grace elapses, waiting round or not', 
     assert.equal(fetches(), 1, 'waiting round starts no fetch inside the grace');
     // The grace elapses and the cleanup fires; the waiting
     // round disconnects before its fetch can start.
-    t.mock.timers.tick(1_000);
+    tick(1_000);
     second.abort();
     await assert.rejects(secondRound, { name: 'AbortError' });
     assert.equal(fetches(), 1, 'abandoned waiting round starts no fetch');
@@ -111,7 +130,7 @@ test('tombstone cleanup drops it once the grace elapses, waiting round or not', 
   {
     const { getCoalesced, fetches } = hangingFirstRound();
     await disconnectFirstRound(getCoalesced);
-    t.mock.timers.tick(1_000);
+    tick(1_000);
     const secondRound = freshRound(getCoalesced);
     assert.equal(fetches(), 2, 'cleanup dropped it, fetch starts at once');
     assert.equal(await raceTimeout(secondRound, 10_000, 'still-pending'), 'fresh');
@@ -119,7 +138,7 @@ test('tombstone cleanup drops it once the grace elapses, waiting round or not', 
 });
 
 test('tombstone cleanup drops it when settlement lands after the grace', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const tick = mockTime(t);
   // The first round ignores its abort and settles only
   // after the grace has elapsed, so no cleanup timer is
   // armed inside the grace: settlement itself drops the
@@ -135,7 +154,7 @@ test('tombstone cleanup drops it when settlement lands after the grace', async (
   firstRound.catch(() => {});
   first.abort();
   await assert.rejects(firstRound, { name: 'AbortError' });
-  t.mock.timers.tick(1_000);
+  tick(1_000);
   firstGate.resolve('late');
   await flush();
   const secondRound = freshRound(getCoalesced);
@@ -153,7 +172,7 @@ test('a predecessor settling late does not delete the waiting successor entry', 
   // Settlement must not delete the successor's inflight
   // entry: a third caller joins the successor, so exactly
   // one fetch follows the grace, not two in parallel.
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const tick = mockTime(t);
   let fetches = 0;
   const firstGate = Promise.withResolvers();
   const getCoalesced = createCoalescer(() => {
@@ -174,7 +193,7 @@ test('a predecessor settling late does not delete the waiting successor entry', 
   const thirdRound = freshRound(getCoalesced);
   await flush();
   assert.equal(fetches, 1, 'third caller joins the successor, no parallel round');
-  t.mock.timers.tick(1_000);
+  tick(1_000);
   assert.equal(await raceTimeout(secondRound, 10_000, 'still-pending'), 'fresh');
   assert.equal(await raceTimeout(thirdRound, 10_000, 'still-pending'), 'fresh');
   assert.equal(fetches, 2, 'exactly one fetch after the grace');
@@ -189,7 +208,7 @@ test('tombstone cap evicts the oldest tombstone, the newest still waits', async 
   // its next round wait. The timer clock is mocked and
   // never ticked, so no grace elapses during the test:
   // a round that waits on a tombstone cannot settle.
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const tick = mockTime(t);
   const fetches = new Map();
   const getCoalesced = createCoalescer((id, signal) => {
     const count = (fetches.get(id) ?? 0) + 1;
@@ -237,7 +256,7 @@ test('tombstone cleanup timers stay within the cap past it', async (t) => {
   // their subscriber disconnects and no round waits out a
   // tombstone, so nothing sleeps -- and trackLiveTimers
   // counts the live ones.
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const tick = mockTime(t);
   const { liveTimers, restore } = trackLiveTimers();
   try {
     const getCoalesced = createCoalescer((id, signal) => hangOnAbort(signal));
@@ -258,7 +277,7 @@ test('tombstone cleanup timers stay within the cap past it', async (t) => {
     // the count stays at the cap instead of doubling.
     await wave('second');
     assert.equal(liveTimers.size, 1_000, 'eviction cancels the armed cleanup timer');
-    t.mock.timers.tick(1_000);
+    tick(1_000);
     assert.equal(liveTimers.size, 0, 'standing cleanup timers fire at the grace end');
   } finally {
     restore();
@@ -273,11 +292,11 @@ test('a waiting round deletes the tombstone and cancels its cleanup timer', asyn
   // tombstone: the cleanup timer must be cancelled there,
   // not left live holding the deleted tombstone for the
   // rest of the grace. Only setTimeout is mocked; the
-  // arrival runs under a 500ms date offset, so Date.now
-  // alone separates the two due times and no real wait
-  // can stretch past the grace. Wrapping the mocked
-  // setTimeout/clearTimeout counts the live timers, as
-  // in the cap test above.
+  // arrival runs under a 500ms clock offset, so the
+  // internal clock alone separates the two due times
+  // and no real wait can stretch past the grace.
+  // Wrapping the mocked setTimeout/clearTimeout counts
+  // the live timers, as in the cap test above.
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { liveTimers, restore } = trackLiveTimers();
   try {

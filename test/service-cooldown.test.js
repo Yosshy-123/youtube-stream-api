@@ -7,6 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createRefusalCooldown } = require('../src/cooldown');
+const { nowMs } = require('../src/clock');
 const { httpError } = require('../src/errors');
 const { flush, realSleep, waitFor, withDateOffset, withFixedNow, hangOnAbort, rejectsCode } = require('../test-helpers/common');
 const {
@@ -156,7 +157,7 @@ test('a stale provisional round cannot clear a later cooldown window', () => {
   const otherRound = {};
   cooldown.arm(firstRound);
   assert.equal(cooldown.blocks(otherRound), true, 'the first window blocks');
-  cooldown.recordSuccess(Date.now());
+  cooldown.recordSuccess(nowMs());
   assert.equal(cooldown.blocks(otherRound), false, 'the success cleared the first window');
   cooldown.arm(secondRound);
   assert.equal(cooldown.blocks(otherRound), true, 'the second window blocks');

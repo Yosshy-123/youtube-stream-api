@@ -908,6 +908,17 @@ test('stream URLs to non-public destinations are not usable formats', () => {
   for (const host of ['rr1---sn.example.googlevideo.com', 'example.com.', 'a.notlocalhost', 'a.fooi2p']) {
     assert.equal(usable(`https://${host}/v`), 1, `${host} must stay usable`);
   }
+  // A numeric or hex final label is read as an IPv4 number
+  // by the URL parser -- 1.2.3 rewrites to 1.2.0.3, a.123
+  // does not parse -- so those spellings name no plain DNS
+  // host and are refused, while a final label mixing
+  // digits with a letter or hyphen stays a DNS name.
+  for (const host of ['1.2.3', '123.456', 'a.123', 'a.0x10', 'a.0x']) {
+    assert.equal(usable(`https://${host}/v`), 0, `${host} must be rejected`);
+  }
+  for (const host of ['a.x123', 'a.1-2']) {
+    assert.equal(usable(`https://${host}/v`), 1, `${host} must stay usable`);
+  }
 });
 
 test('stream URLs whose host reads differently by client are not usable formats', () => {

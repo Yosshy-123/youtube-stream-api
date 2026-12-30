@@ -20,6 +20,7 @@
 // before the grace ends.
 
 const { abortError } = require('./errors');
+const { nowMs } = require('./clock');
 const { raceAbort, sleep } = require('./async');
 
 // Tombstone grace/cap (design choices); past the cap the
@@ -54,7 +55,7 @@ function createCoalescer(runOnce) {
           // the tombstone stands until the cap evicts it, its
           // cleanup deletes it (can land before sleep ends),
           // or this round waits it out and deletes it below.
-          const waitMs = tombstone.readyAt - Date.now();
+          const waitMs = tombstone.readyAt - nowMs();
           if (waitMs > 0) await sleep(waitMs, controller.signal);
           await raceAbort(tombstone.settledPromise, controller.signal);
           dropTombstone(id, tombstone);
@@ -96,7 +97,7 @@ function createCoalescer(runOnce) {
           // other round for the id runs beside this one, so
           // the set lands as the newest entry.
           const tombstone = {
-            readyAt: Date.now() + TOMBSTONE_GRACE_MS,
+            readyAt: nowMs() + TOMBSTONE_GRACE_MS,
             // The waiter reads no value from it, so the
             // settled payload is dropped rather than held
             // for the grace.
@@ -143,7 +144,7 @@ function createCoalescer(runOnce) {
             // for this timer to drop, and arming one would
             // hold the tombstone past the cap.
             if (tombstones.get(id) !== tombstone) return;
-            const remaining = tombstone.readyAt - Date.now();
+            const remaining = tombstone.readyAt - nowMs();
             if (remaining <= 0) cleanup();
             else tombstone.cleanupTimer = setTimeout(cleanup, remaining).unref();
           });

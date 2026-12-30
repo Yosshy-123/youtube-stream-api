@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
 const { EventEmitter } = require('node:events');
 const { httpError } = require('../src/errors');
+const { nowMs } = require('../src/clock');
 const { waitFor, raceTimeout } = require('../test-helpers/common');
 const {
   withGzip,
@@ -340,11 +341,11 @@ test('gzip admission: a turned-away hit at its deadline boundary answers plain, 
   // body at once as a HIT instead of falling through to a
   // round when the deadline passes in that instant.
   const target = 'EEEEEEEEEEE';
-  const deadline = Date.now() + 60_000;
+  const deadline = nowMs() + 60_000;
   const { handle, counter } = countingHandler((id) =>
     serviceResult({
       payload: { id, data: 'x'.repeat(5_000) },
-      bodyCacheUntilAt: id === target ? deadline : Date.now() + 60_000,
+      bodyCacheUntilAt: id === target ? deadline : nowMs() + 60_000,
     })
   );
   const ids = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC', 'DDDDDDDDDDD', target];
@@ -362,9 +363,10 @@ test('gzip admission: a turned-away hit at its deadline boundary answers plain, 
     // behavior (HIT, plain, no round). The call is raced,
     // so an admission-bound failure fails at once instead
     // of hanging on a held compression.
-    const realNow = Date.now;
+    const realPerformanceNow = performance.now;
     let reads = 0;
-    Date.now = () => (++reads === 1 ? deadline - 1 : deadline);
+    performance.now = () =>
+      (++reads === 1 ? deadline - 1 : deadline) - performance.timeOrigin;
     let turnedAway;
     try {
       turnedAway = await raceTimeout(
@@ -373,7 +375,7 @@ test('gzip admission: a turned-away hit at its deadline boundary answers plain, 
         null
       );
     } finally {
-      Date.now = realNow;
+      performance.now = realPerformanceNow;
     }
     held.releaseAll();
     const admitted = await raceTimeout(Promise.all(blockers), 5_000, null);
@@ -555,6 +557,46 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
     assert.deepEqual(Object.keys(res.headers).sort(), headerKeys);
   }
   assert.deepEqual(Object.keys(JSON.parse(err.body.toString())), ['error']);
+
+  // The conditional header forms stand exact the same
+  // way: gzip adds Content-Encoding, a 405 adds Allow,
+  // an unread request body adds Connection, and the
+  // reachable combinations add exactly their two. A
+  // header appearing only on one of those paths is
+  // drift the plain form above cannot see.
+  const headerKeysWith = (...extra) => [...headerKeys, ...extra].sort();
+  const gzipped = await callHandler(makeHandler(bigPayloadService()), {
+    headers: { 'accept-encoding': 'gzip' },
+  });
+  assert.equal(gzipped.headers['Content-Encoding'], 'gzip');
+  assert.deepEqual(Object.keys(gzipped.headers).sort(),
+    headerKeysWith('Content-Encoding'));
+  const notAllowed = await call('POST', '/api/stream?id=ABCDEFGHIJK');
+  assert.equal(notAllowed.code, 405);
+  assert.deepEqual(Object.keys(notAllowed.headers).sort(),
+    headerKeysWith('Allow'));
+  const closing = await callHandler(handle, {
+    headers: { 'content-length': '5' },
+  });
+  assert.equal(closing.headers.Connection, 'close');
+  assert.deepEqual(Object.keys(closing.headers).sort(),
+    headerKeysWith('Connection'));
+  const gzippedClosing = await callHandler(makeHandler(bigPayloadService()), {
+    headers: { 'accept-encoding': 'gzip', 'content-length': '5' },
+  });
+  assert.equal(gzippedClosing.headers['Content-Encoding'], 'gzip');
+  assert.equal(gzippedClosing.headers.Connection, 'close');
+  assert.deepEqual(Object.keys(gzippedClosing.headers).sort(),
+    headerKeysWith('Connection', 'Content-Encoding'));
+  const notAllowedClosing = await callHandler(handle, {
+    method: 'POST',
+    headers: { 'content-length': '5' },
+  });
+  assert.equal(notAllowedClosing.code, 405);
+  assert.equal(notAllowedClosing.headers.Allow, 'GET');
+  assert.equal(notAllowedClosing.headers.Connection, 'close');
+  assert.deepEqual(Object.keys(notAllowedClosing.headers).sort(),
+    headerKeysWith('Allow', 'Connection'));
 });
 
 test('X-Response-Time reports the elapsed processing time, not a constant', async () => {

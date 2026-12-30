@@ -17,7 +17,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Cooldown window | 1 | Expiry and clearing per the table below |
 | Session pool | 2 slots | Selected in rotation; expiry per the table below |
 | Replacement history | 16 entries | Least recently used evicted first |
-| Fetch wait queue (priority and normal lanes) | Bounded by the handler-execution cap above | FIFO within each lane; after 4 consecutive priority runs while a normal job waits, the next job is a normal job |
+| Fetch wait queue (priority and normal lanes) | No separate queue cap; bounded indirectly by the handler-execution cap above — each of at most 128 rounds can submit its 2 main-route jobs at once while 12 jobs run, so up to about 244 live jobs can wait (128 × 2 − 12) | FIFO within each lane; after 4 consecutive priority runs while a normal job waits, the next job is a normal job |
 | Upstream socket pool | 16 | Idle retention is at most 120 seconds, and one second less than a leading `timeout=` Keep-Alive advertisement (none at 1 second or below). TCP keep-alive probing starts after 30 seconds of retention, so a socket whose retention is shortened to 30 seconds or less closes before probing |
 | Proxy pending-connection queue (only when `HTTPS_PROXY` is set) | No limit on the queue length; pending CONNECT/TLS attempts and established sockets together at most 16 | FIFO |
 | Records of received connections and in-progress responses | 512 connections | One record per socket, removed when the socket closes; excess connections are destroyed unanswered |
@@ -45,7 +45,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Total of received request line and headers | The same header-size limit as the upstream row above; see [Errors](api.md#errors) for the number (exceeding it gives 431) |
 | CONNECT response headers | Cumulative 128 KiB including interim responses |
 | CONNECT + TLS handshake | 10 seconds (or a shorter request deadline if there is one) |
-| Formats per route | No limit (bounded by the player response body limit) |
+| Formats per route | No limit (bounded by the player response body limit). The cost is synchronous shaping time that grows with the stated count: a response near the byte cap stating on the order of a hundred thousand minimal formats blocks the event loop for on the order of a second across classification, copying, shaping and serialization, delaying other requests meanwhile. A count cap would instead drop formats upstream stated |
 | Draining of non-200 response bodies | Up to 64 KiB / 100 ms |
 
 ## How cache expiries are decided

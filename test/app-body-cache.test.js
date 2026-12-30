@@ -11,6 +11,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const zlib = require('node:zlib');
 const { httpError } = require('../src/errors');
+const { nowMs } = require('../src/clock');
 const { flush, raceTimeout, realSleep, listen, request, waitFor, withFixedNow, trackSockets } = require('../test-helpers/common');
 const {
   withGzip,
@@ -272,11 +273,11 @@ test('a hit at exactly its deadline after its gzip wait falls through to the ser
   // compression lands. At the deadline the body is expired,
   // so the waiter falls through to the service instead of
   // answering the stored body as a HIT.
-  const deadline = Date.now() + 60_000;
+  const deadline = nowMs() + 60_000;
   const { handle, counter } = countingHandler((id, total) =>
     serviceResult({
       payload: { id: 'ABCDEFGHIJK', data: String(total).repeat(5_000) },
-      bodyCacheUntilAt: total === 1 ? deadline : Date.now() + 60_000,
+      bodyCacheUntilAt: total === 1 ? deadline : nowMs() + 60_000,
       roundSeq: total,
     })
   );
@@ -965,18 +966,18 @@ test('coalesced subscribers after the first make no body-store attempt', async (
   );
   const pending = Array.from({ length: 50 }, () => callHandler(handle));
   await flush(); // every subscriber is past the body-cache lookup, waiting on the round
-  const realNow = Date.now;
+  const realPerformanceNow = performance.now;
   let clockReads = 0;
-  Date.now = () => {
+  performance.now = () => {
     clockReads++;
-    return realNow();
+    return realPerformanceNow.call(performance);
   };
   let ress;
   try {
     release();
     ress = await Promise.all(pending);
   } finally {
-    Date.now = realNow;
+    performance.now = realPerformanceNow;
   }
   for (const res of ress) {
     assert.equal(res.code, 200);

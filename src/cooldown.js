@@ -26,7 +26,7 @@
 //
 // Fresh adaptive successes are counted by recording
 // sequence: a round during which the sequence moves must
-// not arm, whatever the wall clock says. Clearing a running
+// not arm. Clearing a running
 // window additionally requires the success to have been
 // fetched at/after the latest refusal-dominated evidence
 // (recordSuccess): arming itself, or a later round judged
@@ -36,6 +36,8 @@
 // and a provisional window with such later evidence stands
 // (its exemption drops) even when its own final tally is
 // not refusal-dominated.
+const { nowMs } = require('./clock');
+
 function createRefusalCooldown(cooldownMs) {
   let untilAt = 0; // when the window ends (0 = none)
   let dominatedAt = 0; // latest refusal-dominated evidence in it
@@ -50,7 +52,7 @@ function createRefusalCooldown(cooldownMs) {
   };
   return {
     blocks(round) {
-      return Date.now() < untilAt && exemptRound !== round;
+      return nowMs() < untilAt && exemptRound !== round;
     },
     // round is the provisionally arming round, or null when
     // arming at a round's end; a window already running
@@ -62,7 +64,7 @@ function createRefusalCooldown(cooldownMs) {
     // may predate the window and not clear it, and the
     // evidence must not be swallowed with the arming.
     arm(round, successSeqAtStart = null) {
-      const now = Date.now();
+      const now = nowMs();
       if (now < untilAt) {
         // Arming at a round's end (round null) is final
         // refusal-dominated evidence inside the window; a

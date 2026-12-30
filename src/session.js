@@ -34,6 +34,7 @@ const https = require('node:https');
 const { StringDecoder } = require('node:string_decoder');
 const { decodeCapped } = require('./decode');
 const { drainErrorBody } = require('./drain');
+const { nowMs } = require('./clock');
 
 // Only the plain spelling is read, no whitespace around the
 // colon and no escapes: a token containing a backslash is
@@ -357,7 +358,7 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
     if (!sameSession(slot.value, fresh)) slot.backgroundStamp = null;
     slot.value = fresh;
     slot.bornAt = bornAt;
-    const now = Date.now();
+    const now = nowMs();
     slot.failedUntilAt =
       now - bornAt >= slot.maxAgeMs ? now + SESSION_FAILURE_COOLDOWN_MS : 0;
     rememberReplacement(previous, fresh);
@@ -474,7 +475,7 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
     return null;
   };
 
-  const isFresh = (slot) => slot.value !== null && Date.now() - slot.bornAt < slot.maxAgeMs;
+  const isFresh = (slot) => slot.value !== null && nowMs() - slot.bornAt < slot.maxAgeMs;
 
   const stillHolds = (slot, previous) =>
     previous ? sameSession(slot.value, previous) : slot.value === null;
@@ -486,7 +487,7 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
   // without fetching.
   function fill(slot) {
     if (slot.inflight) return slot.inflight.promise;
-    if (Date.now() < slot.failedUntilAt) return Promise.resolve(slot.value);
+    if (nowMs() < slot.failedUntilAt) return Promise.resolve(slot.value);
     const previous = slot.value;
     // The slot can be swapped mid-fill by another slot's
     // refresh. A landing fill must not overwrite that newer
@@ -510,16 +511,16 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
             installReplacement(slot, diverted, previous, holder.bornAt);
           } else {
             const fresh = { visitorId: v.visitorId, generation: ++nextGeneration };
-            installReplacement(slot, fresh, previous, Date.now());
+            installReplacement(slot, fresh, previous, nowMs());
           }
         } else {
-          slot.failedUntilAt = Date.now() + SESSION_FAILURE_COOLDOWN_MS;
+          slot.failedUntilAt = nowMs() + SESSION_FAILURE_COOLDOWN_MS;
         }
         return slot.value;
       })
       .catch(() => {
         if (stillHolds(slot, previous)) {
-          slot.failedUntilAt = Date.now() + SESSION_FAILURE_COOLDOWN_MS;
+          slot.failedUntilAt = nowMs() + SESSION_FAILURE_COOLDOWN_MS;
         }
         return slot.value;
       })
@@ -603,14 +604,17 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
   // an attempt waits into a slot other than the one it
   // started or joined does not answer that attempt, even
   // if it records a replacement for the refused session:
-  // if the started or joined fill completes with no
-  // different generation standing in its slot, the refused
-  // session is handed back, and only a later attempt is
-  // answered from that record. In the earlier-landing case
-  // no fetch is made and no slot is stamped. A session
-  // evicted from the replacement history answers null
-  // instead, and its
-  // round's failure entries stand for their window: no
+  // if the fill it started completes with no different
+  // generation standing in its slot -- or, for a
+  // background attempt, a joined fill does, or for a
+  // foreground attempt no matching slot can then fetch
+  // or be joined after a joined fill does (below) -- the
+  // refused session is handed back, and only a later
+  // attempt is answered from that record. In the
+  // earlier-landing case no fetch is made and no slot is
+  // stamped. A session evicted from the replacement
+  // history answers null instead, and its round's
+  // failure entries stand for their window: no
   // replacement can be stated for it.
   //
   // Background throttling is per slot, not per visitor id: a
@@ -640,7 +644,7 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
     // slot: no throttle time moves and no stamp token is
     // left pending. The clock is read once for the whole
     // selection and the stamp below.
-    const now = Date.now();
+    const now = nowMs();
     const joined = matching.find(canJoinFill);
     const starter =
       joined ??
@@ -658,9 +662,57 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
     const landing = fill(starter);
     starter.inflight.replacing = true;
     if (!background) {
-      return landing.then((fresh) =>
-        finishLanding(starter, starterPrevious, fresh, old)
-      );
+      // A foreground attempt spends at most one homepage
+      // fetch it starts itself. A fill it started failing
+      // ends the attempt: the failure is the
+      // egress/homepage's, not the slot's, and a second
+      // immediate fetch is the load the cooldowns bound.
+      // A joined fill failing spends none of that fetch,
+      // so the attempt then starts its one fetch on a
+      // matching slot that can fetch, or joins another
+      // fill that can still land when none can start --
+      // free first, so concurrent attempts that joined
+      // the same failed fill coalesce onto the first
+      // one's retry fill instead of each starting its
+      // own. Each joined failure leaves its slot in its
+      // failure cooldown (fill()), so no slot is rejoined
+      // or restarted inside that window, and the loop
+      // ends at a landing, at the attempt's own started
+      // fill, or when no matching slot can fetch or be
+      // joined -- handing the refused session back then,
+      // never a replacement recorded meanwhile, as the
+      // header states. A background attempt does not
+      // retry this way: its joined failure refunds the
+      // throttle below, so the next background attempt
+      // can start at once.
+      return (async () => {
+        let slot = starter;
+        let previous = starterPrevious;
+        let wait = landing;
+        let wasJoined = joined !== undefined;
+        for (;;) {
+          const fresh = await wait;
+          if (isLanding(fresh, previous) || !wasJoined) {
+            return finishLanding(slot, previous, fresh, old);
+          }
+          const retryMatching = slots.filter(
+            (candidate) =>
+              candidate.value && candidate.value.visitorId === old.visitorId
+          );
+          const retryNow = nowMs();
+          const free = retryMatching.find(
+            (candidate) =>
+              !candidate.inflight && retryNow >= candidate.failedUntilAt
+          );
+          const next = free ?? retryMatching.find(canJoinFill);
+          if (!next) return old;
+          slot = next;
+          previous = next.value;
+          wasJoined = free === undefined;
+          wait = fill(next);
+          next.inflight.replacing = true;
+        }
+      })();
     }
     // Every matching slot with no stamp token still
     // pending is stamped now -- its throttle time set to

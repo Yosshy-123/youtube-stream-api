@@ -8,6 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { limitConcurrency } = require('../src/limit');
+const { nowMs } = require('../src/clock');
 const { flush, waitFor, testConfig, withFixedNow, rejectsCode, rejectsCodeMessage } = require('../test-helpers/common');
 const {
   okData,
@@ -198,7 +199,7 @@ test('a source expired by payload time is dropped from the merge, with no replac
   const cache = makeCache(60_000);
   // VISIONOS answered two seconds ago stating a one-second URL
   // lifetime: dead by the time this round builds its payload.
-  cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: nowMs() - 2_000 });
   const { svc, called } = recordingService(async (id, name) => {
     return okData(name);
   }, { cache });
@@ -211,8 +212,8 @@ test('a source expired by payload time is dropped from the merge, with no replac
   );
   assert.equal(result.payload.expiresInSeconds, 3_600, 'expiry judged on live sources');
   assert.ok(
-    result.bodyCacheUntilAt > Date.now() &&
-      result.bodyCacheUntilAt <= Date.now() + testConfig.failureCacheMs,
+    result.bodyCacheUntilAt > nowMs() &&
+      result.bodyCacheUntilAt <= nowMs() + testConfig.failureCacheMs,
     'a dropped source bounds the body by the plain failure window'
   );
   assert.equal(cache.getEntry('visionos:ABCDEFGHIJK'), undefined, 'dead cache entry deleted');
@@ -224,8 +225,8 @@ test('a source expired by payload time is dropped from the merge, with no replac
 
 test('every answered source expired by payload time fails 502, and the next request re-fetches', async () => {
   const cache = makeCache(60_000);
-  cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
-  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: nowMs() - 2_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR', '1'), { ttlMs: 60_000, storedAt: nowMs() - 2_000 });
   const { svc, called } = recordingService(async (id, name) => {
     return okData(name);
   }, { cache });
@@ -245,7 +246,7 @@ test('expiry equality: a source expiring at payload time drops; a body deadline 
     // VISIONOS fetched a second ago stating a one-second URL
     // lifetime: its bound is exactly payload time.
     const cache = makeCache(60_000);
-    cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 1_000 });
+    cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS', '1'), { ttlMs: 60_000, storedAt: nowMs() - 1_000 });
     const svc = makeService(async (id, name) => okData(name), { cache });
     const result = await svc.getStreams('ABCDEFGHIJK');
     assert.deepEqual(
@@ -341,7 +342,7 @@ test('fetchedAt is stamped at session resolution, not before it or after the fet
 
 test('an expired IOS source is dropped without firing IOS_PRODUCER', async () => {
   const cache = makeCache(60_000);
-  cache.set('ios:ABCDEFGHIJK', okData('IOS', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('ios:ABCDEFGHIJK', okData('IOS', '1'), { ttlMs: 60_000, storedAt: nowMs() - 2_000 });
   const { svc, called } = recordingService(visionosRefusedOthersOk, { cache, session: sessionStub({ refreshVisitorId: () => null }) });
   const first = await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(called.sort(), ['ANDROID_VR', 'VISIONOS'], 'IOS answered from cache, then expired out');
@@ -350,7 +351,7 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
 
 test('an expired IOS_PRODUCER source beside refusals surfaces the refusal', async () => {
   const cache = makeCache(60_000);
-  cache.set('ios_producer:ABCDEFGHIJK', okData('IOS_PRODUCER', '1'), { ttlMs: 60_000, storedAt: Date.now() - 2_000 });
+  cache.set('ios_producer:ABCDEFGHIJK', okData('IOS_PRODUCER', '1'), { ttlMs: 60_000, storedAt: nowMs() - 2_000 });
   const { svc, called } = recordingService(async (id, name) => {
     if (name === 'IOS_PRODUCER') return okData(name);
     return refused();
@@ -374,7 +375,7 @@ test('a dropped expired source bounds a partial body by the plain window beside 
   const cache = makeCache(60_000);
   cache.set('ios_producer:ABCDEFGHIJK', okData('IOS_PRODUCER', '1'), {
     ttlMs: 60_000,
-    storedAt: Date.now() - 2_000,
+    storedAt: nowMs() - 2_000,
   });
   const { svc, called } = recordingService(
     async (id, name) => (name === 'IOS' ? videoOnlyData(name) : gone()),
@@ -385,9 +386,9 @@ test('a dropped expired source bounds a partial body by the plain window beside 
   assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [137]);
   assert.equal(result.payload.streams.audio.length, 0, 'the body is the partial IOS set');
   assert.ok(
-    result.bodyCacheUntilAt > Date.now() &&
-      result.bodyCacheUntilAt <= Date.now() + testConfig.failureCacheMs,
-    `the dropped source bounds the body by the plain window: ${result.bodyCacheUntilAt - Date.now()}ms`
+    result.bodyCacheUntilAt > nowMs() &&
+      result.bodyCacheUntilAt <= nowMs() + testConfig.failureCacheMs,
+    `the dropped source bounds the body by the plain window: ${result.bodyCacheUntilAt - nowMs()}ms`
   );
 });
 

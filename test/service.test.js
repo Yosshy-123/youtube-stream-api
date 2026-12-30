@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { httpError } = require('../src/errors');
+const { nowMs } = require('../src/clock');
 const { flush, realSleep, waitFor, raceTimeout, hangOnAbort, rejectsCode, rejectsCodeMessage } = require('../test-helpers/common');
 const {
   okAnswer,
@@ -689,7 +690,7 @@ test('a failed fresh fetch makes the response a cache MISS even if the rest was 
   // its failure is a fresh upstream fetch and the response is a
   // MISS despite the cached half.
   const cache = makeCache(60_000);
-  cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS'), { ttlMs: 60_000, storedAt: Date.now() });
+  cache.set('visionos:ABCDEFGHIJK', okData('VISIONOS'), { ttlMs: 60_000, storedAt: nowMs() });
   const svc = makeService(async (id, name) => {
     if (name === 'ANDROID_VR') throw httpError(502, 'boom');
     return okData(name);
@@ -1216,9 +1217,9 @@ test('a restricted answer takes the gone failure window, and bounds a partial bo
   );
   const partial = await partialSvc.getStreams('ABCDEFGHIJK');
   assert.ok(
-    partial.bodyCacheUntilAt - Date.now() > 200 &&
-      partial.bodyCacheUntilAt - Date.now() <= 5_000,
-    `partial deadline follows the restricted window: ${partial.bodyCacheUntilAt - Date.now()}`
+    partial.bodyCacheUntilAt - nowMs() > 200 &&
+      partial.bodyCacheUntilAt - nowMs() <= 5_000,
+    `partial deadline follows the restricted window: ${partial.bodyCacheUntilAt - nowMs()}`
   );
 });
 
@@ -1228,7 +1229,7 @@ test('an expired source beside refusals surfaces the refusal and arms the cooldo
   // the usual priority, and earns the background replacement
   // and the cooldown tally.
   const cache = makeCache(60_000);
-  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR', '1'), { storedAt: Date.now() - 2_000, ttlMs: 60_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR', '1'), { storedAt: nowMs() - 2_000, ttlMs: 60_000 });
   const { refreshes, session } = countedSession();
   const called = [];
   const svc = makeService(
@@ -1532,7 +1533,7 @@ test('an assembly throw after finalization finalizes the round once', async () =
       throw assemblyError;
     },
   });
-  cache.set('visionos:ABCDEFGHIJK', data, { storedAt: Date.now(), ttlMs: 60_000 });
+  cache.set('visionos:ABCDEFGHIJK', data, { storedAt: nowMs(), ttlMs: 60_000 });
   const { refreshes, session } = countedSession();
   const { svc, called } = recordingService(
     async (id, name) => (name === 'ANDROID_VR' ? refused() : okData(name)),
@@ -1560,8 +1561,8 @@ test('an assembly throw over only cached sources carries cached: true', async ()
       throw assemblyError;
     },
   });
-  cache.set('visionos:ABCDEFGHIJK', data, { storedAt: Date.now(), ttlMs: 60_000 });
-  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR'), { storedAt: Date.now(), ttlMs: 60_000 });
+  cache.set('visionos:ABCDEFGHIJK', data, { storedAt: nowMs(), ttlMs: 60_000 });
+  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR'), { storedAt: nowMs(), ttlMs: 60_000 });
   const { svc, called } = recordingService(async (id, name) => okData(name), { cache });
   await assert.rejects(
     () => svc.getStreams('ABCDEFGHIJK'),
