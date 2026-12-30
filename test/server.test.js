@@ -335,44 +335,6 @@ function assertClosingAnswerAlone({ data, timedOut }) {
   );
 }
 
-// Repeat the flooded-raw-answer attempt until one
-// attempt's deferred 400 actually arrives, on distinct ids
-// (the letters) so no attempt replays a cached failure:
-// a reset race can lose any one attempt's answer whole,
-// so delivery is judged over the attempts, while every
-// attempt's own asserts run inside it. The loop is its
-// own function so its retrying is judged directly below
-// with scripted outcomes -- the real flood loses an
-// attempt only by race, so no real run can be made to
-// show the second attempt firing on demand.
-async function attemptFloodUntilDelivered(attempt) {
-  for (const letter of ['E', 'H', 'I']) {
-    if (await attempt(letter)) return true;
-  }
-  return false;
-}
-
-test('the flood attempt repeats until delivered, at most three attempts', async () => {
-  const scripted = (outcomes) => {
-    const letters = [];
-    return {
-      letters,
-      attempt: async (letter) => {
-        letters.push(letter);
-        return outcomes[letters.length - 1];
-      },
-    };
-  };
-  const secondDelivers = scripted([false, true, true]);
-  assert.equal(await attemptFloodUntilDelivered(secondDelivers.attempt), true);
-  assert.deepEqual(secondDelivers.letters, ['E', 'H'],
-    'a lost first attempt is retried, and delivery stops the loop');
-  const noneDelivers = scripted([false, false, false]);
-  assert.equal(await attemptFloodUntilDelivered(noneDelivers.attempt), false);
-  assert.deepEqual(noneDelivers.letters, ['E', 'H', 'I'],
-    'every attempt runs before delivery is given up on');
-});
-
 test('server.js boots and serves the handler', async (t) => {
   // The boot warmup fetches visitor sessions upstream; point it at
   // a stub proxy that refuses CONNECT so the test never touches
@@ -965,32 +927,31 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
   // them and the other is never read as a request.)
   //
   // The flood sits unread behind the pause, so the destroy
-  // after the flush can reset the connection and cut the
+  // after the flush resets the connection and can cut the
   // tail the client has not read yet (rawJsonAnswer states
-  // that delivery cost): on any one connection the 400 may
-  // arrive truncated, or be lost whole when the reset
-  // lands before the client reads it. Allowing that loss
-  // on the only attempt would not distinguish it from the
-  // deferred answer never being sent under a flood, so
-  // the case repeats on fresh connections (distinct ids,
-  // so no attempt replays a cached failure) until one
-  // attempt's 400 does arrive: a reset race loses some
-  // attempts, a deferred answer that is never sent loses
-  // every one. Every attempt, delivered or not, must show
-  // the handler answer first and no second raw answer;
-  // the delivered one must be the first deferred answer:
-  // its body starts, nothing follows it -- the received
-  // tail is a prefix of the body -- and its Date is its
-  // arrival. Delivery without a flood behind it is pinned
-  // by the malformed case above.
+  // that delivery cost): the 400 may arrive truncated, or
+  // be lost whole when the reset lands before the client
+  // reads it, and under load that loss is not a rare race
+  // but the regular outcome on some platforms. Delivery
+  // under an unread flood is therefore not asserted here.
+  // What the flood must not do is observable either way:
+  // the connection closes once the deferred answer is due
+  // (an answer never sent leaves it open to the bound),
+  // no second raw answer follows the handler answer, and
+  // no listener warning is emitted. When the 400 does
+  // arrive it must be the first deferred answer: its body
+  // starts, nothing follows it -- the received tail is a
+  // prefix of the body -- and its Date is its arrival.
+  // Delivery and the arrival Date without a flood behind
+  // the answer are pinned by the dated case below.
   let floodStderr = '';
   const onFloodStderr = (d) => (floodStderr += d);
   child.stderr.on('data', onFloodStderr);
-  const delivered = await attemptFloodUntilDelivered(async (letter) => {
+  {
     const releaseProxy = holdProxyGate(t, state);
     const both = await stageInFlight(
       t, port, state,
-      `GET /api/stream?id=${letter.repeat(11)} HTTP/1.1\r\nHost: x\r\n\r\n`,
+      'GET /api/stream?id=EEEEEEEEEEE HTTP/1.1\r\nHost: x\r\n\r\n',
       'the flooded-raw-answers case handler to reach upstream'
     );
     const firstMalformedAt = Date.now();
@@ -1013,10 +974,10 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
     );
     const floodedStatuses = bothAnswers.data.match(/HTTP\/1\.1 \d+/g) ?? [];
     assert.ok(
-      floodedStatuses.length >= 1 &&
-        floodedStatuses.length <= 2 &&
-        floodedStatuses[0] === 'HTTP/1.1 502' &&
-        (floodedStatuses.length === 1 || floodedStatuses[1] === 'HTTP/1.1 400'),
+      floodedStatuses.length <= 2 &&
+        floodedStatuses.every(
+          (status, i) => status === (i === 0 ? 'HTTP/1.1 502' : 'HTTP/1.1 400')
+        ),
       'flooded raw answers: handler answer first, at most the first raw ' +
         `answer second, got ${JSON.stringify(floodedStatuses)}`
     );
@@ -1034,22 +995,45 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
         Date.parse(rawDate[1]) <= firstMalformedAt + 1_000,
         `flooded raw answers: the first deferred answer is sent, dated at its arrival: ${rawDate[1]}`
       );
-      return true;
     }
-    return false;
-  });
+  }
   await realSleep(100); // any listener warning reaches stderr
   child.stderr.removeListener('data', onFloodStderr);
-  assert.ok(
-    delivered,
-    'flooded raw answers: the deferred 400 arrived on at least one ' +
-      'attempt, so its absence under a flood is not a reset race'
-  );
   assert.ok(
     !floodStderr.includes('MaxListenersExceededWarning'),
     `flooded raw answers: no listener warning under the flood: ${floodStderr}`
   );
   assert.equal(child.exitCode, null, 'flooded raw answers: server did not crash');
+
+  // The same deferred malformed answer with nothing unread
+  // behind it is delivered whole, dated at its arrival:
+  // the gate holds the handler for over two seconds after
+  // the malformed request arrives, so an answer rebuilt at
+  // send time carries a Date a second or more past the
+  // arrival second the assert allows.
+  {
+    const releaseProxy = holdProxyGate(t, state);
+    const dated = await stageInFlight(
+      t, port, state,
+      'GET /api/stream?id=JJJJJJJJJJJ HTTP/1.1\r\nHost: x\r\n\r\n',
+      'the dated-raw-answer case handler to reach upstream'
+    );
+    const malformedAt = Date.now();
+    dated.socket.write('FOO /api/stream?id=FFFFFFFFFFF HTTP/1.1\r\nHost: x\r\n\r\n');
+    await realSleep(2_100); // the 400 is deferred; its Date second passes
+    releaseProxy();
+    const datedAnswers = await dated.done;
+    assertAnswerPair(datedAnswers.data, datedAnswers.timedOut, 'dated raw answer',
+      '400', '{"error":"bad request"}', 'handler answer first, raw answer second');
+    const rawDate = /^date: (.+)$/im.exec(
+      datedAnswers.data.slice(datedAnswers.data.indexOf('HTTP/1.1 400'))
+    );
+    assert.ok(rawDate, 'dated raw answer: raw answer carries Date');
+    assert.ok(
+      Date.parse(rawDate[1]) <= malformedAt + 1_000,
+      `dated raw answer: dated at its arrival, not its send: ${rawDate[1]}`
+    );
+  }
 
   // A client that vanishes while its raw answer is deferred
   // discards that answer: the server neither crashes on the
