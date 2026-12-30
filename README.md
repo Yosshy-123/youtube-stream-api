@@ -241,9 +241,9 @@ An audio entry with track information looks like this:
 
 ## Benchmarks
 
-Measured with version 1.9.0 against a locally running server
-(`127.0.0.1`), timed on the client until the full response body had been
-received, with gzip accepted. The visitor session was warmed with one
+Measured against a locally running server (`127.0.0.1`), timed on the
+client until the full response body had been received, with gzip
+accepted. The visitor session was warmed with one
 fetch before measuring. "Cold" means the video had not been fetched
 before; it does not mean a freshly started process or a cold visitor
 session. A median over an even number of samples is the mean of the two
