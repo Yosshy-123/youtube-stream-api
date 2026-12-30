@@ -16,6 +16,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const net = require('node:net');
 const { request, freePort, waitFor, applyEnv } = require('../test-helpers/common');
 const { refusingProxy } = require('../test-helpers/agent');
 
@@ -40,15 +41,27 @@ test('server.js boots in-process: listening log, timeouts, post-listen error, un
   );
   const logs = [];
   const originalLog = console.log;
-  let port = await freePort();
+  // The first attempt's port is claimed here, on every
+  // interface as server.js binds, so that attempt fails to
+  // listen and the retry below actually fires instead of
+  // standing unexercised behind a boot that never collided:
+  // only the retried attempt can produce the listening
+  // server judged below, on a fresh port. A boot loop that
+  // stopped retrying leaves bootExitCode set and fails.
+  const blocker = net.createServer();
+  await new Promise((r) => blocker.listen(0, r));
+  t.after(() => blocker.close());
+  const claimedPort = blocker.address().port;
+  let port = claimedPort;
   process.env.HTTPS_PROXY = url;
   process.env.CACHE_TTL_MS = '';
   console.log = (...args) => logs.push(args.join(' '));
   let server = null;
   let bootClosed = false;
   try {
-    // The probed port is not reserved: if another process claims
-    // it before the boot listens, server.js logs the failure and
+    // The first port is claimed above, and a probed retry port
+    // is not reserved either: when the boot cannot listen on
+    // it, server.js logs the failure and
     // calls process.exit(1), which would kill the test process
     // itself instead of failing this test. Swap exit out for the
     // boot wait only, record the attempt, and judge it below as
@@ -117,6 +130,11 @@ test('server.js boots in-process: listening log, timeouts, post-listen error, un
       null,
       `boot must not exit (code ${bootExitCode}); logs: ${logs.join(' | ')}; ` +
         `errors: ${bootErrors.join(' | ')}`
+    );
+    assert.notEqual(port, claimedPort, 'the retry landed on a fresh port');
+    assert.ok(
+      bootErrors.some((l) => l.includes('failed to listen')),
+      `the claimed first attempt failed to listen and was retried; errors: ${bootErrors.join(' | ')}`
     );
     // server.js exports nothing; find its http.Server among the
     // active handles so the test can close it afterwards.

@@ -39,11 +39,27 @@ const relative = (dir, files) =>
   files.map((file) => path.relative(dir, file).split(path.sep).join('/'));
 
 // Judge a planted entry, or report the planting as
-// skipped when this filesystem cannot hold it.
-const planted = (t, name, canPlant, judge) =>
-  canPlant
-    ? t.test(name, judge)
-    : t.test(name, { skip: 'cannot plant this entry on this filesystem' }, () => {});
+// skipped when this filesystem cannot hold it. The counts
+// are judged by the last test in this file: a skip is
+// legitimate only where canPlant said the entry cannot be
+// held, so every plantable entry must actually have been
+// judged -- a planted that skipped unconditionally would
+// otherwise turn the whole inventory green by omission,
+// named skips or not.
+let plantedCalls = 0;
+let plantedPlantable = 0;
+let plantedJudged = 0;
+const planted = (t, name, canPlant, judge) => {
+  plantedCalls++;
+  if (!canPlant) {
+    return t.test(name, { skip: 'cannot plant this entry on this filesystem' }, () => {});
+  }
+  plantedPlantable++;
+  return t.test(name, async () => {
+    plantedJudged++;
+    await judge();
+  });
+};
 
 // A tree with one admitted file plus one planted entry,
 // refused with a message matching pattern.
@@ -421,5 +437,20 @@ test('a non-regular file is refused, not skipped', (t) => {
     return;
   }
   assert.throws(() => scanTree(dir), /pipe\.js is not a regular file/);
+});
+
+// The skip gate for the planted inventory above. The call
+// count is the inventory's size as enumerated in this file
+// (adding an entry updates it in the same change); the
+// judged count must equal the plantable count on whatever
+// filesystem this runs, so no plantable entry was skipped
+// and no entry was dropped from the inventory silently.
+// Top-level tests in this file run in order, so this last
+// test sees the final counts.
+test('every plantable planted entry was judged, none skipped', () => {
+  assert.equal(plantedCalls, 34, 'the planted inventory stands whole');
+  assert.equal(plantedJudged, plantedPlantable,
+    'every entry this filesystem can hold was judged');
+  assert.ok(plantedJudged > 0, 'the inventory judged something');
 });
 

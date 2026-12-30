@@ -298,15 +298,26 @@ test('the docs state the required checks in one table', () => {
   }
 });
 
-// Literal requires in the forms this tree uses: require('...'),
-// require("...") and the require.resolve spellings of both. Other
-// spellings are not tracked; if one is introduced and matters, add
-// one representative case then.
+// Literal requires in the declaration forms: a const, let
+// or var binding (the tree writes const; the other two are
+// the same reading under another keyword, not a spelling
+// family to enumerate), a destructuring close, or a bare
+// call, each with require('...'), require("...") or the
+// require.resolve spellings of both. Other spellings are
+// not tracked; if one is introduced and matters, add one
+// representative case then.
 const literalRequire =
-  /^(?:const [^\n]*=|}\s*=|\s*)\s*require(\.resolve)?\((?:'([^']+)'|"([^"]+)")\);?/gm;
+  /^(?:(?:const|let|var) [^\n]*=|}\s*=|\s*)\s*require(\.resolve)?\((?:'([^']+)'|"([^"]+)")\);?/gm;
 const literalRequires = (source) => [...source.matchAll(literalRequire)];
 const countOf = (text, pattern) =>
   [...text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))].length;
+// The code lines of a source, full-line comments removed:
+// a wiring line left behind as a comment beside a swapped
+// injection is not wiring, and counting it would bless the
+// swap. Inline trailing comments are not stripped; the
+// pinned spellings stand on their own lines.
+const codeOnly = (source) =>
+  source.split('\n').filter((line) => !line.trimStart().startsWith('//')).join('\n');
 const assertNoIndirectLoader = (source, label) => {
   assert.doesNotMatch(source, /\b(?:createRequire|mainModule|_load)\b/,
     `${label}: indirect loader spellings are refused`);
@@ -331,7 +342,7 @@ const assertNoConfigRead = (rel, source) => {
   }
 };
 test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
-  const config = read('src/config.js');
+  const config = codeOnly(read('src/config.js'));
   assert.equal(countOf(config, /\bmaxHeaderSizeBytes:/), 1,
     'config carries exactly one maxHeaderSizeBytes site');
   const configBanRels = walkFiles('src')
@@ -342,11 +353,11 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
     assertNoConfigRead(rel, source);
   }
   for (const rel of ['src/player.js', 'src/session.js']) {
-    const source = read(rel);
+    const source = codeOnly(read(rel));
     assert.equal(countOf(source, /\bmaxHeaderSize: maxHeaderSizeBytes,/), 1,
       `${rel} must pin maxHeaderSize exactly once`);
   }
-  const server = read('server.js');
+  const server = codeOnly(read('server.js'));
   assert.equal(countOf(server, /\bmaxHeaderSizeBytes: config\.maxHeaderSizeBytes,/), 1,
     'player site injects exactly once');
   assert.equal(countOf(server, /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/), 1,
@@ -359,9 +370,11 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
 // injection (failure windows, budgets, retry/cooldown values,
 // concurrency) changes upstream load or classification with no
 // runtime test observing it, so each injected line is pinned
-// exactly once in the spelling server.js uses.
+// exactly once in the spelling server.js uses, on code lines
+// only (codeOnly): the original line kept as a comment beside
+// a swapped injection does not satisfy the pin.
 test('server wiring injects each config value into its one site', () => {
-  const server = read('server.js');
+  const server = codeOnly(read('server.js'));
   const identity = [
     'apiKey', 'maxInFlightDecodedBytes', 'retryDelaysMs',
     'refusalCooldownMs', 'failureCacheMs', 'longFailureCacheMs',
@@ -1403,9 +1416,17 @@ test('the contract tables state their structured cells', () => {
 test('every stated endpoint names the one path and parameter', () => {
   let occurrences = 0;
   for (const rel of docFiles) {
-    for (const match of read(rel).matchAll(/\/api\/stream(?![A-Za-z0-9/_-])/g)) {
+    // Every /api/stream spelling is judged, including a
+    // longer path built on it (/api/stream/extra,
+    // /api/stream2): excluding those from the match would
+    // let a stated second endpoint pass unseen, so the
+    // boundary after the one path is asserted, not assumed
+    // by the pattern.
+    for (const match of read(rel).matchAll(/\/api\/stream/g)) {
       occurrences++;
       const rest = read(rel).slice(match.index + match[0].length);
+      assert.ok(!/^[A-Za-z0-9/_-]/.test(rest),
+        `${rel}: stated endpoint continues past /api/stream: ${rest.slice(0, 20)}`);
       if (!rest.startsWith('?')) continue;
       const query = /^\?([^\s`'"()[\]{}<>|*]+)/.exec(rest);
       assert.ok(query, `${rel}: /api/stream? states no parameter`);

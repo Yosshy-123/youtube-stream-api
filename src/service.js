@@ -252,7 +252,10 @@ function createStreamService({
   // that has not landed by then is not waited for -- the
   // fill runs on, lands in the pool, and the round's
   // background ask joins it, while this round falls
-  // through to IOS/producer on the standing session.
+  // through to IOS/producer without waiting. A fallthrough
+  // fetch resolving its session after that landing adopts
+  // the replacement; one already resolved keeps the
+  // standing session it took (the retry loop below).
   foregroundRefreshWaitMs = 3_000,
   refusalCooldownMs,
   failureCacheMs,
@@ -341,7 +344,11 @@ function createStreamService({
     // Internal errors recorded once per round, however the
     // round ends: an outcome that cannot surface is logged
     // where that is known (attempt below, for one a completed
-    // outcome already stands over; finalizeRound, for the
+    // outcome already stands over; at the abort, for one
+    // recorded beside it -- an aborted round surfaces the
+    // abort alone, so none of them can surface, and recording
+    // then does not wait for an unwinding a shutdown racing
+    // the disconnect could cut off; finalizeRound, for the
     // rest), and the error that does surface is recorded by
     // app.js, never here. An abort and a session-resolution
     // timeout are stated dispositions, not internal errors,
@@ -353,6 +360,20 @@ function createStreamService({
       loggedInternalErrors.add(e);
       console.error(e);
     };
+    // The recorded no-status outcomes' internal errors,
+    // beside the one excluded (the surfaced error at
+    // finalization; none at the abort, where none can
+    // surface). The set above keeps every call after the
+    // first from recording any of them again.
+    const logHiddenInternalErrors = (exclude = null) => {
+      for (const r of Object.values(byClientKey)) {
+        if (r !== null && !r.ok && r.record === null && r.error !== exclude) {
+          logInternalError(r.error);
+        }
+      }
+    };
+    const logHiddenOnAbort = () => logHiddenInternalErrors();
+    signal.addEventListener('abort', logHiddenOnAbort, { once: true });
     // bypassFailureCache is set only by the retry, which would
     // otherwise re-read its own first attempt's entry.
     const attempt = async (clientKey, bypassFailureCache = false) => {
@@ -410,6 +431,12 @@ function createStreamService({
         // its internal error now, or it hides for good.
         logInternalError(outcome.error);
       }
+      // Completing after the abort, a recorded no-status
+      // outcome can no longer surface -- the round surfaces
+      // the abort alone -- so record it now, not at the
+      // finalization behind an unwinding a held sibling may
+      // delay past a shutdown.
+      if (signal.aborted) logHiddenInternalErrors();
       if (outcome.ok ? !outcome.cached : !outcome.fromFailureCache) allCached = false;
       if (!outcome.ok && !outcome.fromFailureCache) {
         // Record as it completes: a disconnect or racing
@@ -507,16 +534,13 @@ function createStreamService({
       // A route attempt's internal error that does not
       // surface in the answer is recorded here, the one
       // place that runs however the round ends -- payload,
-      // total failure, abort or internal error alike -- so
-      // an abort beside a completed internal failure does
-      // not hide it. Beside a usable sibling and beside the
-      // surfaced known-status answer alike; the surfaced
-      // error itself is app.js's to record.
-      for (const [, r] of Object.entries(byClientKey)) {
-        if (r !== null && !r.ok && r.record === null && r.error !== surfacedError) {
-          logInternalError(r.error);
-        }
-      }
+      // total failure, abort or internal error alike.
+      // Beside a usable sibling and beside the surfaced
+      // known-status answer alike; the surfaced error
+      // itself is app.js's to record. An aborted round
+      // already recorded them at the abort (above); the
+      // once-per-round set keeps this from repeating it.
+      logHiddenInternalErrors(surfacedError);
       recordGoneWindow();
       const entries = Object.entries(byClientKey);
       refreshRefusalSessionsInBackground(id, entries);
@@ -611,15 +635,40 @@ function createStreamService({
             // replacement not landed by then answers null
             // here and breaks the loop below exactly as a
             // landed-nowhere refresh does; the fill itself
-            // runs on in the background.
+            // runs on in the background. Its landing is
+            // still adopted for fetches that have not yet
+            // resolved their session -- the IOS/producer
+            // fallthrough, queued or not yet started -- so
+            // no later send goes out on the refused session
+            // once its replacement stands; a fetch that
+            // already resolved keeps the session it took.
+            // Adoption spends no fetch: the replacement was
+            // already asked for, and the fallthrough sends
+            // the same count either way.
+            const adoptReplacement = (landed) => {
+              if (!landed || sameSession(landed, session)) return false;
+              session = landed;
+              sessionPromise = Promise.resolve(landed);
+              return true;
+            };
+            const refreshPromise = sessionProvider.refresh(session);
             const fresh = await raceAbortTimeout(
-              sessionProvider.refresh(session),
+              refreshPromise,
               signal,
               foregroundRefreshWaitMs
             );
-            if (!fresh || sameSession(fresh, session)) break;
-            session = fresh;
-            sessionPromise = Promise.resolve(fresh);
+            if (!fresh) {
+              // The wait was abandoned, or the refresh
+              // landed nowhere in time (adoption reads
+              // that as no replacement): adopt a late
+              // landing when it comes. A late rejection
+              // lands nowhere; the round already fell
+              // through, and its background ask re-asks
+              // the replacement.
+              refreshPromise.then(adoptReplacement, () => {});
+              break;
+            }
+            if (!adoptReplacement(fresh)) break;
             if (cooldown.blocks(roundSeq)) break;
             const refusedBeforeRetry = mainResults;
             mainResults = await settleMainRoutes(
@@ -790,6 +839,7 @@ function createStreamService({
       throw e;
     } finally {
       finalizeRound();
+      signal.removeEventListener('abort', logHiddenOnAbort);
     }
   }
 

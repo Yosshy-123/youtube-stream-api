@@ -95,7 +95,11 @@ function checkVersionBump(baseVersion, headVersion, author, changedFiles) {
   // Every path must sit under .github/ as spelled. A
   // carriage return (a CRLF changed-file list) is not part
   // of any path GitHub reports, so it closes the exemption
-  // instead of riding the prefix.
+  // instead of riding the prefix. The list is the API's
+  // changed-file names -- git tree paths, whose components
+  // are never dot segments -- so the spelled prefix is the
+  // whole judgment and no normalization stands behind it
+  // for a shape that list cannot carry.
   const dependabotExempt =
     author === 'dependabot[bot]' &&
     changedFiles?.length > 0 &&

@@ -22,6 +22,7 @@ const {
   sessionOf,
   recordingService,
   makeService,
+  makeRawService,
   makeCache,
 } = require('../test-helpers/service');
 
@@ -426,6 +427,94 @@ test('a foreground replacement that does not land in time does not hold the roun
   assert.equal(foregroundRefreshes, 1, 'one bounded foreground wait, no second');
   assert.deepEqual(called.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS']);
   await waitFor(() => backgroundRefreshes === 1, 'the background replacement ask');
+});
+
+test('a replacement landing after the foreground wait is adopted by unstarted fallbacks', async () => {
+  // Both main routes refuse on v1 and the foreground
+  // replacement outlasts its wait bound, so the round falls
+  // through without waiting for it. The replacement then
+  // lands while the IOS fetch is still unstarted (its
+  // session not yet resolved, as a limiter-queued fetch
+  // stands): IOS resolves the landed session, not the
+  // refused standing one, and no extra fetch is spent.
+  const lateLandingSession = (gate, counts) => ({
+    get: async () => sessionOf('v1'),
+    refresh: (old, options) => {
+      if (options?.background) {
+        counts.background++;
+        return Promise.resolve(old);
+      }
+      counts.foreground++;
+      return gate.promise;
+    },
+  });
+  const refreshGate = Promise.withResolvers();
+  const iosGate = Promise.withResolvers();
+  const iosStarted = Promise.withResolvers();
+  const counts = { foreground: 0, background: 0 };
+  const seen = [];
+  const svc = makeRawService(async (id, client, resolveSession) => {
+    const name = client.context.clientName;
+    if (name === 'IOS') {
+      iosStarted.resolve();
+      await iosGate.promise;
+    }
+    const sess = await resolveSession();
+    seen.push([name, sess?.visitorId]);
+    return name === 'IOS' && sess?.visitorId === 'v2' ? okData(name) : refused();
+  }, { session: lateLandingSession(refreshGate, counts), foregroundRefreshWaitMs: 20 });
+  const pending = svc.getStreams('ABCDEFGHIJK');
+  await iosStarted.promise;
+  refreshGate.resolve(sessionOf('v2'));
+  await flush();
+  iosGate.resolve();
+  const { payload } = await pending;
+  assert.equal(payload.streams.video[0].itag, 137, 'IOS answered on the landed session');
+  assert.deepEqual(seen.filter(([name]) => name === 'IOS'), [['IOS', 'v2']]);
+  assert.deepEqual(
+    seen.filter(([name]) => name !== 'IOS').map(([, visitorId]) => visitorId),
+    ['v1', 'v1'],
+    'the main routes fetched on the standing session'
+  );
+  assert.equal(counts.foreground, 1, 'one foreground replacement, no second');
+  await waitFor(() => counts.background === 1, 'the background replacement ask');
+
+  // The same landing during a started IOS fetch: IOS itself
+  // keeps the standing session it resolved, and the producer
+  // behind it, still unstarted at the landing, adopts the
+  // landed session instead of sending on the refused one.
+  const refreshGate2 = Promise.withResolvers();
+  const iosGate2 = Promise.withResolvers();
+  const iosStarted2 = Promise.withResolvers();
+  const counts2 = { foreground: 0, background: 0 };
+  const seen2 = [];
+  const { svc: svc2 } = recordingService(async (id, name, sess) => {
+    seen2.push([name, sess?.visitorId]);
+    if (name === 'IOS') {
+      iosStarted2.resolve();
+      await iosGate2.promise;
+      return refused();
+    }
+    return name === 'IOS_PRODUCER' && sess?.visitorId === 'v2'
+      ? okData(name)
+      : refused();
+  }, { session: lateLandingSession(refreshGate2, counts2), foregroundRefreshWaitMs: 20 });
+  const pending2 = svc2.getStreams('ABCDEFGHIJK');
+  await iosStarted2.promise;
+  refreshGate2.resolve(sessionOf('v2'));
+  await flush();
+  iosGate2.resolve();
+  const second = await pending2;
+  assert.equal(second.payload.streams.video[0].itag, 299, 'the producer answered');
+  assert.deepEqual(seen2.filter(([name]) => name === 'IOS'), [['IOS', 'v1']],
+    'the started IOS fetch kept its resolved session');
+  assert.deepEqual(
+    seen2.filter(([name]) => name === 'IOS_PRODUCER'),
+    [['IOS_PRODUCER', 'v2']],
+    'the unstarted producer adopted the landed session'
+  );
+  assert.equal(counts2.foreground, 1, 'one foreground replacement, no second');
+  await waitFor(() => counts2.background === 1, 'the background replacement ask');
 });
 
 test('one session resolution serves the whole round', async () => {
@@ -1353,14 +1442,75 @@ test('an abort round records the internal error hidden beside it', async () => {
     await flush();
     controller.abort();
     await assert.rejects(pending, (e) => e.name === 'AbortError');
-    // The subscriber settles at the abort; the round's own
-    // finalization, which records the hidden error, lands
-    // as the round unwinds behind it.
+    // The subscriber settles at the abort; the hidden error
+    // is recorded at the round's abort behind it, before
+    // the round unwinds.
     await waitFor(() => logged.length === 1, 'the hidden internal error to be recorded');
   } finally {
     console.error = realError;
   }
   assert.deepEqual(logged.map((e) => e.message), ['visionos internal error']);
+});
+
+test('an abort round records its hidden internal error before unwinding', async () => {
+  // The sibling fetch ignores the abort and stays in flight,
+  // so the round cannot unwind: the hidden internal error
+  // must already be recorded at the abort, not only in the
+  // finalization behind the unwinding, which a shutdown
+  // racing the disconnect could cut off. Both orders: the
+  // internal error completing before the abort, and one
+  // completing after it beside the still-held sibling.
+  const realError = console.error;
+  const logged = [];
+  console.error = (e) => logged.push(e);
+  try {
+    const siblingGate = Promise.withResolvers();
+    const svc = makeService(async (id, name) => {
+      if (name === 'VISIONOS') throw new Error('visionos internal error');
+      await siblingGate.promise;
+      return okData(name);
+    });
+    const controller = new AbortController();
+    const pending = svc.getStreams('ABCDEFGHIJK', { signal: controller.signal });
+    const rejection = assert.rejects(pending, (e) => e.name === 'AbortError');
+    await flush();
+    controller.abort();
+    await flush();
+    assert.deepEqual(
+      logged.map((e) => e.message),
+      ['visionos internal error'],
+      'recorded at the abort, sibling still in flight'
+    );
+    siblingGate.resolve();
+    await rejection;
+    assert.equal(logged.length, 1, 'recorded once, not again at finalization');
+
+    const internalGate = Promise.withResolvers();
+    const siblingGate2 = Promise.withResolvers();
+    const svc2 = makeService(async (id, name) => {
+      if (name === 'VISIONOS') {
+        await internalGate.promise;
+        throw new Error('visionos internal error');
+      }
+      await siblingGate2.promise;
+      return okData(name);
+    });
+    const controller2 = new AbortController();
+    const pending2 = svc2.getStreams('ABCDEFGHIJK', { signal: controller2.signal });
+    const rejection2 = assert.rejects(pending2, (e) => e.name === 'AbortError');
+    await flush();
+    controller2.abort();
+    await flush();
+    assert.equal(logged.length, 1, 'nothing recorded before the internal error lands');
+    internalGate.resolve();
+    await flush();
+    assert.equal(logged.length, 2, 'recorded as it completes after the abort');
+    siblingGate2.resolve();
+    await rejection2;
+    assert.equal(logged.length, 2, 'recorded once, not again at finalization');
+  } finally {
+    console.error = realError;
+  }
 });
 
 test('an assembly throw after finalization finalizes the round once', async () => {

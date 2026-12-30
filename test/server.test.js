@@ -38,9 +38,13 @@ const connectRequest = 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:44
 // listen -- is retried on a fresh port, a bounded number of
 // times; every other early exit, and a start that never
 // completes, fails at once with both streams shown.
-async function spawnServer(t, proxyUrl, fdLimit) {
+// firstPort states the first attempt's port instead of
+// probing one, so a test can hold that port itself and
+// watch the retry actually fire; later attempts always
+// probe fresh.
+async function spawnServer(t, proxyUrl, fdLimit, firstPort) {
   for (let attempt = 1; ; attempt++) {
-    const port = await freePort();
+    const port = attempt === 1 && firstPort !== undefined ? firstPort : await freePort();
     // With fdLimit, a shell lowers the child's descriptor
     // limit before exec'ing the server, so a leaked socket
     // per answer exhausts it observably; without, the
@@ -331,6 +335,44 @@ function assertClosingAnswerAlone({ data, timedOut }) {
   );
 }
 
+// Repeat the flooded-raw-answer attempt until one
+// attempt's deferred 400 actually arrives, on distinct ids
+// (the letters) so no attempt replays a cached failure:
+// a reset race can lose any one attempt's answer whole,
+// so delivery is judged over the attempts, while every
+// attempt's own asserts run inside it. The loop is its
+// own function so its retrying is judged directly below
+// with scripted outcomes -- the real flood loses an
+// attempt only by race, so no real run can be made to
+// show the second attempt firing on demand.
+async function attemptFloodUntilDelivered(attempt) {
+  for (const letter of ['E', 'H', 'I']) {
+    if (await attempt(letter)) return true;
+  }
+  return false;
+}
+
+test('the flood attempt repeats until delivered, at most three attempts', async () => {
+  const scripted = (outcomes) => {
+    const letters = [];
+    return {
+      letters,
+      attempt: async (letter) => {
+        letters.push(letter);
+        return outcomes[letters.length - 1];
+      },
+    };
+  };
+  const secondDelivers = scripted([false, true, true]);
+  assert.equal(await attemptFloodUntilDelivered(secondDelivers.attempt), true);
+  assert.deepEqual(secondDelivers.letters, ['E', 'H'],
+    'a lost first attempt is retried, and delivery stops the loop');
+  const noneDelivers = scripted([false, false, false]);
+  assert.equal(await attemptFloodUntilDelivered(noneDelivers.attempt), false);
+  assert.deepEqual(noneDelivers.letters, ['E', 'H', 'I'],
+    'every attempt runs before delivery is given up on');
+});
+
 test('server.js boots and serves the handler', async (t) => {
   // The boot warmup fetches visitor sessions upstream; point it at
   // a stub proxy that refuses CONNECT so the test never touches
@@ -372,6 +414,24 @@ test('server.js exits with status 1 when the port is already in use', async (t) 
   // Warmup runs only after a successful listen: a process that
   // never listened spends no upstream session fetch.
   assert.equal(state.connects, 0, 'no boot warmup CONNECT on listen failure');
+});
+
+test('spawnServer retries on a fresh port when the first port is claimed', async (t) => {
+  // The retry path itself, not only its absence: the first
+  // attempt's port is held here, so that child exits with
+  // the failed-to-listen output and only the retry can
+  // produce a serving server, on a different port. A
+  // spawnServer that stopped retrying fails this test
+  // instead of passing every boot that never collided.
+  const blocker = net.createServer();
+  await new Promise((r) => blocker.listen(0, r));
+  t.after(() => blocker.close());
+  const claimed = blocker.address().port;
+  const { url } = await refusingProxy(t);
+  const { port } = await spawnServer(t, url, undefined, claimed);
+  assert.notEqual(port, claimed, 'the retry landed on a fresh port');
+  const notFound = await request(port, 'GET', '/nope');
+  assert.equal(notFound.status, 404, 'the retried server serves');
 });
 
 test('server.js refuses command-line arguments instead of ignoring them', () => {
@@ -926,9 +986,7 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
   let floodStderr = '';
   const onFloodStderr = (d) => (floodStderr += d);
   child.stderr.on('data', onFloodStderr);
-  let delivered = false;
-  for (const letter of ['E', 'H', 'I']) {
-    if (delivered) break;
+  const delivered = await attemptFloodUntilDelivered(async (letter) => {
     const releaseProxy = holdProxyGate(t, state);
     const both = await stageInFlight(
       t, port, state,
@@ -976,9 +1034,10 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
         Date.parse(rawDate[1]) <= firstMalformedAt + 1_000,
         `flooded raw answers: the first deferred answer is sent, dated at its arrival: ${rawDate[1]}`
       );
-      delivered = true;
+      return true;
     }
-  }
+    return false;
+  });
   await realSleep(100); // any listener warning reaches stderr
   child.stderr.removeListener('data', onFloodStderr);
   assert.ok(

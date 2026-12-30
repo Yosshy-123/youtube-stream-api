@@ -266,10 +266,13 @@ test('every subprocess argv is pinned exactly in the fake scenarios', async () =
   // projection -- git log without --first-parent, ls-remote
   // reading heads, a releases listing projecting the wrong
   // field -- would pass here and fail, or silently
-  // misread, in production. Two scenarios cover every call
-  // shape: one creating (no Latest read-back) and one
+  // misread, in production. Two scenarios cover every
+  // non-creation call shape and the stable generated-notes
+  // creation: one creating (no Latest read-back) and one
   // repairing Latest (creating nothing); both list tags
-  // before that tail.
+  // before that tail. The other creation shapes --
+  // prerelease, explicit-notes backfill, stale -- are
+  // pinned whole in their own tests below.
   // The call sequence both scenarios share, through the
   // releases listing; each scenario's own tail follows it.
   const expectedPrefix = [
@@ -350,14 +353,17 @@ test('a backfilled older release is not latest and carries explicit notes, not g
     releases: { 'v1.1.0': 'exists' },
   });
   await createReleases({ run, ...quiet });
-  const [create] = creates(calls);
-  assert.ok(create.includes('--latest=false'), create.join(' '));
   // No strictly-lower previous tag exists, so generated notes
   // would start from GitHub's own choice (a later tag); the
-  // release carries explicit notes instead.
-  assert.ok(!create.includes('--generate-notes'), create.join(' '));
-  assert.ok(!create.includes('--notes-start-tag'), create.join(' '));
-  assert.equal(create[create.indexOf('--notes') + 1], 'Release v1.0.0.');
+  // release carries explicit notes instead. The whole argv
+  // is pinned, as in the argv test above: an extra flag on
+  // this shape (a --draft beside --latest=false, say) is a
+  // different creation, not a detail includes checks absorb.
+  assert.deepEqual(creates(calls), [[
+    'gh', 'release', 'create', 'v1.0.0',
+    '--target', shaOf(1), '--title', 'v1.0.0', '--latest=false',
+    '--notes', 'Release v1.0.0.',
+  ]]);
 });
 
 test('the first release in a history carries explicit notes; later ones generate from the previous tag', async () => {
@@ -365,23 +371,52 @@ test('the first release in a history carries explicit notes; later ones generate
     history: [['c1', '1.0.0'], ['c2', '1.1.0'], ['c3', '0.9.0']],
   });
   await createReleases({ run, ...quiet });
-  const [first, second, backfill] = creates(calls);
-  assert.equal(first[first.indexOf('--notes') + 1], 'Release v1.0.0.');
-  assert.ok(!first.includes('--generate-notes'), first.join(' '));
-  assert.ok(second.includes('--generate-notes'), second.join(' '));
-  assert.equal(second[second.indexOf('--notes-start-tag') + 1], 'v1.0.0');
-  // A version below its predecessor in the history has no sane
-  // generated range either.
-  assert.equal(backfill[backfill.indexOf('--notes') + 1], 'Release v0.9.0.');
-  assert.ok(!backfill.includes('--generate-notes'), backfill.join(' '));
+  // Each creation shape whole: the first and the version
+  // below its predecessor in the history (no sane generated
+  // range either) carry explicit notes and no Latest; the
+  // rising one generates from the previous tag and takes
+  // Latest as the highest stable version.
+  assert.deepEqual(creates(calls), [
+    [
+      'gh', 'release', 'create', 'v1.0.0',
+      '--target', shaOf(1), '--title', 'v1.0.0', '--latest=false',
+      '--notes', 'Release v1.0.0.',
+    ],
+    [
+      'gh', 'release', 'create', 'v1.1.0',
+      '--target', shaOf(2), '--title', 'v1.1.0', '--latest',
+      '--generate-notes', '--notes-start-tag', 'v1.0.0',
+    ],
+    [
+      'gh', 'release', 'create', 'v0.9.0',
+      '--target', shaOf(3), '--title', 'v0.9.0', '--latest=false',
+      '--notes', 'Release v0.9.0.',
+    ],
+  ]);
 });
 
 test('prerelease versions are created as prereleases, never latest', async () => {
-  const { run, calls } = fakeRun({ history: [['c1', '1.3.0-beta.1']] });
-  await createReleases({ run, ...quiet });
-  const [create] = creates(calls);
-  assert.ok(create.includes('--prerelease'));
-  assert.ok(create.includes('--latest=false'));
+  // Both notes shapes whole: a lone prerelease carries
+  // explicit notes, one after a lower stable version
+  // generates from that tag; neither takes Latest, and
+  // --prerelease is the only flag past the stable shape.
+  const lone = fakeRun({ history: [['c1', '1.3.0-beta.1']] });
+  await createReleases({ run: lone.run, ...quiet });
+  assert.deepEqual(creates(lone.calls), [[
+    'gh', 'release', 'create', 'v1.3.0-beta.1',
+    '--target', shaOf(1), '--title', 'v1.3.0-beta.1', '--latest=false',
+    '--notes', 'Release v1.3.0-beta.1.', '--prerelease',
+  ]]);
+  const rising = fakeRun({
+    history: [['c1', '1.0.0'], ['c2', '1.1.0-beta.1']],
+    releases: { 'v1.0.0': 'exists' },
+  });
+  await createReleases({ run: rising.run, ...quiet });
+  assert.deepEqual(creates(rising.calls), [[
+    'gh', 'release', 'create', 'v1.1.0-beta.1',
+    '--target', shaOf(2), '--title', 'v1.1.0-beta.1', '--latest=false',
+    '--generate-notes', '--notes-start-tag', 'v1.0.0', '--prerelease',
+  ]]);
 });
 
 test('a draft release or a stray tag stops the scan', async () => {
@@ -574,9 +609,14 @@ test('the highest stable version takes Latest even under a higher prerelease', a
     releases: { 'v1.2.0-beta.1': 'exists' },
   });
   await createReleases({ run, ...quiet });
-  const [create] = creates(calls);
-  assert.ok(create.includes('--latest'), create.join(' '));
-  assert.ok(!create.includes('--latest=false'), create.join(' '));
+  // The Latest-plus-explicit-notes shape whole: no lower
+  // predecessor, so no generated range, yet Latest is this
+  // stable version's, not the higher prerelease's.
+  assert.deepEqual(creates(calls), [[
+    'gh', 'release', 'create', 'v1.1.0',
+    '--target', shaOf(1), '--title', 'v1.1.0', '--latest',
+    '--notes', 'Release v1.1.0.',
+  ]]);
 });
 
 test('an existing highest-stable release without the Latest label gets it repaired', async () => {
@@ -999,11 +1039,21 @@ test('a stale run creates missing releases but never touches Latest', async () =
     latestTag: 'v9.9.9',
   });
   await createReleases({ run, ...quiet, warn: (m) => warnings.push(m) });
-  assert.equal(creates(calls).length, 2);
-  for (const create of creates(calls)) {
-    assert.ok(create.includes('--latest=false'), create.join(' '));
-    assert.ok(!create.includes('--latest'), create.join(' '));
-  }
+  // Both stale shapes whole: --latest=false on the explicit-
+  // notes creation and on the generated-notes one alike,
+  // where the fresh run above puts --latest on the second.
+  assert.deepEqual(creates(calls), [
+    [
+      'gh', 'release', 'create', 'v1.0.0',
+      '--target', shaOf(1), '--title', 'v1.0.0', '--latest=false',
+      '--notes', 'Release v1.0.0.',
+    ],
+    [
+      'gh', 'release', 'create', 'v1.1.0',
+      '--target', shaOf(2), '--title', 'v1.1.0', '--latest=false',
+      '--generate-notes', '--notes-start-tag', 'v1.0.0',
+    ],
+  ]);
   assert.ok(
     !calls.some((c) => c.some((a) => a.includes('/releases/latest'))),
     JSON.stringify(calls)
@@ -1304,6 +1354,29 @@ test('the default runner starts from an allowlisted environment', async () => {
           : process.env[key];
     assert.equal(childEnvSeen[key], expected, `${key} value`);
   }
+  // The child above can only show a copied name the ambient
+  // environment happened to carry: a builder reaching for
+  // one specific name past the list, absent here, leaves
+  // that key set exact. So the builder is also judged by
+  // the names it reads: behind a recording proxy over
+  // process.env, one synchronous childEnv call must read
+  // exactly the allowlist, whatever else it might reach
+  // for. Overrides are stated values, not reads.
+  const readNames = new Set();
+  const realEnv = process.env;
+  process.env = new Proxy(realEnv, {
+    get: (target, key) => {
+      if (typeof key === 'string') readNames.add(key);
+      return target[key];
+    },
+  });
+  try {
+    childEnv({ CREATE_RELEASES_TEST_SET: 'set' });
+  } finally {
+    process.env = realEnv;
+  }
+  assert.deepEqual([...readNames].sort(), [...CHILD_ENV_KEYS].sort(),
+    'childEnv reads exactly the allowlisted names');
 });
 
 test('the default runner deletes an undefined environment override', async () => {
