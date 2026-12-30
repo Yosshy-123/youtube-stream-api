@@ -337,7 +337,7 @@ test('complementary main routes fill both groups: no complement fetch', async ()
   }
 });
 
-test('HTTP 429 is not retried and stops the fallbacks; a 403 beside it still retries', async () => {
+test('HTTP 429 is not retried and stops the fallback sends; a 403 beside it still retries', async () => {
   const httpStatus = (code) => {
     return httpError(502, `upstream HTTP ${code}`, { upstreamStatusCode: code });
   };
@@ -362,7 +362,7 @@ test('HTTP 429 is not retried and stops the fallbacks; a 403 beside it still ret
   // decides, not how it was observed.
   calls.length = 0;
   await rejectsCodeMessage(() => svc.getStreams('ABCDEFGHIJK'), 502, 'upstream HTTP 429');
-  assert.deepEqual(calls, [], 'a replayed 429 stops the fallbacks too');
+  assert.deepEqual(calls, [], 'a replayed 429 stops the fallback sends too');
 
   // VISIONOS 403 (retryable) beside ANDROID_VR 429: only the
   // 403 main route is retried, on the replaced session.
@@ -400,7 +400,7 @@ test('HTTP 429 is not retried and stops the fallbacks; a 403 beside it still ret
   assert.deepEqual(calls4.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS']);
 });
 
-test('a producer restriction or 429 standing from an earlier round stops the IOS fallback', async () => {
+test('a producer restriction or 429 standing from an earlier round stops the IOS send', async () => {
   // The producer runs last, so its standing failure entry
   // can outlast the adaptive plain failures recorded
   // before it: a restriction on its long window, a 429
@@ -475,6 +475,213 @@ test('a producer restriction or 429 standing from an earlier round stops the IOS
     assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
       'the standing producer 429 stops the IOS send; the producer replays');
     assert.equal(third.payload.streams.audio.length, 0);
+  });
+});
+
+test('a known IOS/producer answer is read where the send gate stops the send', async () => {
+  // The send gates (restriction, standing 429, local-resource
+  // failure) stop sending, not reading: a candidate route's
+  // fetch-result cache hit or failure replay is read exactly
+  // as a main route's known answer beside the same outcomes
+  // is. On a frozen clock, each offset round is set outright
+  // past the plain failure window, so only the known answer
+  // and the fresh gate outcome stand.
+  const plain = () => ({ playabilityStatus: { status: 'SOMETHING_ELSE', reason: 'plain failure' } });
+  const region = () => ({
+    playabilityStatus: { status: 'UNPLAYABLE', reason: 'not available in your country' },
+  });
+
+  // Producer whole success cached, then VISIONOS 429 (or a
+  // local-resource failure) beside a plain ANDROID_VR
+  // failure: no IOS/producer send, and the cached producer
+  // set answers instead of the 502 the gate outcome alone
+  // would surface. The body is bounded by the fresh
+  // failures' plain window, as beside an attempted producer
+  // hit. A repeat inside those windows replays both main
+  // failures beside the same hit: every answer from cache.
+  for (const [label, visionosAnswer] of [
+    ['429', () => { throw httpError(502, 'upstream HTTP 429', { upstreamStatusCode: 429 }); }],
+    ['local-resource', () => {
+      throw httpError(502, 'upstream response too large', { localResourceFailure: true });
+    }],
+  ]) {
+    await withFixedNow(1_000_000, async (setNow) => {
+      let phase = 1;
+      const { svc, called } = recordingService(
+        async (id, name) => {
+          if (phase === 1) return name === 'IOS_PRODUCER' ? okData(name) : plain();
+          return name === 'VISIONOS' ? visionosAnswer() : plain();
+        },
+        {
+          failureCacheMs: 1_000,
+          longFailureCacheMs: 10_000,
+          session: throttledBackgroundSession(),
+        }
+      );
+      await svc.getStreams('ABCDEFGHIJK');
+      setNow(1_002_000);
+      phase = 2;
+      called.length = 0;
+      const second = await svc.getStreams('ABCDEFGHIJK');
+      assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [299], label);
+      assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'], `${label}: no fallback send`);
+      assert.equal(second.cached, false, `${label}: fresh main failures are a MISS`);
+      assert.equal(second.bodyCacheUntilAt, 1_003_000, `${label}: plain-window body bound`);
+      if (label === '429') {
+        called.length = 0;
+        const third = await svc.getStreams('ABCDEFGHIJK');
+        assert.deepEqual(third.payload.streams.video.map((v) => v.itag), [299], label);
+        assert.deepEqual(called, [], 'repeat: no send at all');
+        assert.equal(third.cached, true, 'repeat: every answer from cache is a HIT');
+        assert.equal(third.bodyCacheUntilAt, 1_003_000, 'repeat: same body bound');
+      }
+    });
+  }
+
+  // IOS whole success cached, then a VISIONOS age
+  // restriction beside the cached ANDROID_VR set: the IOS
+  // set joins the merge (a complete set) instead of the
+  // ANDROID_VR-only partial, with no IOS send. The body is
+  // bounded by the restriction's long window.
+  await withFixedNow(1_000_000, async (setNow) => {
+    let phase = 1;
+    const { svc, called } = recordingService(
+      async (id, name) => {
+        if (phase === 1) return name === 'VISIONOS' ? plain() : okData(name);
+        return name === 'VISIONOS' ? ageRestricted() : okData(name);
+      },
+      { failureCacheMs: 1_000, longFailureCacheMs: 10_000 }
+    );
+    await svc.getStreams('ABCDEFGHIJK');
+    setNow(1_002_000);
+    phase = 2;
+    called.length = 0;
+    const second = await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [137, 248]);
+    assert.deepEqual(called, ['VISIONOS'], 'no IOS send beside the restriction');
+    assert.equal(second.bodyCacheUntilAt, 1_012_000, 'restriction long-window body bound');
+  });
+
+  // A known failure replay surfaces by the usual priority
+  // where the send stops: a producer region restriction
+  // standing on its long window beside a fresh VISIONOS 429
+  // and a plain ANDROID_VR failure answers the region 404,
+  // not the 429's 502, with no IOS/producer send.
+  await withFixedNow(1_000_000, async (setNow) => {
+    let phase = 1;
+    const { svc, called } = recordingService(
+      async (id, name) => {
+        if (phase === 1) return name === 'IOS_PRODUCER' ? region() : plain();
+        if (name === 'VISIONOS') {
+          throw httpError(502, 'upstream HTTP 429', { upstreamStatusCode: 429 });
+        }
+        return plain();
+      },
+      {
+        failureCacheMs: 1_000,
+        longFailureCacheMs: 10_000,
+        session: throttledBackgroundSession(),
+      }
+    );
+    await rejectsCodeMessage(
+      () => svc.getStreams('ABCDEFGHIJK'), 404, 'not available in your country');
+    setNow(1_002_000);
+    phase = 2;
+    called.length = 0;
+    await rejectsCodeMessage(
+      () => svc.getStreams('ABCDEFGHIJK'), 404, 'not available in your country');
+    assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'], 'no fallback send');
+  });
+
+  // Confirmed gone stops the producer send, not the known
+  // read: a standing producer region restriction surfaces
+  // as itself beside both main routes and IOS 404, where
+  // the same restriction standing on IOS already did; and a
+  // cached producer success still serves beside the gone
+  // round, as a main route's cached success would.
+  for (const [label, producerAnswer] of [
+    ['region', () => region()],
+    ['success', (name) => okData(name)],
+  ]) {
+    await withFixedNow(1_000_000, async (setNow) => {
+      let phase = 1;
+      const { svc, called } = recordingService(
+        async (id, name) => {
+          if (phase === 1) {
+            return name === 'IOS_PRODUCER' ? producerAnswer(name) : plain();
+          }
+          return gone();
+        },
+        {
+          failureCacheMs: 1_000,
+          longFailureCacheMs: 10_000,
+          session: throttledBackgroundSession(),
+        }
+      );
+      if (label === 'region') {
+        await rejectsCodeMessage(
+          () => svc.getStreams('ABCDEFGHIJK'), 404, 'not available in your country');
+      } else {
+        await svc.getStreams('ABCDEFGHIJK');
+      }
+      setNow(1_002_000);
+      phase = 2;
+      called.length = 0;
+      if (label === 'region') {
+        await rejectsCodeMessage(
+          () => svc.getStreams('ABCDEFGHIJK'), 404, 'not available in your country');
+      } else {
+        const second = await svc.getStreams('ABCDEFGHIJK');
+        assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [299], label);
+      }
+      assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR', 'IOS'],
+        `${label}: the both-404 IOS send rides, the producer does not send`);
+    });
+  }
+});
+
+test('an IOS restriction standing from an earlier round stops the retry', async () => {
+  // IOS has not run when the retry is judged, so its standing
+  // restriction is read by peek exactly as the producer's
+  // is: both main routes refusing fresh in the offset round
+  // spend no session replacement and no retry send, and the
+  // IOS attempt after the loop replays the restriction,
+  // which surfaces. On a frozen clock; the success cache is
+  // short, so no cached set stands beside the restriction.
+  await withFixedNow(1_000_000, async (setNow) => {
+    let phase = 1;
+    const { refreshes, session } = countedSession(
+      (tally, old, options) => (options?.background ? null : `v${tally.foreground + 1}`)
+    );
+    const { svc, called } = recordingService(
+      async (id, name) => {
+        if (phase === 1) {
+          if (name === 'IOS') return ageRestricted();
+          if (name === 'VISIONOS') {
+            return { playabilityStatus: { status: 'SOMETHING_ELSE', reason: 'plain failure' } };
+          }
+          return videoOnlyData(name);
+        }
+        return refused();
+      },
+      {
+        failureCacheMs: 1_000,
+        longFailureCacheMs: 60_000,
+        cache: makeCache(300),
+        session,
+      }
+    );
+    const first = await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [248]);
+    setNow(1_002_000);
+    phase = 2;
+    called.length = 0;
+    const foregroundBefore = refreshes.foreground;
+    await rejectsCodeMessage(() => svc.getStreams('ABCDEFGHIJK'), 403, 'age');
+    assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
+      'main routes once each: no retry send under the standing IOS restriction');
+    assert.equal(refreshes.foreground - foregroundBefore, 0,
+      'no foreground session replacement');
   });
 });
 

@@ -219,11 +219,8 @@ function trackInFlight(socket, emitter, event = 'close') {
 // this covers one already in the parser when the answer
 // was queued. Counting such a follower would also block
 // the deferred answer, which is sent when the count falls
-// to its own one (trackInFlight). The aborted request
-// error the discard raises is swallowed, as for a declared
-// body on the handler path.
+// to its own one (trackInFlight).
 function discardBehindClosing(req, res) {
-  req.on('error', () => {});
   if (socketState(req.socket).deferredRawAnswer === null) res.end();
 }
 function handleRequest(req, res) {

@@ -49,7 +49,8 @@ for making a change.
    request description, and a maintainer will apply it.
 
 When a documented number or rule changes, update the source-of-truth
-document for its topic in the [documentation index](docs/README.md).
+document for its topic in the [documentation index](docs/README.md),
+and update any summary of it in other documents in the same change.
 The response example appears in both
 the README and the API reference, in both languages, so update all four
 copies together when its shape changes; benchmark numbers live only in

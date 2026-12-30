@@ -389,12 +389,27 @@ const trackLiveTimers = () => {
 };
 
 // A stubbed HTTP response: a null body is held open until
-// the test pushes or ends it.
+// the test pushes or ends it. Its destroy(error) models an
+// IncomingMessage's, not a plain Readable's: the error
+// reaches an 'error' listener where one stands, and no
+// listener is needed to keep the process alive where none
+// does.
 const stubHttpRes = (statusCode, body, headers = {}) => {
   const res = body === null ? new Readable({ read() {} })
     : Readable.from([Buffer.isBuffer(body) ? body : Buffer.from(body)]);
   res.statusCode = statusCode;
   res.headers = headers;
+  const destroy = res.destroy.bind(res);
+  res.destroy = (error) => {
+    if (res.destroyed) return res;
+    destroy();
+    if (error) {
+      process.nextTick(() => {
+        if (res.listenerCount('error')) res.emit('error', error);
+      });
+    }
+    return res;
+  };
   return res;
 };
 

@@ -46,8 +46,6 @@ const tooLargeError = () =>
   Object.assign(new Error('body too large'), { code: 'DECODE_TOO_LARGE' });
 
 function decodeCapped(res, header, maxBytes, onChunk) {
-  // Swallow the destroy error after a synchronous throw below.
-  res.on('error', () => {});
   // Node gives a string or undefined here (repeats are joined).
   const encoding = header?.toLowerCase();
   if (encoding && encoding !== 'identity' && encoding !== 'gzip') {

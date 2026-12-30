@@ -694,15 +694,13 @@ test('the drain total accumulates across chunks', () => {
   assert.equal(destroys, 1, 'the accumulated total crosses the cap');
   // Finished, the drain's own listeners are gone: further
   // data destroys nothing again, and a further end runs no
-  // second finish. The one error listener left is the
-  // swallow registered when the drain started, not one
-  // finish adds.
+  // second finish.
   assert.equal(res.listenerCount('data'), 0, 'no data listener stands after the finish');
   assert.equal(res.listenerCount('end'), 0, 'no end listener stands after the finish');
+  assert.equal(res.listenerCount('error'), 0, 'no error listener stands after the finish');
   res.emit('data', Buffer.alloc(40 * 1_024, 0x61));
   res.emit('end');
   assert.equal(destroys, 1, 'data after the finish destroys nothing again');
-  assert.equal(res.listenerCount('error'), 1, 'only the swallow handler stands');
 });
 
 test('the drain grace is 100ms: a trickling body is destroyed at it, not before', (t) => {
@@ -746,7 +744,7 @@ test('the drain grace timer is unref\'d', () => {
   }
 });
 
-test('a non-200 body erroring mid-drain destroys the request; a late error after a clean drain is swallowed', async () => {
+test('a non-200 body erroring mid-drain destroys the request; a clean drain leaves the socket reusable', async () => {
   // Mid-drain error: the socket cannot return to the pool, so
   // the drain destroys the request at once instead of waiting
   // out its grace period on a dead body.
@@ -762,15 +760,8 @@ test('a non-200 body erroring mid-drain destroys the request; a late error after
   assert.equal(errorDestroys.count(), 0, 'still draining before the error');
   errorRes.emit('error', new Error('socket reset'));
   assert.equal(errorDestroys.count(), 1, 'a mid-drain error destroys the request');
-  // The destruction itself can surface as a further response
-  // error; that one is swallowed, and destroys nothing again.
-  assert.doesNotThrow(() => errorRes.emit('error', new Error('socket reset again')));
-  assert.equal(errorDestroys.count(), 1);
 
-  // Clean drain, then a late reset: the drain already finished
-  // and removed its error listener, so a swallow handler must
-  // stand in its place -- unlistened, the error would crash
-  // the process -- and the reusable socket stays undestroyed.
+  // Clean drain: the reusable socket stays undestroyed.
   const cleanDestroys = destroyCounter();
   let cleanRes;
   const clean = makeClient((options, cb, req) => {
@@ -783,11 +774,6 @@ test('a non-200 body erroring mid-drain destroys the request; a late error after
   // the small body has long drained clean by then.
   await realSleep(130);
   assert.equal(cleanDestroys.count(), 0, 'fully drained error body leaves the socket reusable');
-  assert.doesNotThrow(
-    () => cleanRes.emit('error', new Error('late reset')),
-    'a late error after a clean drain is swallowed, not unlistened'
-  );
-  assert.equal(cleanDestroys.count(), 0, 'the late error destroys nothing');
 });
 
 test('disconnect aborts the proxy CONNECT signal handed to the agent', async () => {

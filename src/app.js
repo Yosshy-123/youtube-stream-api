@@ -344,15 +344,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
     // way, by size rather than by a separate rule.
     const gzipAccepted = acceptsGzip(headers['accept-encoding']);
     const sendOptions = { gzipAccepted, closeConnection };
-    if (closeConnection) {
-      res.shouldKeepAlive = false;
-      // The declared body is never read, so a client that
-      // vanishes with it partly sent raises an aborted
-      // request error here; unlistened, it would end the
-      // process. The disconnect itself is judged on the
-      // response close below.
-      req.on('error', () => {});
-    }
+    if (closeConnection) res.shouldKeepAlive = false;
     if (activeHandlers >= MAX_CONCURRENT_HANDLERS) {
       // Judged synchronously, before any wait, so server.js
       // marks the connection closing before a pipelined

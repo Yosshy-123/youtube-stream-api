@@ -259,7 +259,14 @@ countedTest('checkFiles compiles in order and reports the first failure', (t) =>
     ['import.js', "import x from './x.js';\n"],
     ['export.js', 'export const x = 1;\n'],
     ['await.js', 'await 1;\n'],
+    // Each wrapper name, not require alone: dropping any
+    // one parameter from the compile would let its
+    // redeclaration parse here while failing at load.
     ['redeclare.js', 'const require = 1;\n'],
+    ['redeclare-exports.js', 'const exports = 1;\n'],
+    ['redeclare-module.js', 'const module = 1;\n'],
+    ['redeclare-filename.js', 'const __filename = 1;\n'],
+    ['redeclare-dirname.js', 'const __dirname = 1;\n'],
   ]) {
     assert.throws(
       () => checkFiles([write(dir, rel, source)]),

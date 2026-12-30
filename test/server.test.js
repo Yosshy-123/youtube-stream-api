@@ -1481,30 +1481,50 @@ test('a pipelined CONNECT arriving during shutdown grace waits, then exits clean
 });
 
 test('a client disconnecting with a declared body partly sent does not crash the server', async (t) => {
-  // The handler never reads a declared body, so a client
-  // that vanishes with it partly sent surfaces an aborted
-  // request error on the handler path: swallowed there
-  // (app.js), or the process dies on the unhandled error
-  // while its handler still waits upstream. The request
-  // is genuinely in flight -- its CONNECT has started --
-  // when the socket is destroyed.
+  // The handler never reads a declared body. A client that
+  // vanishes with it partly sent, while its handler still
+  // waits upstream, must not crash the process, and neither
+  // must the same vanish on a follower discarded behind a
+  // closing response (discardBehindClosing): no request
+  // error listener stands on either path, so this pins the
+  // disconnect disposition itself on every Node version the
+  // suite runs. Each request is genuinely in flight -- its
+  // CONNECT has started -- when the socket is destroyed.
   const { child, port, state } = await spawnStallingServer(t);
   state.delayMs = 1_000;
-  const { socket, done } = await stageInFlight(
+  const first = await stageInFlight(
     t, port, state,
     'GET /api/stream?id=AAAAAAAAAAA HTTP/1.1\r\nHost: x\r\n' +
       'Content-Length: 5\r\n\r\nab',
     'the declared-body request CONNECT to start'
   );
-  if (socket.resetAndDestroy) socket.resetAndDestroy();
-  else socket.destroy();
-  assert.equal((await done).timedOut, false, 'the vanished client socket closed');
-  // The aborted error lands with the disconnect; a fixed
-  // window lets it reach the handler before judging.
+  if (first.socket.resetAndDestroy) first.socket.resetAndDestroy();
+  else first.socket.destroy();
+  assert.equal((await first.done).timedOut, false, 'the vanished client socket closed');
+  // A fixed window lets the disconnect land before judging.
   await realSleep(300);
   assert.equal(child.exitCode, null, 'server did not crash on the aborted request');
+
+  const second = await stageInFlight(
+    t, port, state,
+    'GET /api/stream?id=BBBBBBBBBBB HTTP/1.1\r\nHost: x\r\n' +
+      'Content-Length: 3\r\n\r\nabc',
+    'the closing handler CONNECT to start'
+  );
+  second.socket.write(
+    'GET /api/stream?id=CCCCCCCCCCC HTTP/1.1\r\nHost: x\r\n' +
+      'Content-Length: 5\r\n\r\nab'
+  );
+  // No wire signal marks the follower's discard; a fixed
+  // window lets it arrive and be discarded before the reset.
+  await realSleep(300);
+  if (second.socket.resetAndDestroy) second.socket.resetAndDestroy();
+  else second.socket.destroy();
+  assert.equal((await second.done).timedOut, false, 'the follower socket closed');
+  await realSleep(300);
+  assert.equal(child.exitCode, null, 'server did not crash on the discarded follower');
   const after = await request(port, 'GET', '/nope');
-  assert.equal(after.status, 404, 'server keeps serving after the disconnect');
+  assert.equal(after.status, 404, 'server keeps serving after the disconnects');
   await stopChild(child, 'shutdown after a declared-body disconnect is clean');
 });
 

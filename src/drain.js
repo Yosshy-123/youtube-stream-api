@@ -28,9 +28,6 @@ function drainErrorBody(res, req) {
   timer.unref();
   res.on('data', onData);
   res.on('end', finish);
-  // Swallow a late 'error' after finish (destroying the
-  // request or a reset after a clean drain would crash).
-  res.on('error', () => {});
   res.on('error', destroy);
 }
 

@@ -274,12 +274,11 @@ test('finding the token aborts the decode, destroying its decoder', async (t) =>
   res.destroy();
 });
 
-test('an unsupported Content-Encoding fails the fetch and swallows a late response error', async (t) => {
+test('an unsupported Content-Encoding fails the fetch', async (t) => {
   // decodeCapped refuses the coding synchronously, before any
-  // byte is consumed: the fetch fails at once, the request is
-  // destroyed rather than left streaming a body nobody reads,
-  // and that destruction surfacing as a response 'error' after
-  // the fetch settled must not crash the process.
+  // byte is consumed: the fetch fails at once and the request
+  // is destroyed rather than left streaming a body nobody
+  // reads.
   let reqDestroys = 0;
   let res;
   t.mock.method(https, 'request', (options, cb) => {
@@ -293,10 +292,6 @@ test('an unsupported Content-Encoding fails the fetch and swallows a late respon
   });
   assert.equal(await boundFetchSession(new https.Agent()), null);
   assert.equal(reqDestroys, 1, 'the unsupported-encoding request is destroyed');
-  assert.doesNotThrow(
-    () => res.emit('error', new Error('socket reset')),
-    'a late response error is swallowed, not unlistened'
-  );
 });
 
 test('the socket inactivity timeout is 10s and destroys the request', async (t) => {

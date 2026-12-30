@@ -12,22 +12,37 @@
 //   IOS_PRODUCER if a whole group is still missing —
 //   whether IOS ran as the replacement or as the complement
 //   does not decide the producer.
-// - A restriction is the video's: no fallback, retry, producer
-//   or cooldown tally, and the restricted answer itself earns
-//   no background replacement — except the both-main-routes-404
-//   IOS attempt, which a region restriction (404) rides. A
-//   producer restriction standing from an earlier round is
-//   the same restriction: its long window outlasts an
-//   adaptive plain failure, and in the offset round it stops
-//   the IOS fallback and the retry alike, an age restriction
-//   stopping the both-404 IOS attempt too while a region
-//   restriction still rides it. The producer attempt itself
-//   is no send while its entry stands -- attempted, it
-//   replays the entry -- so it is not stopped by its own
-//   standing entry. A fresh refusal beside a restriction still earns
-//   background replacement, on success, total failure and
-//   abort alike. Unknown status is a plain 502 failure,
-//   never gone and never a refusal.
+// - A restriction is the video's: no additional send
+//   (fallback, retry or producer) and no cooldown tally,
+//   and the restricted answer itself earns no background
+//   replacement — except the both-main-routes-404 IOS send,
+//   which a region restriction (404) rides. Every send gate
+//   below gates sending only: where a route is the
+//   fallback/complement candidate, its known answer — a
+//   fetch-result cache hit or a failure replay — is still
+//   read, so a cached IOS/producer success beside a
+//   restriction, a standing 429 or a local-resource failure
+//   still joins the payload, and a standing failure replay
+//   still surfaces by the usual priority, exactly as a main
+//   route's known answer does beside the same outcomes. A
+//   restriction standing from an earlier round on IOS or
+//   the producer is the same restriction: its long window
+//   outlasts an adaptive plain failure, and in the offset
+//   round it stops the other routes' sends and the retry
+//   alike, a producer age restriction stopping the both-404
+//   IOS send too while a producer region restriction still
+//   rides it. That route's own attempt is no send while its
+//   entry stands — it replays the entry, or serves a
+//   success cache standing beside it — so it is not stopped
+//   by its own standing entry; the entry beside a success
+//   cache can only postdate that success's fetch (route.js's
+//   insert/delete guards), so it is the later evidence and
+//   still stops the other routes' sends, while the route's
+//   own known answer served is the success cache. A fresh
+//   refusal beside a restriction still earns background
+//   replacement, on success, total failure and abort alike.
+//   Unknown status is a plain 502 failure, never gone and
+//   never a refusal.
 // - Retry only with both main routes failed, on fresh
 //   refusal other than HTTP 429 (rate limiting: no
 //   short-interval retry; the failure cache and cooldown
@@ -38,25 +53,30 @@
 //   round, and a producer 429 standing from an earlier
 //   round stops the IOS sends the same way (its own
 //   attempt, when made, replays the entry and sends
-//   nothing):
+//   nothing; a known IOS/producer answer is still read
+//   either way, above):
 //   rate limiting is answered with fewer sends, not
 //   different-client ones on the same session. The sibling
 //   retry above is not immediate (backoff, then a replaced
 //   session) and still runs; background replacement still
 //   runs, throttled per slot, so a session-flagged 429 is
 //   not a dead end. No adaptive 429 stands beside the
-//   both-main-routes-404 IOS attempt; a producer 429
-//   standing stops that attempt too.
-// - IOS_PRODUCER only when no adaptive source
-//   answered, or the merged adaptive set is still
+//   both-main-routes-404 IOS send; a producer 429 standing
+//   stops that send too.
+// - IOS_PRODUCER is the candidate only when no adaptive
+//   source answered, or the merged adaptive set is still
 //   missing a whole group after the IOS complement
-//   judgment, and the video is neither confirmed gone
-//   nor restricted. A local-resource failure stops
-//   every additional foreground fetch (retry, IOS
-//   replacement/complement and the producer alike);
-//   background replacement for a fresh refusal beside
-//   it still runs: spending more local resource in
-//   the foreground is the failure itself.
+//   judgment; it is sent only when the video is neither
+//   confirmed gone nor restricted, and a known producer
+//   answer is read even then — a standing region
+//   restriction surfaces as itself beside a confirmed-gone
+//   round, not as the gone message, and a cached producer
+//   success still serves. A local-resource failure stops
+//   every additional foreground send (retry, IOS
+//   replacement/complement and the producer alike), known
+//   answers still read; background replacement for a fresh
+//   refusal beside it still runs: spending more local
+//   resource in the foreground is the failure itself.
 //   Producer outcomes are not cooldown evidence either way:
 //   neither its success nor its refusal tallies.
 // - Empty, wrong-video, expired or invalid-lifetime answers
@@ -393,7 +413,12 @@ function createStreamService({
     signal.addEventListener('abort', logHiddenOnAbort, { once: true });
     // bypassFailureCache is set only by the retry, which would
     // otherwise re-read its own first attempt's entry.
-    const attempt = async (clientKey, bypassFailureCache = false) => {
+    // knownOnly is set where a send gate stops the send: the
+    // route's known answer is still read (header), and where
+    // none stands the attempt resolves to null and records
+    // nothing — no outcome, no allCached change, no failure
+    // insert — exactly as a route that never ran.
+    const attempt = async (clientKey, bypassFailureCache = false, knownOnly = false) => {
       // Fallbacks (the non-main routes) and retries queue
       // ahead of new main routes. The route fetch resolves to
       // an outcome for every failure caught at its fetch
@@ -419,6 +444,7 @@ function createStreamService({
           signal,
           bypassFailureCache,
           priorityLane: !MAIN_CLIENTS.includes(clientKey) || bypassFailureCache,
+          knownOnly,
         });
       } catch (e) {
         if (isAbortError(e)) throw e;
@@ -431,6 +457,7 @@ function createStreamService({
           fromFailureCache: false,
         };
       }
+      if (outcome === null) return null;
       // A no-status failure (record null: an abort, a
       // session-provider failure, a session-resolution
       // timeout or a route-level internal error) is not a
@@ -580,85 +607,106 @@ function createStreamService({
       );
       signal.throwIfAborted();
 
-      // Every adaptive route that has run: IOS is null at the
-      // call sites before it runs, so including it changes no
-      // judgment there and covers the complement judgment
-      // below once it has run. A restriction or a
-      // local-resource failure stops any additional fetch
-      // (replacement, retry, complement).
-      const moreFetchingAllowed = () =>
+      // The send gates (header): each decides only whether
+      // the candidate route may send; a known answer is read
+      // either way (attemptFallback below). Every adaptive
+      // route that has run: IOS is null at the call sites
+      // before it runs, so including it changes no judgment
+      // there and covers the complement judgment below once
+      // it has run. A restriction or a local-resource failure
+      // stops any additional send (replacement, retry,
+      // complement).
+      const moreSendingAllowed = () =>
         !ADAPTIVE_CLIENTS.some((clientKey) => {
           const r = byClientKey[clientKey];
           return isRestricted(r) ||
             (r !== null && !r.ok && r.record?.localResourceFailure);
         });
-      // The producer has not run at any judgment below, so
-      // its standing failure entry is an earlier round's,
-      // read by peek (route.js): no state beside the failure
-      // cache, and no recency moved. Its restriction window
-      // is the long one, outlasting an adaptive plain
-      // failure, and its 429 entry can likewise outlast the
+      // A standing failure entry from an earlier round, read
+      // by peek (route.js): no state beside the failure
+      // cache, and no recency moved. A restriction window is
+      // the long one, outlasting an adaptive plain failure,
+      // and a producer 429 entry can likewise outlast the
       // adaptive entries recorded before it in its round.
-      const producerStandingRecord = () =>
-        route.peekFailureRecord('ios_producer', id);
+      // IOS and the producer are read this way where their
+      // standing answer must stop another route's send
+      // before they run (the retry, the IOS send) or where
+      // their recorded outcome would mask it (an IOS success
+      // cache served beside a newer restriction entry, the
+      // producer send below).
+      const standingRecord = (clientKey) =>
+        route.peekFailureRecord(clientKey, id);
+      const producerStandingRecord = () => standingRecord('ios_producer');
       // The immediate additional sends (IOS replacement or
       // complement, the producer) additionally stop on a
       // standing adaptive 429, fresh or replayed alike: the
       // result standing in the round decides, not how it was
       // observed, and a replayed 429 is still inside its
-      // failure window. This judgment gates the producer
-      // attempt, which its own standing entry does not stop:
-      // while the entry stands the attempt replays it and
-      // sends nothing, and once it lapses the send is
-      // outside the window either way.
-      const fallbackAllowed = () =>
-        moreFetchingAllowed() &&
+      // failure window; and on an IOS restriction standing
+      // from an earlier round, the same no-additional-send
+      // judgment an adaptive restriction outcome states
+      // above. This judgment gates the producer send, which
+      // its own standing entry does not stop: while the
+      // entry stands the attempt replays it (or serves the
+      // success cache beside it) and sends nothing, and once
+      // it lapses the send is outside the window either way.
+      const fallbackSendAllowed = () =>
+        moreSendingAllowed() &&
         !ADAPTIVE_CLIENTS.some(
           (clientKey) => byClientKey[clientKey]?.record?.upstreamStatusCode === 429
-        );
+        ) &&
+        !standingRecord('ios')?.restricted;
       // An IOS send additionally stops on a producer
       // restriction or 429 standing from an earlier round
       // (header): the same no-additional-send judgment the
       // adaptive outcomes above state, read where the
       // producer's answer stands before it runs.
-      const iosFallbackAllowed = () => {
-        if (!fallbackAllowed()) return false;
+      const iosSendAllowed = () => {
+        if (!fallbackSendAllowed()) return false;
         const standing = producerStandingRecord();
         return !standing?.restricted &&
           standing?.upstreamStatusCode !== 429;
       };
-      // The retry stops on a producer restriction standing
-      // the same way; a producer 429 does not stop it, as an
-      // adaptive 429 does not (header).
-      const retryAllowed = () =>
-        moreFetchingAllowed() && !producerStandingRecord()?.restricted;
-      const attemptFallback = async (clientKey) => {
-        await attempt(clientKey);
+      // The retry stops on an IOS or producer restriction
+      // standing the same way; a standing 429 on either does
+      // not stop it, as an adaptive 429 does not (header).
+      // IOS has not run yet at this judgment, so its standing
+      // restriction is read by peek exactly as the
+      // producer's is; the IOS attempt after the loop then
+      // replays it (or serves the success cache beside it).
+      const retrySendAllowed = () =>
+        moreSendingAllowed() &&
+        !standingRecord('ios')?.restricted &&
+        !producerStandingRecord()?.restricted;
+      // The candidate route always attempts; the gate decides
+      // only whether that attempt may send or reads the
+      // known answer alone.
+      const attemptFallback = async (clientKey, sendAllowed) => {
+        await attempt(clientKey, false, !sendAllowed);
         signal.throwIfAborted();
       };
-      if (
-        !byClientKey.visionos.ok && byClientKey.android_vr.ok && iosFallbackAllowed()
-      ) {
+      if (!byClientKey.visionos.ok && byClientKey.android_vr.ok) {
         // ANDROID_VR answered: IOS replaces VISIONOS at once on
         // the same session; no retry waits. Restricted, a
         // local-resource failure or a standing 429, adaptive
-        // or producer: no IOS replacement.
-        await attemptFallback('ios');
+        // or producer: no IOS send, and a known IOS answer is
+        // read instead.
+        await attemptFallback('ios', iosSendAllowed());
       } else if (!byClientKey.visionos.ok && !byClientKey.android_vr.ok) {
         if (videoGone()) {
           // Both 404: IOS once. A region restriction rides this
-          // attempt, the producer's standing one included; an
+          // send, the producer's standing one included; an
           // adaptive age restriction (403) never reaches it,
           // and a producer age restriction or 429 standing
-          // from an earlier round stops it (header). IOS 404
-          // too confirms gone.
+          // from an earlier round stops the send (header), a
+          // known IOS answer still read. IOS 404 too confirms
+          // gone.
           const standing = producerStandingRecord();
-          if (
+          await attemptFallback(
+            'ios',
             standing?.restricted !== 'age' &&
-            standing?.upstreamStatusCode !== 429
-          ) {
-            await attemptFallback('ios');
-          }
+              standing?.upstreamStatusCode !== 429
+          );
         } else {
           // Both freshly refused: arm provisionally so rounds
           // starting now do not each spend a retry loop. If the
@@ -674,9 +722,9 @@ function createStreamService({
           for (const delay of retryDelaysMs) {
             // Re-judged each iteration: a retry can itself turn
             // restricted, and a local-resource failure beside
-            // the refusal stops the additional retry fetch, as
-            // a producer restriction standing does.
-            if (!retryAllowed() || cooldown.blocks(roundSeq)) break;
+            // the refusal stops the additional retry send, as
+            // an IOS or producer restriction standing does.
+            if (!retrySendAllowed() || cooldown.blocks(roundSeq)) break;
             // A failure-cache hit brings no new answer.
             if (!mainResults.some(isFreshRetryableRefusal)) break;
             // No session was ever resolved (or the provider
@@ -750,8 +798,8 @@ function createStreamService({
             signal.throwIfAborted();
             if (byClientKey.visionos.ok || byClientKey.android_vr.ok) break;
           }
-          if (!byClientKey.visionos.ok && iosFallbackAllowed()) {
-            await attemptFallback('ios');
+          if (!byClientKey.visionos.ok) {
+            await attemptFallback('ios', iosSendAllowed());
           }
         }
       }
@@ -763,27 +811,20 @@ function createStreamService({
       // all). Judged on the merged set alone, so an IOS that
       // ran as the complement and still left a group missing
       // reaches the producer exactly as one that ran as the
-      // replacement does. Gone confirmed, any adaptive
-      // restriction, a local-resource failure or a standing
-      // adaptive 429 stops both, and a producer restriction
-      // or 429 standing stops the IOS complement (the
-      // producer attempt then replays its own entry); a
-      // source expiring at assembly does not retrigger
-      // either.
-      const complementAllowed = () => !goneConfirmed() && fallbackAllowed();
-      if (
-        byClientKey.ios === null &&
-        !goneConfirmed() &&
-        iosFallbackAllowed() &&
-        mergedMissingGroup(byClientKey)
-      ) {
-        await attemptFallback('ios');
+      // replacement does. Gone confirmed stops the producer
+      // send, any adaptive restriction, a local-resource
+      // failure or a standing adaptive 429 stops both sends,
+      // and a producer restriction or 429 standing stops the
+      // IOS complement send (the producer attempt then
+      // replays its own entry); a known answer is read
+      // wherever the send stops, and a source expiring at
+      // assembly does not retrigger either.
+      const producerSendAllowed = () => !goneConfirmed() && fallbackSendAllowed();
+      if (byClientKey.ios === null && mergedMissingGroup(byClientKey)) {
+        await attemptFallback('ios', iosSendAllowed());
       }
-      if (
-        complementAllowed() &&
-        (noAdaptiveAnswered(byClientKey) || mergedMissingGroup(byClientKey))
-      ) {
-        await attemptFallback('ios_producer');
+      if (noAdaptiveAnswered(byClientKey) || mergedMissingGroup(byClientKey)) {
+        await attemptFallback('ios_producer', producerSendAllowed());
       }
 
       const entries = Object.entries(byClientKey);

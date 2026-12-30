@@ -39,6 +39,12 @@
 // cache. Both caches are cache.js's one cache; the failure
 // cache is charged over the record's retained strings
 // (message, restriction kind), never truncated.
+//
+// A known-only attempt (service.js's send gates) reads the
+// two caches in the same order and resolves to null where
+// neither stands: it never resolves a session and never
+// sends, so an entry lapsing between a gate judgment and
+// the attempt cannot turn the read into a send.
 
 const CLIENTS = require('./clients');
 const { nowMs } = require('./clock');
@@ -101,7 +107,7 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
     id,
     clientKey,
     ensureSession,
-    { signal, bypassFailureCache, priorityLane }
+    { signal, bypassFailureCache, priorityLane, knownOnly = false }
   ) {
     const key = cacheKey(clientKey, id);
     const hit = cache.getEntry(key);
@@ -112,6 +118,7 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
     }
     const entry = bypassFailureCache ? undefined : failures.getEntry(key);
     if (entry) return failed(entry.value, null, null, entry.storedAt, true);
+    if (knownOnly) return null;
     // Resolves inside the limiter job, not at queue time, so a
     // queued round runs on the session current at its start. A
     // queue-dropped job resolves nothing; disconnect does not

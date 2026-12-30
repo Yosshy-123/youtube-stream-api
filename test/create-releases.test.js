@@ -87,6 +87,7 @@ function fakeRun({
   editError = null,
   mainSha = null,
   headError = null,
+  headErrorStdout = '',
   headStdout = null,
   shallow = false,
   shallowError = null,
@@ -108,7 +109,7 @@ function fakeRun({
     };
   };
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
-  const fail = (code, stderr) => ({ code, stdout: '', stderr });
+  const fail = (code, stderr, stdout = '') => ({ code, stdout, stderr });
   const run = async (command, args, env) => {
     calls.push([command, ...args]);
     envs.push(env);
@@ -118,7 +119,7 @@ function fakeRun({
       return ok(`${shallow}\n`);
     }
     if (command === 'git' && args[0] === 'rev-parse') {
-      if (headError) return fail(128, headError);
+      if (headError) return fail(128, headError, headErrorStdout);
       if (headStdout !== null) return ok(headStdout);
       return ok(headSha + '\n');
     }
@@ -656,7 +657,12 @@ test('a draft naming no tag does not wedge the scan', async () => {
   for (const tagName of ['null', '""']) {
     const { run, calls } = fakeRun({
       history: [['c1', '1.0.0']],
-      listStdout: `{"tagName":${tagName},"isDraft":true,"isPrerelease":false}\n`,
+      // Two of them: a skip that stored the first under
+      // its empty name would call the second a duplicate
+      // and wedge the scan on drafts naming no version.
+      listStdout:
+        `{"tagName":${tagName},"isDraft":true,"isPrerelease":false}\n` +
+        `{"tagName":${tagName},"isDraft":true,"isPrerelease":false}\n`,
     });
     await createReleases({ run, ...quiet });
     assert.equal(creates(calls).length, 1, `tagName=${tagName}`);
@@ -1076,8 +1082,17 @@ test('a stale run creates missing releases but never touches Latest', async () =
 test('failing to verify HEAD against main stops the run before any creation', async () => {
   for (const options of [
     { headError: 'fatal: ambiguous argument HEAD' },
+    // A failure whose stdout still names HEAD exactly:
+    // the exit code, not the shape alone, decides.
+    { headError: 'fatal: ambiguous argument HEAD', headErrorStdout: shaOf(1) + '\n' },
     { headStdout: 'not-a-sha\n' },
     { headStdout: '' },
+    // The strict shape whole: exactly 40 lowercase hex,
+    // bounded on both sides of the length and the alphabet.
+    { headStdout: 'a'.repeat(39) + '\n' },
+    { headStdout: 'a'.repeat(41) + '\n' },
+    { headStdout: 'A'.repeat(40) + '\n' },
+    { headStdout: 'g'.repeat(40) + '\n' },
     { mainError: 'HTTP 500: Server Error' },
     { mainStdout: '\n' },
   ]) {
@@ -1398,6 +1413,16 @@ test('the default runner deletes an undefined environment override', async () =>
   );
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'undefined', 'deleted, not the string from a coerced value');
+});
+
+test('childEnv keeps an empty-string override, distinct from deletion', async () => {
+  // The empty string is a stated value: it replaces the
+  // allowlisted ambient copy and stays present, where an
+  // undefined override deletes the name outright.
+  await withEnv({ APPDATA: 'present' }, async () => {
+    assert.equal(childEnv({ APPDATA: '' }).APPDATA, '');
+    assert.ok(!('APPDATA' in childEnv({ APPDATA: undefined })));
+  });
 });
 
 test('the CLI entry creates releases through real git and a fake gh', { skip: noFakeGh }, (t) => {
@@ -1811,13 +1836,16 @@ for (const [title, handler, timeoutMs, message] of [
 // fires, which the run's own resolution cannot show.
 // The hold is timed from the settled line reaching this
 // process to the child's close, so neither process's
-// startup time enters the bound.
+// startup time enters the bound. The settled line carries
+// the run's code and stderr as one JSON line, so a caller
+// can judge the verdict the run named as well.
 const runRunnerChild = (t, child, options) => new Promise((resolve, reject) => {
   const parent = [
     `const { defaultRun } = require(${JSON.stringify(script)});`,
     'defaultRun(process.execPath, ["-e", ' + JSON.stringify(child) + '],' +
       ' { NODE_V8_COVERAGE: "" }, ' + JSON.stringify(options) + ')' +
-      '.then((result) => console.log(result.code));',
+      '.then((result) => console.log(JSON.stringify(' +
+      '{ code: result.code, stderr: result.stderr })));',
   ].join('\n');
   const proc = spawn(process.execPath, ['-e', parent], {
     cwd: path.join(__dirname, '..'),
@@ -1858,7 +1886,7 @@ test('the default runner clears its grace timer when the child exits inside the 
     'setTimeout(() => {}, 30000);';
   const { result, hold } = await runRunnerChild(t, child, { timeoutMs: 300 });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '1', 'the timed-out run still fails');
+  assert.equal(JSON.parse(result.stdout).code, 1, 'the timed-out run still fails');
   // The bound sits between a cleared timer (the process
   // exits on the child's exit, a hold near zero) and an
   // uncleared one (most of the remaining grace, ~900ms):
@@ -1876,7 +1904,10 @@ test('a second stop does not arm a second grace timer', { skip: noTrap }, async 
   // armed for both stops and cleared on close, so the
   // runner's process exits on the child's exit; a second
   // timer armed over the first would leave the first
-  // uncleared, holding the process until it fires.
+  // uncleared, holding the process until it fires. Both
+  // stops have fired by then, and the verdict names the
+  // overflow, not the timeout that followed it: the two
+  // failures need different fixes.
   const child =
     'let terms = 0;' +
     'process.on("SIGTERM", () => { if (++terms === 2) process.exit(0); });' +
@@ -1884,7 +1915,10 @@ test('a second stop does not arm a second grace timer', { skip: noTrap }, async 
     'setTimeout(() => {}, 30000);';
   const { result, hold } = await runRunnerChild(t, child, { maxBuffer: 1024, timeoutMs: 300 });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '1', 'the overflowing run still fails');
+  const settled = JSON.parse(result.stdout);
+  assert.equal(settled.code, 1, 'the overflowing run still fails');
+  assert.match(settled.stderr, /output exceeded the 1024-byte limit/);
+  assert.doesNotMatch(settled.stderr, /timed out/);
   // As above: a second uncleared timer would hold most
   // of the remaining grace (~700ms here); the bound
   // leaves load room under that.
