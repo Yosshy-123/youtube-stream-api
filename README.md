@@ -241,18 +241,20 @@ An audio entry with track information looks like this:
 
 ## Benchmarks
 
-Measured against a locally running server
-(`127.0.0.1`), timed on the client until the full response body had been
-received, with gzip accepted. "Cold" means the video had not been fetched
+Measured against a locally running server (`127.0.0.1`), timed on the
+client until the full response body had been received, with gzip
+accepted. The visitor session was warmed with one
+fetch before measuring. "Cold" means the video had not been fetched
 before; it does not mean a freshly started process or a cold visitor
-session. The burst case includes queueing for the server-wide player-fetch
-concurrency limit.
+session. A median over an even number of samples is the mean of the two
+middle values. The burst figure is a single trial and includes queueing
+for the server-wide player-fetch concurrency limit.
 
 | Scenario | Result |
 |---|---|
-| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **219.2 ms** (range 179.8 ms–344.3 ms) |
-| Cached: the same video requested 10 times | median **1.9 ms** |
-| Burst: 10 previously unfetched videos requested simultaneously | all complete in **834.2 ms** |
+| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **221.1 ms** (range 206.6 ms–263.6 ms) |
+| Cached: the same video requested 10 times | median **0.8 ms** |
+| Burst: 10 previously unfetched videos requested simultaneously | all complete in **1050.6 ms** |
 
 These are measurements from one environment, not a guarantee and not a
 reproducible benchmark suite: the hardware, Node.js patch version, network
@@ -296,7 +298,8 @@ To contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).
 
-In particular, modifying this program triggers section 13 of AGPL-3.0:
-users interacting with the modified version over a network must be offered
+In particular, modifying this program and letting users interact with
+the modified version over a network triggers section 13 of AGPL-3.0:
+those users must be offered
 its corresponding source at no charge, through standard or customary
 means. Running an unmodified version does not trigger this obligation.

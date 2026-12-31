@@ -6,7 +6,7 @@
 
 - Node.js 22 or later (the `engines` floor in `package.json`)
 - No dependencies (no installation step is needed)
-- [Development](development.md#ci) is the source of truth for the combinations tested in CI. The minor/patch release within a tested major line and the runner image float, so the exact versions tested are not fixed. Running on Node.js below 22.20 on the 22 line or below 24.7 on the 24 line (before the keep-alive buffer options the server sets existed; there the announced keep-alive timing does not hold), odd-numbered releases, and other operating systems has not been verified, even though `engines` does not block them.
+- [Development](development.md#ci) is the source of truth for the combinations tested in CI. The minor/patch release within a tested major line and the runner image float, so the exact versions tested are not fixed. Running on Node.js below 22.20 on the 22 line or below 24.7 on the 24 line, odd-numbered releases, and other operating systems has not been verified, even though `engines` does not block them; below 22.19 on the 22 line or below 24.6 on the 24 line, `server.keepAliveTimeoutBuffer` does not exist, so the announced keep-alive timing does not hold there.
 
 ## Starting and stopping
 

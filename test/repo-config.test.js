@@ -1361,7 +1361,7 @@ test('english and japanese documentation stay in step', () => {
     ['内部の状態・上限・期限', ['state-and-limits.md', 'api.md#キャッシュと状態', 'architecture.md#キャッシュ']],
     ['経路の優先順位と用語', ['architecture.md#用語']],
     ['開発・CI', ['development.md']],
-    ['例とベンチマーク', ['../../README.md']],
+    ['例とベンチマーク', ['../../README.ja.md']],
   ], 'docs/ja/README.md source-of-truth registry is pinned');
 });
 test('repeated documentation examples and benchmarks agree', () => {
