@@ -49,8 +49,10 @@ const EMPTY = Buffer.alloc(0);
 // spelling). Percent-encoding in the credentials is decoded
 // below, so a password can carry special characters.
 // Path/query/hash after the authority is ignored — a proxy
-// connection uses none of it; a backslash path is refused
-// with the authority spelling checks below.
+// connection uses none of it. A backslash before the first
+// /, ? or # is part of the authority text read below and
+// is refused with it; a backslash after that delimiter is
+// in the ignored suffix and is not judged.
 function parseProxyUrl(raw) {
   const invalid = () =>
     new Error('HTTPS_PROXY is not a usable http proxy authority with an explicit port, e.g. http://127.0.0.1:8080');

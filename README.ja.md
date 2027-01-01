@@ -84,7 +84,7 @@ curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/
 [レスポンス例](#レスポンス例)を参照してください）。
 
 ```json
-{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"streams":{"video":[...],"audio":[...]}}
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 
 サーバーはCtrl+Cで停止します。ポート使用中や環境変数の不正で起動に
@@ -196,6 +196,8 @@ URLは省略して表記しています。この例では既定トラックの�
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
   "expiresInSeconds": 21600,
+  "isLive": false,
+  "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
     "video": [
       { "itag": 315, "quality": "2160p60", "container": "webm", "codecs": "vp9",

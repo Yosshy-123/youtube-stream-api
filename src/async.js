@@ -29,8 +29,7 @@ function raceAbortTimeout(promise, signal, timeoutMs) {
       clearTimeout(timer);
       reject(abortError());
     };
-    // Ref'd, as sleep's timer is: an awaited wait must
-    // settle even if nothing else holds the process.
+    // Ref'd, as sleep's timer is below.
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
       resolve(null);

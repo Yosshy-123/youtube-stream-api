@@ -1,7 +1,6 @@
 'use strict';
 // The internal clock: monotonic milliseconds, anchored at
-// performance.timeOrigin so stamps keep the scale they
-// have always had. Every stamp this code takes -- cache
+// performance.timeOrigin. Every stamp this code takes -- cache
 // store/expiry, failure and body deadlines, session age,
 // failure cooldown and background throttle, refusal
 // cooldown and its evidence order, tombstone grace -- is
@@ -14,7 +13,6 @@
 // order events actually happened in. Stamps are not wall
 // times and are never compared with Date.now().
 
-// Integer milliseconds, as the stamps it replaces were.
 const nowMs = () => Math.floor(performance.timeOrigin + performance.now());
 
 module.exports = { nowMs };

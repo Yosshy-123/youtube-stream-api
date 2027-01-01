@@ -46,31 +46,32 @@ const applyEnv = (entries) => {
 };
 
 // The environment names src/config.js reads, derived
-// here once from its source -- the process.env.NAME form
-// used there, the bracket forms process.env['NAME'] and
-// process.env["NAME"], and a destructuring
-// { NAME, OTHER: alias } = process.env -- so every harness
-// list that saves or clears the environment around a
-// config load states this one list instead of restating
-// the names. https_proxy is read only to reject it; it
-// stands first, because where names fold case (Windows)
-// it is HTTPS_PROXY itself. An alias
-// (const env = process.env), a rest binding, and a
-// computed or template-literal name state no name in
-// this reading and are not tracked.
+// here once from its source in the process.env.NAME form
+// used there, so every harness list that saves or clears
+// the environment around a config load states this one
+// list instead of restating the names. https_proxy is
+// read only to reject it; it stands first, because where
+// names fold case (Windows) it is HTTPS_PROXY itself.
+// Any other process.env spelling there (a bracket read,
+// say) would leak past this list, so it fails loud here
+// instead of being read: full-line comments are removed
+// first, as repo-config's codeOnly does, so a mention in
+// one does not trip it.
 const configEnvNames = (() => {
   const source = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'config.js'), 'utf8');
+    path.join(__dirname, '..', 'src', 'config.js'), 'utf8')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('//'))
+    .join('\n');
   const names = [];
-  for (const match of source.matchAll(
-    /\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*\])/g)) {
-    names.push(match[1] ?? match[2] ?? match[3]);
+  for (const match of source.matchAll(/\bprocess\.env\.([A-Za-z_]\w*)/g)) {
+    names.push(match[1]);
   }
-  for (const match of source.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b/g)) {
-    for (const entry of match[1].split(',')) {
-      const name = /^\s*([A-Za-z_]\w*)\s*(?::|=|$)/.exec(entry);
-      if (name) names.push(name[1]);
-    }
+  const occurrences = [...source.matchAll(/\bprocess\.env\b/g)].length;
+  if (occurrences !== names.length) {
+    throw new Error(
+      'src/config.js reads process.env outside the ' +
+      'process.env.NAME form configEnvNames derives');
   }
   const unique = [...new Set(names)];
   return [
@@ -214,6 +215,21 @@ const withEnv = async (overrides, fn) => {
     return await fn();
   } finally {
     applyEnv(saved);
+  }
+};
+
+// Run fn with console.error captured into logged (each
+// call's first argument, as stated), restoring the real
+// one afterwards even when fn throws. Answers fn's answer,
+// so a test judges the captured lines inside the run or
+// after it, through the array it stated.
+const withConsoleError = async (logged, fn) => {
+  const realError = console.error;
+  console.error = (e) => logged.push(e);
+  try {
+    return await fn();
+  } finally {
+    console.error = realError;
   }
 };
 
@@ -422,6 +438,7 @@ module.exports = {
   realSleep,
   flush,
   waitFor,
+  withConsoleError,
   withDateOffset,
   withFixedNow,
   withEnv,

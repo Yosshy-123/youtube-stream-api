@@ -351,7 +351,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
       // follower is handled. The fixed body is below the
       // gzip threshold and answers plain.
       res.shouldKeepAlive = false;
-      const body = Buffer.from(JSON.stringify({ error: 'server busy' }));
+      const body = Buffer.from(JSON.stringify({ error: 'server busy', code: 'server_busy' }));
       await send(res, startedAt, 503, body, null,
         { gzipAccepted, closeConnection: true }, false);
       return;
@@ -374,9 +374,9 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
     try {
       // Only the plain origin form names the endpoint.
       if (req.url !== '/api/stream' && !req.url.startsWith('/api/stream?')) {
-        throw httpError(404, 'not found');
+        throw httpError(404, 'not found', { errorCode: 'not_found' });
       }
-      if (req.method !== 'GET') throw httpError(405, 'method not allowed');
+      if (req.method !== 'GET') throw httpError(405, 'method not allowed', { errorCode: 'method_not_allowed' });
 
       const query = req.url.slice('/api/stream?'.length);
       const id = videoIdOf(query);
@@ -385,7 +385,8 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
           400,
           query === ''
             ? 'usage: GET /api/stream?id=VIDEO_ID'
-            : 'invalid video id'
+            : 'invalid video id',
+          { errorCode: 'invalid_video_id' }
         );
       }
       const storedEntry = bodies.getEntry(id);
@@ -435,9 +436,15 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
       const plain = forms.plain;
       // Stored before the gzip wait; the wait does not extend
       // the deadline. A null deadline stores nothing. A
-      // coalesced caller whose plain body already stands
-      // stored skips the store attempt: at the same round
-      // sequence it cannot replace that entry, and the
+      // caller whose plain body already stands stored --
+      // a coalesced caller of the round that stored it, or
+      // a later round that shaped the identical body --
+      // skips the store attempt and serves from the
+      // standing entry: an identical body does not extend
+      // the standing entry's deadline to this round's, so
+      // the next request past that deadline re-asks. At
+      // the same round sequence it cannot replace that
+      // entry either, and the
       // attempt would only sweep expired entries again --
       // they are swept at the next actual insertion, or at
       // a recharge that passes the standing-value and
@@ -488,6 +495,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
         if (!entry) {
           entry = formEntry(Buffer.from(JSON.stringify({
             error: code === 500 ? 'internal error' : e.message,
+            code: code === 500 ? 'internal_error' : e.errorCode ?? 'upstream_error',
           })));
           if (e !== null && typeof e === 'object') errorBodies.set(e, entry);
         }

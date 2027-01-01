@@ -91,10 +91,11 @@ module.exports = {
   // that route's entry; LRU eviction can end it early.
   failureCacheMs: 15_000,
   // Long failure window (design choice): restricted answers
-  // (IOS_PRODUCER's included), and — when both main routes
-  // answer 404 — the adaptive routes that answered 404 on
-  // gone/404 grounds; IOS_PRODUCER's entry is excluded on
-  // those grounds. Same deletions/LRU can drop one early.
+  // (IOS_PRODUCER's included), and -- when both main routes
+  // and ANDROID answer 404 (gone confirmed) -- those three
+  // routes' 404 entries; IOS and IOS_PRODUCER entries are
+  // excluded on those grounds. Same deletions/LRU can drop
+  // one early.
   longFailureCacheMs: 60_000,
   // Session pool (design choice). Both slots can carry the same
   // visitor id; a flag on that id then poisons both.

@@ -1,7 +1,7 @@
 'use strict';
 // The shared harness's own contract: waitFor's polling
 // rules, raceTimeout, its real-timer capture under mocked
-// timers, withEnv, withDateOffset and withFixedNow,
+// timers, withEnv, withConsoleError, withDateOffset and withFixedNow,
 // assertChildExits, rejectsCode, hangOnAbort's already-aborted
 // rejection, runSync's listed environment and
 // bound, testConfig's load under a hostile ambient
@@ -25,6 +25,7 @@ const {
   listen,
   trackSockets,
   withEnv,
+  withConsoleError,
   withDateOffset,
   withFixedNow,
   runSync,
@@ -250,6 +251,23 @@ test('withEnv sets, deletes and restores, even on throw', async () => {
   } finally {
     delete process.env.HELPERS_TEST_KEPT;
   }
+});
+
+test('withConsoleError captures, answers, and restores even on throw', async () => {
+  const realError = console.error;
+  const logged = [];
+  const answer = await withConsoleError(logged, async () => {
+    console.error('captured');
+    return 'done';
+  });
+  assert.equal(answer, 'done');
+  assert.deepEqual(logged, ['captured']);
+  assert.equal(console.error, realError, 'the real console.error is restored');
+  await assert.rejects(
+    withConsoleError(logged, async () => { throw new Error('inside broke'); }),
+    /inside broke/
+  );
+  assert.equal(console.error, realError, 'restored even on throw');
 });
 
 test('withDateOffset offsets both clocks, answers, and restores even on throw', async () => {

@@ -668,10 +668,10 @@ test('CONNECT, upgrade, Expect and unknown methods get their JSON answers', asyn
   );
   assert.equal(connect.timedOut, false, 'CONNECT answer completed, not timed out');
   assert.ok(connect.data.startsWith('HTTP/1.1 405 '));
-  for (const header of ['Allow: GET', 'X-Cache: MISS', 'Vary: Accept-Encoding', 'Content-Length: 30']) {
+  for (const header of ['Allow: GET', 'X-Cache: MISS', 'Vary: Accept-Encoding', 'Content-Length: 58']) {
     assert.ok(connect.data.includes(`\r\n${header}\r\n`));
   }
-  assert.ok(connect.data.endsWith('{"error":"method not allowed"}'));
+  assert.ok(connect.data.endsWith('{"error":"method not allowed","code":"method_not_allowed"}'));
 
   // Expect: 100-continue gets no 100: the final response answers
   // directly, without the client sending the declared body.
@@ -701,7 +701,7 @@ test('CONNECT, upgrade, Expect and unknown methods get their JSON answers', asyn
   assert.equal(unknown.timedOut, false, 'unknown-method answer completed, not timed out');
   assert.ok(unknown.data.startsWith('HTTP/1.1 400 '));
   assert.ok(unknown.data.includes('\r\nConnection: close\r\n'));
-  assert.ok(unknown.data.endsWith('{"error":"bad request"}'));
+  assert.ok(unknown.data.endsWith('{"error":"bad request","code":"bad_request"}'));
 
   // An upgrade is answered, not dropped: 501 in the same JSON
   // shape (the method is GET, so no Allow), then close.
@@ -712,7 +712,29 @@ test('CONNECT, upgrade, Expect and unknown methods get their JSON answers', asyn
   assert.equal(upgrade.timedOut, false, 'upgrade answer completed, not timed out');
   assert.ok(upgrade.data.startsWith('HTTP/1.1 501 '));
   assert.ok(!upgrade.data.includes('\r\nAllow:'));
-  assert.ok(upgrade.data.endsWith('{"error":"upgrade not supported"}'));
+  assert.ok(upgrade.data.endsWith('{"error":"upgrade not supported","code":"upgrade_not_supported"}'));
+
+  // A HEAD upgrade answer carries the headers alone, with the
+  // would-be body's Content-Length, as on the handler path.
+  const headUpgrade = await rawExchange(
+    port,
+    'HEAD /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'
+  );
+  assert.equal(headUpgrade.timedOut, false, 'HEAD upgrade answer completed, not timed out');
+  assert.ok(headUpgrade.data.startsWith('HTTP/1.1 501 '));
+  assert.ok(headUpgrade.data.includes('\r\nContent-Length: 64\r\n'));
+  assert.ok(headUpgrade.data.endsWith('\r\n\r\n'), 'no body follows a HEAD upgrade answer');
+
+  // A parser failure is the exception: the request was not
+  // interpreted, so its method is unknown and the body is sent
+  // before the connection closes, HEAD spelling included.
+  const headMalformed = await rawExchange(
+    port,
+    'HEAD /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nBad Header: y\r\n\r\n'
+  );
+  assert.equal(headMalformed.timedOut, false, 'HEAD parser-failure answer completed');
+  assert.ok(headMalformed.data.startsWith('HTTP/1.1 400 '));
+  assert.ok(headMalformed.data.endsWith('{"error":"bad request","code":"bad_request"}'));
 
   await stopChild(child);
 });
@@ -752,7 +774,7 @@ test('only a lone Expect: 100-continue reaches the handler; list, parameter and 
     assert.ok(answer.data.includes('\r\nX-Cache: MISS\r\n'), `${name}: 417 is a MISS`);
     assert.ok(!answer.data.includes('\r\nAllow:'), `${name}: 417 has no Allow`);
     assert.ok(
-      answer.data.endsWith('{"error":"expectation failed"}'),
+      answer.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'),
       `${name}: 417 body`
     );
     assert.equal(
@@ -773,7 +795,7 @@ test('only a lone Expect: 100-continue reaches the handler; list, parameter and 
   const follower = await done;
   assert.equal(follower.timedOut, false, 'follower case: server closed after the 417');
   assert.deepEqual(follower.data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 417']);
-  assert.ok(follower.data.endsWith('{"error":"expectation failed"}'));
+  assert.ok(follower.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'));
   assert.equal(
     state.connects - connectsBeforeFollower,
     0,
@@ -792,7 +814,7 @@ test('only a lone Expect: 100-continue reaches the handler; list, parameter and 
   const tenFollower = await ten.done;
   assert.equal(tenFollower.timedOut, false, 'HTTP/1.0 follower case: server closed after the 417');
   assert.deepEqual(tenFollower.data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 417']);
-  assert.ok(tenFollower.data.endsWith('{"error":"expectation failed"}'));
+  assert.ok(tenFollower.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'));
   assert.equal(
     state.connects - connectsBefore10Follower,
     0,
@@ -872,21 +894,21 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
       'AAAAAAAAAAA',
       connectRequest,
       '405',
-      '{"error":"method not allowed"}',
+      '{"error":"method not allowed","code":"method_not_allowed"}',
     ],
     [
       'upgrade',
       'BBBBBBBBBBB',
       'GET /api/stream?id=BBBBBBBBBBB HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n',
       '501',
-      '{"error":"upgrade not supported"}',
+      '{"error":"upgrade not supported","code":"upgrade_not_supported"}',
     ],
     [
       'malformed',
       'CCCCCCCCCCC',
       'FOO /api/stream?id=CCCCCCCCCCC HTTP/1.1\r\nHost: x\r\n\r\n',
       '400',
-      '{"error":"bad request"}',
+      '{"error":"bad request","code":"bad_request"}',
     ],
   ];
   for (const [name, id, second, status, body] of cases) {
@@ -986,7 +1008,7 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
       const rawBodyAt = rawAnswer.indexOf('{"error"');
       assert.ok(
         rawBodyAt !== -1 &&
-          '{"error":"bad request"}'.startsWith(rawAnswer.slice(rawBodyAt)),
+          '{"error":"bad request","code":"bad_request"}'.startsWith(rawAnswer.slice(rawBodyAt)),
         'flooded raw answers: the raw body starts and nothing follows it'
       );
       const rawDate = /^date: (.+)$/im.exec(rawAnswer);
@@ -1024,7 +1046,7 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
     releaseProxy();
     const datedAnswers = await dated.done;
     assertAnswerPair(datedAnswers.data, datedAnswers.timedOut, 'dated raw answer',
-      '400', '{"error":"bad request"}', 'handler answer first, raw answer second');
+      '400', '{"error":"bad request","code":"bad_request"}', 'handler answer first, raw answer second');
     const rawDate = /^date: (.+)$/im.exec(
       datedAnswers.data.slice(datedAnswers.data.indexOf('HTTP/1.1 400'))
     );
@@ -1084,7 +1106,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
       'declared-body close, one follower',
       () => closingGet() + get(),
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
     [
       // The foreign Expect arrives through checkExpectation
@@ -1096,7 +1118,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         closingGet() +
         `GET /api/stream?id=${id()} HTTP/1.1\r\nHost: x\r\nExpect: banana\r\n\r\n`,
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
     [
       '417 behind a stalled handler, one follower',
@@ -1105,7 +1127,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         `GET /api/stream?id=${id()} HTTP/1.1\r\nHost: x\r\nExpect: banana\r\n\r\n` +
         get(),
       ['HTTP/1.1 502', 'HTTP/1.1 417'],
-      '{"error":"expectation failed"}',
+      '{"error":"expectation failed","code":"expectation_failed"}',
     ],
     [
       // The closing 417 carries no Host header: it is judged
@@ -1117,7 +1139,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         `GET /api/stream?id=${id()} HTTP/1.1\r\nExpect: banana\r\n\r\n` +
         get(),
       ['HTTP/1.1 502', 'HTTP/1.1 417'],
-      '{"error":"expectation failed"}',
+      '{"error":"expectation failed","code":"expectation_failed"}',
     ],
     [
       'lone Expect close, one follower',
@@ -1125,13 +1147,13 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         `GET /api/stream?id=${id()} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n` +
         get(),
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
     [
       'declared-body close, five followers',
       () => closingGet() + get() + get() + get() + get() + get(),
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
   ];
   for (const [name, build, statuses, body] of cases) {
@@ -1158,7 +1180,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
   const { data, timedOut } = await done;
   assert.equal(timedOut, false, 'shutdown case: server closed after the closing answer');
   assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 502']);
-  assert.ok(data.endsWith('{"error":"upstream request failed"}'));
+  assert.ok(data.endsWith('{"error":"upstream request failed","code":"upstream_error"}'));
   assertOneRound(state.connects - connectsBefore, 'shutdown case: the follower spent no upstream round');
   if (noSigterm) child.kill('SIGTERM');
   else {
@@ -1190,8 +1212,8 @@ test('a follower flood behind a closing response leaves the next connection answ
   // timeout while the flood is still flushing, so
   // either closing body is that answer.
   const closingBodies = [
-    '{"error":"upstream request failed"}',
-    '{"error":"upstream timeout"}',
+    '{"error":"upstream request failed","code":"upstream_error"}',
+    '{"error":"upstream timeout","code":"upstream_error"}',
   ];
   assert.ok(
     !data.includes('"error"') ||
@@ -1283,7 +1305,7 @@ test('a raw answer behind a closing response is never sent', async (t) => {
     assert.equal(timedOut, false, `${name}: server closed after the 404, not timed out`);
     assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 404'], `${name}: 404 alone`);
     assert.ok(data.includes('\r\nConnection: close\r\n'), `${name}: the 404 closes`);
-    assert.ok(data.endsWith('{"error":"not found"}'), `${name}: no raw answer follows`);
+    assert.ok(data.endsWith('{"error":"not found","code":"not_found"}'), `${name}: no raw answer follows`);
   }
 
   const { socket, done, connectsBefore } = await stageInFlight(
@@ -1303,7 +1325,7 @@ test('a raw answer behind a closing response is never sent', async (t) => {
   );
   assert.ok(data.includes('\r\nConnection: close\r\n'), 'behind closing handler: the 502 closes');
   assert.ok(
-    data.endsWith('{"error":"upstream request failed"}'),
+    data.endsWith('{"error":"upstream request failed","code":"upstream_error"}'),
     'behind closing handler: no raw answer follows the 502'
   );
   assertOneRound(
@@ -1353,14 +1375,14 @@ test('a half-closed client still receives a deferred raw answer ahead of its FIN
       'AAAAAAAAAAA',
       'FOO /nope HTTP/1.1\r\nHost: x\r\n\r\n',
       '400',
-      '{"error":"bad request"}',
+      '{"error":"bad request","code":"bad_request"}',
     ],
     [
       'CONNECT',
       'BBBBBBBBBBB',
       connectRequest,
       '405',
-      '{"error":"method not allowed"}',
+      '{"error":"method not allowed","code":"method_not_allowed"}',
     ],
   ];
   for (const [name, id, second, status, body] of cases) {
@@ -1458,7 +1480,7 @@ test('a pipelined CONNECT arriving during shutdown grace waits, then exits clean
   const { data, timedOut } = await done;
   assert.equal(timedOut, false, 'server closed after both answers, not timed out');
   assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 502', 'HTTP/1.1 405']);
-  assert.ok(data.endsWith('{"error":"method not allowed"}'));
+  assert.ok(data.endsWith('{"error":"method not allowed","code":"method_not_allowed"}'));
   const { code, signal } = await awaitExit(exited);
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0, 'both answers sent inside the grace period: clean exit');
@@ -1531,7 +1553,7 @@ test('a handler request pipelined behind a raw answer still shuts down cleanly',
   const { data, timedOut } = await done;
   assert.equal(timedOut, false, 'server closed after the raw answer, not timed out');
   assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 405']);
-  assert.ok(data.endsWith('{"error":"method not allowed"}'));
+  assert.ok(data.endsWith('{"error":"method not allowed","code":"method_not_allowed"}'));
   const { code, signal, at, started } = await stopChild(
     child, 'shutdown after a raw answer with a pipelined follower is clean'
   );
@@ -1628,7 +1650,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
     assert.ok(noHost.data.includes(`\r\n${header}\r\n`));
   }
   assert.ok(/\r\nX-Response-Time: [\d.]+ms\r\n/.test(noHost.data));
-  assert.ok(noHost.data.endsWith('{"error":"upstream request failed"}'));
+  assert.ok(noHost.data.endsWith('{"error":"upstream request failed","code":"upstream_error"}'));
 
   const noHostExpect = await rawExchange(
     port,
@@ -1638,7 +1660,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
   assert.ok(noHostExpect.data.startsWith('HTTP/1.1 417 '));
   assert.ok(noHostExpect.data.includes('\r\nConnection: close\r\n'));
   assert.ok(noHostExpect.data.includes('\r\nCache-Control: no-store\r\n'));
-  assert.ok(noHostExpect.data.endsWith('{"error":"expectation failed"}'));
+  assert.ok(noHostExpect.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'));
 
   // The header bound is size alone: three thousand small
   // headers inside the size cap reach the handler (404 for
@@ -1652,7 +1674,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
     manyHeaders.data.startsWith('HTTP/1.1 404 '),
     'three thousand small headers inside the size cap reach the handler'
   );
-  assert.ok(manyHeaders.data.endsWith('{"error":"not found"}'));
+  assert.ok(manyHeaders.data.endsWith('{"error":"not found","code":"not_found"}'));
 
   const huge = await rawExchange(
     port,
@@ -1660,7 +1682,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
   );
   assert.equal(huge.timedOut, false, '431 answer completed, not timed out');
   assert.ok(huge.data.startsWith('HTTP/1.1 431 '));
-  assert.ok(huge.data.endsWith('{"error":"request header fields too large"}'));
+  assert.ok(huge.data.endsWith('{"error":"request header fields too large","code":"headers_too_large"}'));
 });
 
 test('sixty malformed and oversized-header clientError answers complete under a 64-descriptor limit', { skip: noFdLimit }, async (t) => {
@@ -1719,8 +1741,8 @@ test('sixty malformed and oversized-header clientError answers complete under a 
     assert.ok(
       data.endsWith(
         oversized
-          ? '{"error":"request header fields too large"}'
-          : '{"error":"bad request"}'
+          ? '{"error":"request header fields too large","code":"headers_too_large"}'
+          : '{"error":"bad request","code":"bad_request"}'
       ),
       `answer ${i} body complete`
     );
@@ -1759,7 +1781,7 @@ test('handler admission past 128 executions answers 503 closing and discards its
   assert.deepEqual(turnedAway.data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 503'],
     'one 503 answer; the follower behind it is discarded');
   assert.ok(turnedAway.data.includes('\r\nConnection: close\r\n'));
-  assert.ok(turnedAway.data.endsWith('{"error":"server busy"}'));
+  assert.ok(turnedAway.data.endsWith('{"error":"server busy","code":"server_busy"}'));
   releaseGate();
   const admitted = await first.done;
   assert.equal(admitted.timedOut, false, 'the admitted socket closed at its cap');

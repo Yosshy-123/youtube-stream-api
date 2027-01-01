@@ -211,8 +211,9 @@ test('unverified strings cannot inject a workflow command into the log', (t) => 
     'a\\u061cb\\u200bc\\u2060d\\ufeffe\\u00adf\\u034fg\\u{e0041}h\\u{e0001}i'
   );
   assert.equal(sanitizeForLog('::error::x'), '::error::x');
-  // End to end: the CLI prints the hostile head version escaped,
-  // on one line, and still fails the check.
+  // End to end: the CLI does not echo the hostile head
+  // version at all -- it prints the fixed invalid-semver
+  // message on one line and still fails the check.
   const result = runCli(t, { base: { version: '1.1.0' }, head: { version: hostile } });
   assert.equal(result.status, 1);
   assert.ok(!/^::/m.test(result.stdout + result.stderr), result.stdout + result.stderr);

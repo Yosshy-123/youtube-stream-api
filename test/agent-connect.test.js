@@ -210,7 +210,7 @@ test('the tunneled handshake carries the caller TLS options', async (t) => {
   // forwarded.
   const outcome = await countedConnection(agent, {
     timeout: 10_000,
-    servername: 'pinned.example.com',
+    servername: 'pinned.googlevideo.com',
     ca: 'stub-ca',
     rejectUnauthorized: false,
     session: Buffer.from('ticket'),
@@ -221,7 +221,7 @@ test('the tunneled handshake carries the caller TLS options', async (t) => {
   assert.equal(tls.options.rejectUnauthorized, false);
   assert.deepEqual(tls.options.session, Buffer.from('ticket'));
   assert.equal('proxyConnectSignal' in tls.options, false);
-  assert.equal(tls.options.servername, 'pinned.example.com');
+  assert.equal(tls.options.servername, 'pinned.googlevideo.com');
   assert.ok(tls.options.socket, 'the CONNECT socket is handed to TLS');
   // The target itself rides over too, as countedConnection
   // stated it: tls.connect judges the certificate against

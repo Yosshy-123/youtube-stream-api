@@ -24,7 +24,7 @@
 // and a finished round never retries, so the slot naming
 // a finished round exempts nothing.
 //
-// Fresh adaptive successes are counted by recording
+// Fresh full-format-route successes are counted by recording
 // sequence: a round during which the sequence moves must
 // not arm. Clearing a running
 // window additionally requires the success to have been
@@ -92,7 +92,7 @@ function createRefusalCooldown(cooldownMs) {
       if (dominatedAt !== 0) exemptRound = null;
       else clearWindow();
     },
-    // A fresh adaptive success fetched at/after the latest
+    // A fresh full-format-route success fetched at/after the latest
     // refusal-dominated evidence clears the window; the
     // recording sequence moves either way.
     // service.js decides whether the round's tally lets it

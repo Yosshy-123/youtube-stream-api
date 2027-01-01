@@ -35,7 +35,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Inbound connections at once | 512; excess connections are destroyed unanswered |
 | Response settle (queue wait and flush included) | 90 seconds from arrival, then the connection is destroyed |
 | Cooldown window length | 20 seconds |
-| Background session replacement throttle | 60 seconds per slot, from the last start or join that landed (see [Throttling and completion](architecture.md#throttling-and-completion)) |
+| Background session replacement throttle | 60 seconds per slot, from the standing start-or-join stamp of a background attempt -- a joined fill landing nothing refunds the stamp, a started fill's stamp stands even where it fails (see [Throttling and completion](architecture.md#throttling-and-completion)) |
 | Session expiry | 6 hours for one slot and 4.5 hours for the other |
 | Overall deadline for one session fetch / socket inactivity | 15 seconds / 10 seconds |
 | No re-fetch after a session fetch failure, or after storing a session that inherited an expired age | 30 seconds per slot for a re-fetch that slot itself starts |

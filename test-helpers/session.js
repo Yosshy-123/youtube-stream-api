@@ -89,6 +89,13 @@ const fillBothDeferred = async (provider, deferreds, [id0, id1]) => {
 const fillOneDeferred = async (provider, deferreds, id) => {
   const first = provider.get();
   await flush();
+  // A second slot fill would mean the pool is not the
+  // 1-slot pool this helper states, and that fill would
+  // sit unresolved ahead of every later deferred. Fail
+  // here, where the pool size first shows, instead.
+  if (deferreds.length !== 1) {
+    throw new Error(`fillOneDeferred: expected 1 slot fill, got ${deferreds.length}`);
+  }
   deferreds[0]({ visitorId: id });
   return first;
 };

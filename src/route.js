@@ -38,7 +38,7 @@
 // successes. Only validated answers enter the fetch-result
 // cache. Both caches are cache.js's one cache; the failure
 // cache is charged over the record's retained strings
-// (message, restriction kind), never truncated.
+// (message, restriction kind, error code), never truncated.
 //
 // A known-only attempt (service.js's send gates) reads the
 // two caches in the same order and resolves to null where
@@ -79,6 +79,39 @@ const AGE_STATUSES = new Set(['AGE_VERIFICATION_REQUIRED', 'CONTENT_CHECK_REQUIR
 // changing these patterns silently unclassifies restrictions.
 const AGE_REASON_RE = /confirm your age|age-restricted|inappropriate/i;
 const REGION_REASON_RE = /in your country|in your region|region-restricted/i;
+// The stated bot-check wording, as measured on a
+// LOGIN_REQUIRED answer; no other spelling of it is read,
+// and on any other status it does not name the error code
+// (the outward status there is that status's own, so a
+// bot_check code would not carry the documented 403).
+const BOT_REASON_RE = /confirm you’re not a bot/i;
+
+// One server-log line per fresh upstream failure answer of
+// the two kinds below: the route, the playability status
+// and reason as stated, or the HTTP status of a 403/429
+// answer. The outward answer does not carry this; it is the
+// observation record classification wording is judged from.
+// Status and reason are quoted as stated, never truncated,
+// so a stated newline cannot forge a second log line; the
+// upstream response byte cap bounds their length.
+// JSON.stringify alone leaves DEL, the C1 controls, the
+// line/paragraph separators and format characters (bidi
+// controls included) raw, so those are escaped too, as in
+// scripts/check-version-bump.js's log sanitizer: the quoted
+// text stays recoverable as stated, on one line, with no
+// terminal control or visual reordering in it.
+const quoteForLog = (value) =>
+  JSON.stringify(value).replace(
+    /[\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/gu,
+    (ch) => {
+      const cp = ch.codePointAt(0);
+      return cp > 0xffff
+        ? `\\u{${cp.toString(16)}}`
+        : `\\u${cp.toString(16).padStart(4, '0')}`;
+    }
+  );
+const logUpstreamFailure = (clientKey, fields) =>
+  console.error(`upstream failure route=${clientKey} ${fields}`);
 
 function createRouteFetcher({ fetchPlayer, cache, failures }) {
   // A success deletes a failure that does not postdate it: a
@@ -137,6 +170,9 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
       data = await fetchPlayer(id, CLIENTS[clientKey], resolveSession, { signal, priorityLane });
     } catch (e) {
       const record = failureRecordOf(e);
+      if (record?.upstreamStatusCode) {
+        logUpstreamFailure(clientKey, `http=${record.upstreamStatusCode}`);
+      }
       return failed(record, record ? null : e, session, nowMs(), false);
     }
     const statedFailure = (code, message, details) =>
@@ -168,13 +204,35 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
           : detailParts.some((v) => REGION_REASON_RE.test(v))
             ? 'region'
             : null;
+      const botCheck =
+        status === 'LOGIN_REQUIRED' &&
+        detailParts.some((v) => BOT_REASON_RE.test(v));
+      logUpstreamFailure(
+        clientKey,
+        `status=${quoteForLog(typeof status === 'string' ? status : 'unknown')} ` +
+          `reason=${quoteForLog(detailParts.join(' '))}`
+      );
       return statedFailure(
         restricted === 'region' ? 404 : restricted === 'age' || status === 'LOGIN_REQUIRED' ? 403 : KNOWN_UNPLAYABLE_STATUSES.has(status) ? 404 : 502,
         detailParts.join(' ') ||
           `playability: ${
             typeof status === 'string' && status.trim() !== '' ? status : 'unknown'
           }`,
-        { restricted }
+        {
+          restricted,
+          errorCode:
+            restricted === 'age'
+              ? 'age_restricted'
+              : restricted === 'region'
+                ? 'region_restricted'
+                : botCheck
+                  ? 'bot_check'
+                  : status === 'LOGIN_REQUIRED'
+                    ? 'login_required'
+                    : KNOWN_UNPLAYABLE_STATUSES.has(status)
+                      ? 'video_unavailable'
+                      : 'upstream_error',
+        }
       );
     }
     const groups = streamGroups(data);
@@ -225,8 +283,8 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
       storedAt: failedAt,
       expiresAt: untilAt,
       chargeValue: record.restricted
-        ? [record.message, record.restricted]
-        : [record.message],
+        ? [record.message, record.restricted, record.errorCode]
+        : [record.message, record.errorCode],
     });
   }
 

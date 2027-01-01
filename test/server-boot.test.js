@@ -5,7 +5,7 @@
 // src/app.js / src/config.js), and the boot's process signal
 // handlers must not be shared with another test. Keep this file
 // to this one test. The helpers it imports load src/agent.js
-// and scripts/create-releases.js, and test-helpers/common.js
+// and test-helpers/common.js
 // loads src/config.js for testConfig with the names
 // config reads saved and cleared,
 // restoring the saved environment and any prior

@@ -13,13 +13,14 @@ const { createPlayerClient } = require('../src/player');
 const { createRouteFetcher } = require('../src/route');
 const { createTtlCache } = require('../src/cache');
 const { nowMs } = require('../src/clock');
-const { flush, realSleep, raceTimeout, testConfig, waitFor, withDateOffset, withFixedNow, hangOnAbort, stubHttpRes, rejectsCode, rejectsCodeMessage, rejectsCodeMessageIncludes } = require('../test-helpers/common');
+const { flush, realSleep, raceTimeout, testConfig, waitFor, withDateOffset, withFixedNow, hangOnAbort, stubHttpRes, rejectsCode, rejectsCodeMessage, rejectsCodeMessageIncludes, withConsoleError } = require('../test-helpers/common');
 const { makeProvider } = require('../test-helpers/session');
 const {
   okAnswer,
   audioFormat,
   okData,
   videoOnlyData,
+  withHls,
   refused,
   gone,
   ageRestricted,
@@ -68,6 +69,12 @@ const makeRouteHarness = (answer, {
     });
   return { route, fetchRoute, fetches: () => fetches };
 };
+
+// VISIONOS refused, every other route whole, IOS stating
+// HLS: complete via ANDROID (track and surround) and the
+// IOS manifest, beside the fresh VISIONOS refusal.
+const visionosRefusedCompleteViaFallbacks = async (id, name) =>
+  name === 'IOS' ? withHls(okData(name)) : visionosRefusedOthersOk(id, name);
 
 test('abort during session resolution ends the route wait', async () => {
   // Route-level: the shared session resolution hangs, and
@@ -199,8 +206,9 @@ test('a failure newer than the standing success survives it and replays once it 
   assert.equal(fetches(), 1, 'the repeat replayed the failure instead of fetching upstream');
 });
 
-test('the body window requires each of the track source and ANDROID_VR to carry both groups', async () => {
-  // Both sources whole: complete, fresh or cached.
+test('the body window requires a whole track source, a whole surround source and usable HLS', async () => {
+  // Both main sources whole, VISIONOS stating HLS: complete,
+  // fresh or cached.
   const whole = makeService(async (id, name) => okData(name));
   const beforeFirst = nowMs();
   const first = await whole.getStreams('ABCDEFGHIJK');
@@ -224,28 +232,60 @@ test('the body window requires each of the track source and ANDROID_VR to carry 
   const videoOnlyResult = await videoOnly.getStreams('ABCDEFGHIJK');
   assert.ok(videoOnlyResult.bodyCacheUntilAt - nowMs() > 0 && videoOnlyResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
 
-  // A video-only track source merged with a whole ANDROID_VR fills both
-  // payload groups, but the set is partial and must not count as
-  // complete (it must never be body-cached as the full set).
-  const partialTrack = makeService(async (id, name) => {
-    return name === 'ANDROID_VR' ? okData(name) : videoOnlyData(name);
-  });
+  // Video-only track sources merged with a whole
+  // ANDROID_VR fill both payload groups and carry HLS, but
+  // no track source is whole: partial, never body-cached as
+  // the full set. VISIONOS answered ok but not whole, so
+  // ANDROID is spent and answers video-only too; IOS then
+  // runs for the missing usable HLS and states it.
+  const { svc: partialTrack, called: partialCalls } =
+    recordingService(async (id, name) => {
+      if (name === 'ANDROID_VR') return okData(name);
+      if (name === 'IOS') return withHls(videoOnlyData(name));
+      return videoOnlyData(name);
+    });
   const partial = await partialTrack.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(partialCalls, ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS']);
   assert.ok(partial.payload.streams.video.length > 0 && partial.payload.streams.audio.length > 0);
   assert.ok(partial.bodyCacheUntilAt - nowMs() > 0 && partial.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs, 'partial set gets only the short window');
 
-  // Symmetrically, an audio-only ANDROID_VR next to a whole track source.
+  // Symmetrically, an audio-only ANDROID_VR next to a whole
+  // VISIONOS stating HLS: no surround source is whole, and
+  // ANDROID is not a candidate beside the whole VISIONOS,
+  // so the set is partial.
   const partialVr = makeService(async (id, name) => {
     return name === 'ANDROID_VR' ? okAnswer([audioFormat()]) : okData(name);
   });
   const partialVrResult = await partialVr.getStreams('ABCDEFGHIJK');
   assert.ok(partialVrResult.bodyCacheUntilAt - nowMs() > 0 && partialVrResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
 
-  // VISIONOS down, IOS whole, ANDROID_VR whole: complete via the fallback.
-  const viaIos = makeService(visionosRefusedOthersOk);
-  const viaIosResult = await viaIos.getStreams('ABCDEFGHIJK');
-  assert.ok(viaIosResult.payload.streams.video.length > 0);
+  // A whole track source and a whole surround source
+  // stating only an unusable manifest (not a googlevideo
+  // URL): no usable HLS, so IOS runs and the set stays
+  // partial on the short window, however whole both sides
+  // are.
+  const { svc: unusableHls, called: unusableCalls } =
+    recordingService(async (id, name) => {
+      const data = okData(name);
+      data.streamingData.hlsManifestUrl =
+        'https://evil.example.com/index.m3u8';
+      return data;
+    });
+  const unusableResult = await unusableHls.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(unusableCalls, ['VISIONOS', 'ANDROID_VR', 'IOS']);
+  assert.equal(unusableResult.payload.hlsManifestUrl, null);
+  assert.ok(unusableResult.bodyCacheUntilAt - nowMs() > 0 && unusableResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs, 'unusable HLS leaves the set partial');
+
+  // VISIONOS down, ANDROID and ANDROID_VR whole, IOS whole
+  // stating HLS: complete via the fallbacks. Without the
+  // IOS manifest the same set is partial (HLS missing), so
+  // the manifest is what completes it here.
+  const viaFallbacks = makeService(visionosRefusedCompleteViaFallbacks);
+  const viaIosResult = await viaFallbacks.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(viaIosResult.payload.streams.video.map((v) => v.itag), [300, 248, 137],
+    'merge order ANDROID, ANDROID_VR, IOS beside the failed VISIONOS');
   assert.ok(viaIosResult.payload.streams.audio.length > 0);
+  assert.ok(viaIosResult.payload.hlsManifestUrl !== null);
   // Complete beside the failed VISIONOS: bounded by that
   // failure window, not by the sources' full span.
   assert.ok(viaIosResult.bodyCacheUntilAt - nowMs() > 0 && viaIosResult.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
@@ -335,16 +375,16 @@ test('cache-only and known-only rounds resolve no session', async () => {
     { code: 404, cached: true },
     'the repeat replays the failure cache'
   );
-  assert.deepEqual(failure.called, ['VISIONOS', 'ANDROID_VR', 'IOS'],
+  assert.deepEqual(failure.called, ['VISIONOS', 'ANDROID_VR', 'ANDROID'],
     'the repeat spent no upstream fetch');
   assert.equal(failureCount.gets(), 1,
     'a failure replay resolves no session');
 
   // VISIONOS is age-restricted and ANDROID_VR answers
-  // video-only, so the merged set is missing audio and both
-  // completion candidates (IOS, then the producer) are read
-  // known-only under the restriction: no known answer
-  // stands for either, so neither sends. The repeat's main
+  // video-only, so the merged set is missing audio and HLS
+  // and every fallback candidate (ANDROID, then IOS, then
+  // the producer) is read known-only under the restriction:
+  // no known answer stands for any of them, so none sends. The repeat's main
   // routes are the failure replay and cache hit pinned
   // above; the known-only attempts are its only other route
   // attempts, and they must not resolve a session either.
@@ -385,13 +425,14 @@ test('failures completed before a disconnect are still failure-cached', async ()
   });
   const controller = new AbortController();
   const pending = svc.getStreams('ABCDEFGHIJK', { signal: controller.signal });
-  await waitFor(() => names.length >= 3, 'IOS fetch to start');
+  await waitFor(() => names.includes('IOS'), 'IOS fetch to start');
   controller.abort();
   await assert.rejects(pending, { name: 'AbortError' });
   const afterAbort = names.length;
   // VISIONOS's refusal was recorded despite the disconnect, so the
-  // repeat spends no VISIONOS fetch (ANDROID_VR answers from cache; IOS is
-  // attempted again because its own fetch never completed).
+  // repeat spends no VISIONOS fetch (ANDROID_VR and ANDROID answer
+  // from cache; IOS, the HLS-missing fallback, is attempted again
+  // because its own fetch never completed).
   const controller2 = new AbortController();
   const again = svc.getStreams('ABCDEFGHIJK', { signal: controller2.signal });
   await waitFor(() => names.length > afterAbort, 'repeat round to start');
@@ -460,8 +501,8 @@ test('partial refusal: a landed background replacement deletes the failure entry
     },
     { session }
   );
-  const first = await svc.getStreams('ABCDEFGHIJK'); // IOS + ANDROID_VR answer, VISIONOS refused
-  assert.equal(first.payload.streams.video[0].itag, 137);
+  const first = await svc.getStreams('ABCDEFGHIJK'); // ANDROID + ANDROID_VR + IOS answer, VISIONOS refused
+  assert.equal(first.payload.streams.video[0].itag, 300, 'ANDROID leads the merge beside the failed VISIONOS');
   // The background replacement lands asynchronously; once it
   // has, VISIONOS must be re-fetched on the next request
   // despite the 15s failure window.
@@ -505,8 +546,8 @@ test('partial refusal: a replacement landed before finalization still deletes th
     },
     { session }
   );
-  const first = await svc.getStreams('ABCDEFGHIJK'); // IOS + ANDROID_VR answer, VISIONOS refused
-  assert.equal(first.payload.streams.video[0].itag, 137);
+  const first = await svc.getStreams('ABCDEFGHIJK'); // ANDROID + ANDROID_VR + IOS answer, VISIONOS refused
+  assert.equal(first.payload.streams.video[0].itag, 300, 'ANDROID leads the merge beside the failed VISIONOS');
   await flush(); // the background ask settles and deletes
   assert.equal(homepageFetches, 2, 'the background ask fetched no homepage');
   visionosOk = true;
@@ -601,17 +642,20 @@ test('partial refusal: a background replacement chain that throws is logged, not
     visionosRefusedOthersOk,
     { session }
   );
-  const realError = console.error;
   const logged = [];
-  console.error = (e) => logged.push(e);
-  try {
+  await withConsoleError(logged, async () => {
     const first = await svc.getStreams('ABCDEFGHIJK');
-    assert.equal(first.payload.streams.video[0].itag, 137);
-    await waitFor(() => logged.length === 1, 'the background throw to be logged');
-  } finally {
-    console.error = realError;
-  }
-  assert.equal(logged[0].message, 'background replacement failed');
+    assert.equal(first.payload.streams.video[0].itag, 300, 'ANDROID leads the merge beside the failed VISIONOS');
+    // The refusal's upstream-failure log line shares
+    // console.error; the throw is the Error among the lines.
+    await waitFor(
+      () => logged.some((e) => e instanceof Error),
+      'the background throw to be logged'
+    );
+  });
+  const thrown = logged.filter((e) => e instanceof Error);
+  assert.equal(thrown.length, 1, 'the background throw is logged once');
+  assert.equal(thrown[0].message, 'background replacement failed');
   fetches.length = 0;
   const second = await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(fetches, [], 'failure entry stands until its window lapses');
@@ -628,7 +672,8 @@ test('background replacement groups refusals by generation, not visitor id', asy
   // ANDROID_VR's refusal is retried after a foreground
   // replacement minting the same visitor id at the next
   // generation and refuses again there; the standing 429
-  // stops IOS and the producer. Background replacement
+  // stops the ANDROID and producer sends (IOS is not a
+  // candidate, no source having answered ok). Background replacement
   // then asks per generation: the 429 generation's
   // recorded replacement is the refused generation
   // itself, but a 429 entry is never deleted by a landing,
@@ -717,9 +762,10 @@ test('bodyCacheUntilAt is the earliest source bound, aged from fetch time', asyn
 });
 
 test('bodyCacheUntilAt is the earliest failure bound when plain and long windows mix', async () => {
-  // VISIONOS 404s (plain window), ANDROID_VR answers whole,
-  // and IOS, replacing VISIONOS, answers age-restricted
-  // (long window): the body deadline is the plain bound
+  // VISIONOS 404s (plain window), ANDROID_VR and ANDROID
+  // answer whole without HLS, and IOS, the HLS-missing
+  // fallback, answers age-restricted (long window): the
+  // body deadline is the plain bound
   // exactly, not the later long bound. On a frozen clock
   // both failures land at the same moment, so the bounds
   // differ only by their windows.
@@ -740,48 +786,59 @@ test('bodyCacheUntilAt is the earliest failure bound when plain and long windows
   });
 });
 
-test('a gone round bounds the body by the producer 404 plain window', async () => {
-  // Both main routes 404 and IOS answers video-only, so the
-  // producer runs for completion and 404s too. The adaptive
-  // 404s take the long window; the producer is not adaptive,
-  // so its 404 keeps the plain window and bounds the body.
+test('a gone round bounds the body by the long window beside a known producer success', async () => {
+  // Both main routes and ANDROID 404: gone confirmed. IOS
+  // is not a candidate (no source answered ok) and the
+  // producer send stops, but its known success is still
+  // read and answers. The body deadline is the gone 404s'
+  // long window exactly, not their plain window: the long
+  // window covers the main routes and ANDROID. On a frozen
+  // clock every failure lands at the same moment, so the
+  // bound differs only by the window.
   await withFixedNow(1_000_000, async () => {
-    const svc = makeService(async (id, name) =>
-      name === 'IOS' ? videoOnlyData(name) : gone(),
-    { failureCacheMs: 250, longFailureCacheMs: 10_000 });
+    const cache = makeCache(60_000);
+    cache.set('ios_producer:ABCDEFGHIJK', okData('IOS_PRODUCER'), {
+      ttlMs: 60_000,
+      storedAt: nowMs(),
+    });
+    const { svc, called } = recordingService(async () => gone(), {
+      cache, failureCacheMs: 250, longFailureCacheMs: 10_000,
+    });
     const result = await svc.getStreams('ABCDEFGHIJK');
-    assert.equal(result.bodyCacheUntilAt, nowMs() + 250);
+    assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR', 'ANDROID'],
+      'gone stops the producer send; its known success is read');
+    assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [299]);
+    assert.equal(result.bodyCacheUntilAt, nowMs() + 10_000,
+      'the gone long window bounds the body exactly');
   });
 });
 
-test('a gone round bounds the body by a non-404 adaptive failure plain window', async () => {
-  // Round 1: both main routes 404 beside an IOS success.
-  // Round 2 replays the main 404s (gone, so their long
-  // window runs from round 1) while IOS fails fresh with a
-  // plain 502 and the producer answers whole. The
-  // gone long window covers adaptive 404s only: the IOS
-  // failure keeps the plain window from its own failure
-  // moment and bounds the body, well past the main routes'
-  // plain window from round 1. On a frozen clock, as the
-  // two tests above: round 2 is set past the main routes'
-  // plain window and the IOS success cache outright, so
-  // the bound is the fresh plain window exactly, with no
-  // real-time margin for load to eat.
-  await withFixedNow(1_000_000, async (setNow) => {
-    let iosRefuses = false;
-    const svc = makeService(async (id, name) => {
-      if (name === 'IOS') return iosRefuses ? { playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'x' } } : okData(name);
-      if (name === 'IOS_PRODUCER') return okData(name);
-      return gone();
-    }, { failureCacheMs: 250, longFailureCacheMs: 10_000, cache: makeCache(300) });
-    await svc.getStreams('ABCDEFGHIJK');
-    setNow(1_000_400);
-    iosRefuses = true;
+test('a restricted round bounds the body by a non-404 failure plain window', async () => {
+  // VISIONOS answers age-restricted (long window) and
+  // ANDROID_VR fails fresh with a plain 502, while a known
+  // ANDROID success is read under the restriction gate and
+  // answers whole. The long window covers the restriction
+  // only: the 502 keeps the plain window from its own
+  // failure moment and bounds the body exactly, on a frozen
+  // clock as in the tests above.
+  await withFixedNow(1_000_000, async () => {
+    const cache = makeCache(60_000);
+    cache.set('android:ABCDEFGHIJK', okData('ANDROID'), {
+      ttlMs: 60_000,
+      storedAt: nowMs(),
+    });
+    const { svc, called } = recordingService(async (id, name) => {
+      if (name === 'VISIONOS') return ageRestricted();
+      return { playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'x' } };
+    }, { cache, failureCacheMs: 250, longFailureCacheMs: 10_000 });
     const result = await svc.getStreams('ABCDEFGHIJK');
+    assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
+      'the restriction stops the fallback sends; the known ANDROID success is read');
+    assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [300]);
     assert.equal(
       result.bodyCacheUntilAt,
       nowMs() + 250,
-      'body bounded by the fresh failure plain window exactly'
+      'body bounded by the fresh 502 plain window exactly, not the restriction long window'
     );
   });
 });
@@ -809,9 +866,10 @@ test('an OK answer for a different video is a failed fetch; format count has no 
     return okData(name);
   });
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(called.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS'], 'IOS takes the mismatched source\u2019s place');
+  assert.deepEqual(called.sort(), ['ANDROID', 'ANDROID_VR', 'IOS', 'VISIONOS'],
+    'ANDROID takes the mismatched source\u2019s place, then IOS for the missing HLS');
   assert.equal(payload.id, 'ABCDEFGHIJK');
-  assert.equal(payload.streams.video[0].itag, 137);
+  assert.equal(payload.streams.video[0].itag, 300, 'ANDROID leads the merge');
 
   // Identity before content: a non-OK answer naming a
   // different video is a different-video failure, not that
@@ -826,7 +884,7 @@ test('an OK answer for a different video is a failed fetch; format count has no 
     return okData(name);
   });
   const rescued = await restrictedWrong.getStreams('ABCDEFGHIJK');
-  assert.equal(rescued.payload.id, 'ABCDEFGHIJK', 'IOS rescues a mismatched restriction');
+  assert.equal(rescued.payload.id, 'ABCDEFGHIJK', 'ANDROID rescues a mismatched restriction');
 
   // An empty stated id names no video: missing, not a mismatch.
   const emptyId = makeService(async (id, name) => {
@@ -852,7 +910,7 @@ test('an OK answer for a different video is a failed fetch; format count has no 
       return okAnswer(Array.from({ length: 2_001 }, (_, i) => ({
         itag: i,
         mimeType: 'video/mp4',
-        url: `https://x.example.com/${i}`,
+        url: `https://x.googlevideo.com/${i}`,
         height: 1080,
       })));
     }
@@ -864,15 +922,17 @@ test('an OK answer for a different video is a failed fetch; format count has no 
 });
 
 test('a missing or malformed expiresInSeconds is a failed fetch; with a large stated lifetime succeeds', async () => {
-  // One source stating no lifetime fails that route; IOS
-  // replaces it and the payload carries the valid lifetime.
+  // One source stating no lifetime fails that route; ANDROID
+  // replaces it (IOS then runs for the missing HLS) and the
+  // payload carries the valid lifetime.
   const { svc: oneMissing, called } = recordingService(async (id, name) => {
     const data = okData(name);
     if (name === 'VISIONOS') delete data.streamingData.expiresInSeconds;
     return data;
   });
   const merged = await oneMissing.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(called.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS'], 'IOS takes the invalid-lifetime source\u2019s place');
+  assert.deepEqual(called.sort(), ['ANDROID', 'ANDROID_VR', 'IOS', 'VISIONOS'],
+    'ANDROID takes the invalid-lifetime source\u2019s place, then IOS for the missing HLS');
   assert.equal(merged.payload.expiresInSeconds, 3_600);
 
   // Every source invalid -- missing, a malformed type, or an
@@ -890,8 +950,8 @@ test('a missing or malformed expiresInSeconds is a failed fetch; with a large st
       502, 'invalid stream lifetime', `stated lifetime ${JSON.stringify(stated)} must fail the fetch`);
     assert.deepEqual(
       routes.sort(),
-      ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS'],
-      'each route failed on the lifetime, fallbacks included'
+      ['ANDROID', 'ANDROID_VR', 'IOS_PRODUCER', 'VISIONOS'],
+      'main routes, ANDROID and the producer failed on the lifetime; IOS is not a candidate with no ok source'
     );
   }
   // Both faults at once -- no usable streams and an
@@ -920,8 +980,8 @@ test('a gone round extends a failure-cache hit to the long window', async () => 
     async (id, name) => {
       if (name === 'VISIONOS') return gone();
       if (vrGone && name !== 'VISIONOS') {
-        // ANDROID_VR and IOS both 404 fresh in round 2: with the
-        // main routes gone, IOS is tried once and confirms it.
+        // ANDROID_VR and ANDROID both 404 fresh in round 2:
+        // with both main routes gone, ANDROID confirms it.
         return gone();
       }
       return okData(name);
@@ -930,14 +990,14 @@ test('a gone round extends a failure-cache hit to the long window', async () => 
     // round-1 success has lapsed by round 2 and ANDROID_VR is fetched fresh.
     { failureCacheMs: 1_000, longFailureCacheMs: 5_000, cache: makeCache(300) }
   );
-  // Round 1: VISIONOS 404s (1s window), ANDROID_VR+IOS answer.
+  // Round 1: VISIONOS 404s (1s window), ANDROID_VR, ANDROID and IOS answer.
   await svc.getStreams('ABCDEFGHIJK');
   assert.equal(called.filter((n) => n === 'VISIONOS').length, 1);
   await realSleep(400);
-  // Round 2: VISIONOS is a failure-cache 404, ANDROID_VR and IOS
-  // now 404 fresh: the video is gone. Every adaptive 404 takes
-  // the long window from its own failure moment, replayed or
-  // fresh: the window follows the result.
+  // Round 2: VISIONOS is a failure-cache 404, ANDROID_VR and
+  // ANDROID now 404 fresh: gone confirmed. Each main/ANDROID
+  // 404 takes the long window from its own failure moment,
+  // replayed or fresh: the window follows the result.
   vrGone = true;
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 404);
   assert.equal(called.filter((n) => n === 'VISIONOS').length, 1, 'round 2 spent no VISIONOS fetch');
@@ -947,17 +1007,19 @@ test('a gone round extends a failure-cache hit to the long window', async () => 
 });
 
 test('a replayed gone-window 404 keeps its window through a non-gone round', async () => {
-  // ANDROID_VR 404s first; 1600ms later VISIONOS and IOS 404
-  // fresh beside its replay, so the gone round puts every
-  // adaptive 404 on the long window from its own failure
-  // moment: ANDROID_VR's entry lapses 3000ms after its
-  // failure, VISIONOS's 4600ms after the round start. At
-  // 3200ms ANDROID_VR answers fresh beside the replayed
-  // VISIONOS/IOS 404s -- not a gone round, and the replay
-  // must not restate those entries on the plain window
-  // (expiry 3600ms). At 3800ms they still replay. The
-  // windows are scaled so each staging sleep keeps a
-  // 400ms margin inside the window it must land in.
+  // ANDROID_VR 404s first (VISIONOS answers whole with HLS,
+  // so no fallback runs); 1600ms later VISIONOS and ANDROID
+  // 404 fresh beside its replay, so the gone round puts
+  // each main/ANDROID 404 on the long window from its own
+  // failure moment: ANDROID_VR's entry lapses 3000ms after
+  // its failure, VISIONOS's and ANDROID's 4600ms after the
+  // round start. At 3200ms ANDROID_VR answers fresh beside
+  // the replayed VISIONOS/ANDROID 404s (IOS then runs for
+  // the missing HLS and 404s fresh) -- not a gone round,
+  // and the replay must not restate those entries on the
+  // plain window (expiry 3600ms). At 3800ms they still
+  // replay. The windows are scaled so each staging sleep
+  // keeps a 400ms margin inside the window it must land in.
   let phase = 0;
   const { svc, called } = recordingService(
     async (id, name) => {
@@ -986,19 +1048,21 @@ test('a replayed gone-window 404 keeps its window through a non-gone round', asy
   );
 });
 
-test('a gone round does not resurrect a hit entry deleted while live', async () => {
-  // Round 1: VISIONOS 404, ANDROID_VR answers, IOS refuses.
-  // The refusal earns a background session replacement, held
-  // at the gate. Round 2: VISIONOS is a failure-cache 404,
-  // ANDROID_VR 404s fresh, IOS is a failure-cache refusal —
-  // the main routes are gone. The held replacement lands
-  // during round 2 and deletes the IOS entry while it is
-  // still inside its window. The deletion must not be undone
-  // by the round-end pass, or IOS stays
+test('a gone round does not resurrect an entry deleted while live', async () => {
+  // Round 1: VISIONOS 404, ANDROID_VR and ANDROID answer,
+  // IOS refuses for the missing HLS. The refusal earns a
+  // background session replacement, held at the gate.
+  // Round 2 confirms gone (VISIONOS replay, ANDROID_VR and
+  // ANDROID 404 fresh; IOS is not a candidate, no source
+  // having answered ok). The held replacement lands during
+  // round 2 and deletes the IOS entry while it is still
+  // inside its window. The gone round-end pass restates
+  // only the main/ANDROID 404s: it must not resurrect or
+  // extend the deleted IOS entry, or IOS stays
   // failure-cached instead of being re-asked.
-  let vrGone = false;
+  let gonePhase = false;
   let iosOk = false;
-  const { promise: producerGate, resolve: releaseProducer } = Promise.withResolvers();
+  const { promise: androidGate, resolve: releaseAndroid } = Promise.withResolvers();
   const { promise: replacementGate, resolve: releaseReplacement } = Promise.withResolvers();
   const session = {
     get: async () => sessionOf('v1'),
@@ -1007,58 +1071,71 @@ test('a gone round does not resurrect a hit entry deleted while live', async () 
       return sessionOf('v2');
     },
   };
+  const cache = makeCache(300);
   const { svc, called: calls } = recordingService(
     async (id, name) => {
-      if (name === 'VISIONOS') return gone();
-      if (name === 'ANDROID_VR') return vrGone ? gone() : okData(name);
       if (name === 'IOS') return iosOk ? okData(name) : refused();
-      await producerGate; // IOS_PRODUCER, round 2 only
-      return gone();
+      if (gonePhase && name === 'ANDROID') {
+        await androidGate; // round-2 ANDROID, held while the deletion lands
+        return gone();
+      }
+      if (name === 'VISIONOS') return gone();
+      return gonePhase ? gone() : okData(name);
     },
     // A fetch-result cache shorter than the failure window, so
-    // ANDROID_VR's round-1 success has lapsed by round 2. Its
-    // span also bounds the partial body deadline.
-    { session, failureCacheMs: 10_000, longFailureCacheMs: 10_000, cache: makeCache(300) }
+    // the round-1 successes have lapsed by round 2.
+    { session, failureCacheMs: 10_000, longFailureCacheMs: 10_000, cache }
   );
   await svc.getStreams('ABCDEFGHIJK');
-  await realSleep(400); // ANDROID_VR's cached success lapses
-  vrGone = true;
+  await realSleep(400); // the cached successes lapse
+  gonePhase = true;
   calls.length = 0;
   const round2 = svc.getStreams('ABCDEFGHIJK');
-  // The producer starting proves the IOS hit already happened.
-  await waitFor(() => calls.includes('IOS_PRODUCER'), 'the producer fetch to start');
+  await waitFor(() => calls.includes('ANDROID'), 'the round-2 ANDROID fetch to start');
   releaseReplacement();
   await realSleep(250); // the background replacement deletes the IOS entry
-  releaseProducer();
-  await rejectsCode(round2, 403, 'the IOS refusal surfaces');
-  // Round 3: the main routes replay their 404s, but IOS is
-  // fetched fresh — its entry was deleted, not resurrected.
+  releaseAndroid();
+  await rejectsCode(round2, 404, 'gone confirmed in round 2');
+  assert.deepEqual(calls, ['ANDROID_VR', 'ANDROID'],
+    'VISIONOS replayed; IOS was not a candidate in the gone round');
+  // Round 3: a known ANDROID_VR success makes IOS a
+  // candidate again (HLS missing beside an ok source), and
+  // IOS is fetched fresh — its entry was deleted, not
+  // resurrected by the gone round.
+  cache.set('android_vr:ABCDEFGHIJK', okData('ANDROID_VR'), {
+    ttlMs: 60_000,
+    storedAt: nowMs(),
+  });
   iosOk = true;
   calls.length = 0;
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(payload.streams.video[0].itag, 137);
+  assert.deepEqual(payload.streams.video.map((v) => v.itag), [248, 137]);
   assert.deepEqual(calls, ['IOS'], 'only IOS is re-fetched');
 });
 
-test('a gone round does not extend a standing entry for a client not attempted', async () => {
-  // Round 1: VISIONOS and IOS 404, ANDROID_VR answers, so
-  // both 404s take the plain failure window. By round 2 that
-  // window has lapsed but nothing has swept the IOS entry.
-  // Both main routes 404 fresh and the caller disconnects
-  // before IOS is attempted: the round must not resurrect
-  // the expired IOS entry into the gone window.
+test('an aborted round does not extend a standing entry for a client not attempted', async () => {
+  // Round 1: VISIONOS and IOS 404 beside live ANDROID_VR and
+  // ANDROID, so both 404s take the plain failure window. By
+  // round 2 that window has lapsed but nothing has swept
+  // the IOS entry. Both main routes 404 fresh and the
+  // caller disconnects before ANDROID is attempted: the
+  // round must not resurrect the expired IOS entry into a
+  // long window.
   let vrGone = false;
-  let iosOk = false;
+  let fallbacksOk = false;
   const { promise: mainRoutesGate, resolve: releaseMainRoutes } = Promise.withResolvers();
   const { svc, called: calls } = recordingService(
     async (id, name) => {
-      if (vrGone && name !== 'IOS') await mainRoutesGate; // round-2 main routes
+      if (vrGone && (name === 'VISIONOS' || name === 'ANDROID_VR')) {
+        await mainRoutesGate; // round-2 main routes
+      }
       if (name === 'ANDROID_VR') return vrGone ? gone() : okData(name);
-      if (name === 'IOS') return iosOk ? okData(name) : gone();
+      if (fallbacksOk && (name === 'ANDROID' || name === 'IOS')) return okData(name);
+      if (name === 'ANDROID') return okData(name);
       return gone();
     },
     // A fetch-result cache shorter than the failure window, so
-    // ANDROID_VR's round-1 success has lapsed by round 2.
+    // the round-1 successes have lapsed by round 2.
     { failureCacheMs: 300, longFailureCacheMs: 10_000, cache: makeCache(100) }
   );
   await svc.getStreams('ABCDEFGHIJK');
@@ -1068,31 +1145,35 @@ test('a gone round does not extend a standing entry for a client not attempted',
   const controller = new AbortController();
   const round2 = svc.getStreams('ABCDEFGHIJK', { signal: controller.signal });
   await waitFor(() => calls.length >= 2, 'the round-2 main routes to start');
-  controller.abort(); // disconnect before IOS is attempted
+  controller.abort(); // disconnect before ANDROID is attempted
   releaseMainRoutes();
   await assert.rejects(round2, { name: 'AbortError' });
-  assert.deepEqual(calls.sort(), ['ANDROID_VR', 'VISIONOS'], 'IOS was not attempted');
-  // Round 3 (after the aborted round's tombstone): the
-  // main routes replay their long-window 404s, but IOS is fetched
-  // fresh — its expired entry was not resurrected.
-  iosOk = true;
+  assert.deepEqual(calls.sort(), ['ANDROID_VR', 'VISIONOS'], 'ANDROID was not attempted');
+  // Round 3: the aborted main fetches recorded nothing, so
+  // the main routes 404 fresh again; ANDROID answers and
+  // IOS is fetched fresh for the missing HLS — its expired
+  // entry was not resurrected into a long window.
+  fallbacksOk = true;
   calls.length = 0;
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(payload.streams.video[0].itag, 137);
-  assert.deepEqual(calls, ['IOS'], 'only IOS is re-fetched');
+  assert.equal(payload.streams.video[0].itag, 300, 'ANDROID leads the merge');
+  assert.deepEqual(calls, ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS'], 'every route is fetched fresh; IOS was not resurrected');
 });
 
 test('a swept 404 hit entry is re-created on the gone long window', async () => {
   await withFixedNow(1_000_000, async (setNow) => {
-    // Round 1: VISIONOS and IOS 404 beside a live ANDROID_VR, so
-    // both take the plain failure window. Round 2 starts inside
-    // that window (VISIONOS is a hit) but ANDROID_VR's fresh 404
-    // lands after it, and its failure insert sweeps the expired
-    // VISIONOS and IOS entries before IOS is attempted fresh.
-    // The gone window follows the round's result, not the
-    // sweep: the replayed VISIONOS 404 is restated on the long
-    // window from its failure moment, so the repeat replays
-    // every route and spends no fetch.
+    // Round 1: VISIONOS and IOS 404 beside live ANDROID_VR
+    // and ANDROID, so both take the plain failure window.
+    // Round 2 starts inside that window (VISIONOS is a hit)
+    // but ANDROID_VR's fresh 404 lands after it, and its
+    // failure insert sweeps the expired VISIONOS and IOS
+    // entries before ANDROID is attempted fresh and 404s:
+    // gone confirmed. The gone window follows the round's
+    // result, not the sweep: the replayed VISIONOS 404 is
+    // restated on the long window from its failure moment,
+    // so the repeat replays every attempted route and
+    // spends no fetch. The swept IOS entry is not restated:
+    // IOS was not a candidate in the gone round.
     let vrGone = false;
     const { promise: vrGate, resolve: releaseVr } = Promise.withResolvers();
     const { svc, called: calls } = recordingService(
@@ -1102,6 +1183,7 @@ test('a swept 404 hit entry is re-created on the gone long window', async () => 
           return gone();
         }
         if (name === 'ANDROID_VR') return okData(name);
+        if (name === 'ANDROID' && !vrGone) return okData(name);
         return gone();
       },
       // Failure window 4800ms; the fetch-result cache lapses
@@ -1109,7 +1191,7 @@ test('a swept 404 hit entry is re-created on the gone long window', async () => 
       { failureCacheMs: 4800, longFailureCacheMs: 20_000, cache: makeCache(2400) }
     );
     await svc.getStreams('ABCDEFGHIJK');
-    setNow(1_002_800); // inside the failure window, past the cached success
+    setNow(1_002_800); // inside the failure window, past the cached successes
     vrGone = true;
     calls.length = 0;
     const round2 = svc.getStreams('ABCDEFGHIJK');
@@ -1117,37 +1199,42 @@ test('a swept 404 hit entry is re-created on the gone long window', async () => 
     setNow(1_005_600); // past the 4800ms failure window
     releaseVr(); // its failure insert sweeps the expired hit entries
     await rejectsCode(round2, 404);
-    assert.deepEqual(calls, ['ANDROID_VR', 'IOS'], 'VISIONOS replayed, IOS re-fetched after the sweep');
+    assert.deepEqual(calls, ['ANDROID_VR', 'ANDROID'],
+      'VISIONOS replayed, ANDROID re-fetched after the sweep and confirms gone');
     calls.length = 0;
     await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 404);
     assert.deepEqual(calls, [], 'the swept entry was restated; every route replays');
   });
 });
 
-test('on gone grounds the long window covers only the 404 adaptive routes; a restricted answer keeps it', async () => {
-  // Both main routes 404. What IOS answers decides its own
-  // window: a refusal or a 502 keeps the plain failure window
-  // and is re-asked once it lapses, while the main routes
-  // replay inside the long window. A restricted IOS
-  // answer keeps the long window as restrictions do.
-  for (const [label, iosAnswer, code, repeatCalls] of [
-    ['refusal', () => refused(), 403, ['IOS', 'IOS_PRODUCER']],
+test('the long window covers only main/ANDROID 404s in a gone round; other answers keep their windows', async () => {
+  // Both main routes 404 and ANDROID answers otherwise, so
+  // gone is not confirmed: what ANDROID answers decides its
+  // own window, and the main 404s and the producer 404 keep
+  // the plain window and are re-asked once it lapses. A
+  // restricted ANDROID answer keeps the long window as
+  // restrictions do, and stops the producer send on the
+  // repeat as on the first round. IOS is not a candidate
+  // in any of these rounds, no source having answered ok.
+  for (const [label, androidAnswer, code, repeatCalls] of [
+    ['refusal', () => refused(), 403,
+      ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS_PRODUCER']],
     [
       'unknown status',
       () => ({ playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'new wall' } }),
       502,
-      ['IOS', 'IOS_PRODUCER'],
+      ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS_PRODUCER'],
     ],
     [
       'age restriction',
       () => (ageRestricted()),
       403,
-      [],
+      ['VISIONOS', 'ANDROID_VR'],
     ],
   ]) {
     const { svc, called: calls } = recordingService(
       async (id, name) => {
-        if (name === 'IOS') return iosAnswer();
+        if (name === 'ANDROID') return androidAnswer();
         return gone();
       },
       {
@@ -1164,11 +1251,50 @@ test('on gone grounds the long window covers only the 404 adaptive routes; a res
     await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), code, label);
     assert.deepEqual(calls, repeatCalls, `${label}: only the plain-window routes are re-asked`);
   }
+
+  // Gone confirmed puts only the main routes and ANDROID on
+  // the long window: standing IOS and producer 404 entries
+  // keep the plain window from their own failure moments.
+  // Round 1 records those entries beside a video-only
+  // ANDROID; round 2 confirms gone beside their replays;
+  // past the plain window a known video-only ANDROID_VR
+  // success makes IOS and then the producer candidates
+  // again, and both are fetched fresh while the main
+  // routes and ANDROID replay inside the long window.
+  let androidGone = false;
+  const cache = makeCache(100);
+  const { svc, called: calls } = recordingService(
+    async (id, name) => {
+      if (name === 'ANDROID') return androidGone ? gone() : videoOnlyData(name);
+      return gone();
+    },
+    { cache, failureCacheMs: 250, longFailureCacheMs: 10_000 }
+  );
+  const first = await svc.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [300]);
+  await realSleep(150); // the ANDROID success lapses; the plain entries stand
+  androidGone = true;
+  calls.length = 0;
+  await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 404);
+  assert.deepEqual(calls, ['ANDROID'],
+    'main routes replay, ANDROID confirms gone, IOS is not a candidate, the producer replays known-only');
+  await realSleep(350); // past the IOS/producer plain window, inside the gone long window
+  cache.set('android_vr:ABCDEFGHIJK', videoOnlyData('ANDROID_VR'), {
+    ttlMs: 60_000,
+    storedAt: nowMs(),
+  });
+  calls.length = 0;
+  const result = await svc.getStreams('ABCDEFGHIJK');
+  assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [248]);
+  assert.deepEqual(calls, ['IOS', 'IOS_PRODUCER'],
+    'IOS and the producer kept the plain window and are re-asked; main/ANDROID replay the long window');
 });
 
 test('failure entries keep completion order in the LRU', async () => {
-  // Round A records ANDROID_VR, VISIONOS and IOS failures in
-  // completion order, once each as they complete. If round
+  // Round A records ANDROID_VR, VISIONOS and ANDROID failures
+  // in completion order, once each as they complete (IOS is
+  // not a candidate, no source having answered ok; the
+  // producer answers). If round
   // end recorded them again in route order, the next video's
   // entry would evict VISIONOS instead of the oldest,
   // ANDROID_VR.
@@ -1180,7 +1306,7 @@ test('failure entries keep completion order in the LRU', async () => {
           return refused();
         }
         if (name === 'ANDROID_VR') return gone();
-        if (name === 'IOS') return refused();
+        if (name === 'ANDROID') return refused();
         return okData(name); // IOS_PRODUCER
       }
       if (name === 'VISIONOS') return refused();
@@ -1196,18 +1322,21 @@ test('failure entries keep completion order in the LRU', async () => {
   calls.length = 0;
   await svc.getStreams('ABCDEFGHIJK');
   // VISIONOS replays (its hit touches it newest), ANDROID_VR
-  // is re-fetched, and that insert evicts IOS before its own
-  // attempt. Had round end churned the order, the
-  // evicted entry would have been VISIONOS instead.
-  assert.deepEqual(calls, ['ANDROID_VR', 'IOS'], 'ANDROID_VR was evicted first; VISIONOS replayed');
+  // is re-fetched, and that insert evicts ANDROID before its
+  // own attempt, so ANDROID is re-fetched too. Had round end
+  // churned the order, the evicted entry would have been
+  // VISIONOS instead.
+  assert.deepEqual(calls, ['ANDROID_VR', 'ANDROID'], 'ANDROID_VR was evicted first; VISIONOS replayed');
 });
 
-test('failure-cache hits touch LRU order; a gone round puts them on the long window', async () => {
-  // VISIONOS/IOS hit entries are touched newest by the gone
-  // round, so the next video's entry evicts the unrelated
-  // entry between them instead. As adaptive 404s in a gone
-  // round they take the long window from their failure
-  // moment, so they outlast the plain window.
+test('a failure-cache hit touches LRU order; a gone round puts it on the long window', async () => {
+  // The VISIONOS hit entry is touched newest by the gone
+  // round, so the entries inserted around it evict the
+  // older ANDROID and IOS entries and then the unrelated
+  // entry instead.
+  // As a main-route 404 in a gone round it takes the long
+  // window from its failure moment, so it outlasts the
+  // plain window.
   let vrGone = false;
   const calls = [];
   const svc = makeService(
@@ -1228,7 +1357,7 @@ test('failure-cache hits touch LRU order; a gone round puts them on the long win
       cache: makeCache(400),
     }
   );
-  await svc.getStreams('ABCDEFGHIJK'); // VISIONOS + IOS 404 entries
+  await svc.getStreams('ABCDEFGHIJK'); // VISIONOS, ANDROID and IOS 404 entries beside live ANDROID_VR
   await svc.getStreams('LMNOPQRSTUV'); // an unrelated refusal entry between
   await realSleep(600); // cached success lapses; failure entries stand
   vrGone = true;
@@ -1236,11 +1365,11 @@ test('failure-cache hits touch LRU order; a gone round puts them on the long win
   await svc.getStreams('MNOPQRSTUVW'); // one more entry: evicts the oldest
   calls.length = 0;
   await assert.rejects(() => svc.getStreams('ABCDEFGHIJK'), { code: 404, cached: true });
-  assert.deepEqual(calls, [], 'the touched hit entries survived eviction and replay');
+  assert.deepEqual(calls, [], 'the touched hit entry survived eviction and replays');
   await realSleep(1000); // past their original plain window
   calls.length = 0;
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 404);
-  assert.deepEqual(calls, [], 'the gone round put the hits on the long window');
+  assert.deepEqual(calls, [], 'the gone round put the hit on the long window');
 });
 
 test('error priority: refusal, HTTP refusal, then 404 only when every route 404s', async () => {
@@ -1259,50 +1388,59 @@ test('error priority: refusal, HTTP refusal, then 404 only when every route 404s
       { session }
     ).getStreams('ABCDEFGHIJK');
 
+  // IOS is not a candidate in these all-failure rounds (no
+  // source answered ok), so the attempted routes are the
+  // main routes, ANDROID and the producer.
   // LOGIN_REQUIRED anywhere beats every other failure.
-  await rejectsCode(() => run({ VISIONOS: gone, ANDROID_VR: httpRefusal(403), IOS: gone, IOS_PRODUCER: refused }), 403);
+  await rejectsCode(() => run({ VISIONOS: gone, ANDROID_VR: httpRefusal(403), ANDROID: gone, IOS_PRODUCER: refused }), 403);
   // Otherwise an HTTP-level refusal beats a 404 and a plain
   // 502 -- the plain 502 first in route order, so only the
-  // HTTP-refusal priority, not the order, surfaces it.
+  // HTTP-refusal priority, not the order, surfaces it. The
+  // standing 429 also stops the producer send, so no
+  // producer answer stands beside it.
   await rejectsCodeMessage(
-    () => run({ VISIONOS: boom, ANDROID_VR: gone, IOS: httpRefusal(429), IOS_PRODUCER: gone }),
+    () => run({ VISIONOS: boom, ANDROID_VR: gone, ANDROID: httpRefusal(429), IOS_PRODUCER: gone }),
     502, 'upstream HTTP 429');
   // The same for an HTTP-level 403 beside a plain 502.
   await rejectsCodeMessage(
-    () => run({ VISIONOS: boom, ANDROID_VR: gone, IOS: httpRefusal(403), IOS_PRODUCER: gone }),
+    () => run({ VISIONOS: boom, ANDROID_VR: gone, ANDROID: httpRefusal(403), IOS_PRODUCER: gone }),
     502, 'upstream HTTP 403');
   // A 404/502 mix is a 502 whichever route said what: the
   // first route's answer does not decide it.
   await rejectsCodeMessage(
-    () => run({ VISIONOS: boom, ANDROID_VR: gone, IOS: gone, IOS_PRODUCER: gone }), 502, 'boom');
+    () => run({ VISIONOS: boom, ANDROID_VR: gone, ANDROID: gone, IOS_PRODUCER: gone }), 502, 'boom');
   await rejectsCodeMessage(
-    () => run({ VISIONOS: gone, ANDROID_VR: boom, IOS: boom, IOS_PRODUCER: boom }), 502, 'boom');
+    () => run({ VISIONOS: gone, ANDROID_VR: boom, ANDROID: boom, IOS_PRODUCER: boom }), 502, 'boom');
   // A no-status failure beside 404s is not gone: it surfaces
   // over the 404s, while losing to a plain 502 record.
   const noStatus = () => {
     throw httpError(502, 'upstream timeout', { sessionResolutionTimeout: true });
   };
   await rejectsCodeMessage(
-    () => run({ VISIONOS: noStatus, ANDROID_VR: gone, IOS: gone, IOS_PRODUCER: gone }),
+    () => run({ VISIONOS: noStatus, ANDROID_VR: gone, ANDROID: gone, IOS_PRODUCER: gone }),
     502, 'upstream timeout');
   await rejectsCodeMessage(
-    () => run({ VISIONOS: noStatus, ANDROID_VR: boom, IOS: gone, IOS_PRODUCER: gone }),
+    () => run({ VISIONOS: noStatus, ANDROID_VR: boom, ANDROID: gone, IOS_PRODUCER: gone }),
     502, 'boom');
   // Age before region across routes, as within one answer:
   // a region 404 first in route order must not hide the age
-  // restriction IOS confirmed.
+  // restriction ANDROID confirmed (the both-main-404
+  // ANDROID send rides the region restriction).
   const region = () => ({
     playabilityStatus: { status: 'UNPLAYABLE', reason: 'not available in your country' },
   });
   await rejectsCodeMessage(
-    () => run({ VISIONOS: region, ANDROID_VR: gone, IOS: ageRestricted, IOS_PRODUCER: gone }),
+    () => run({ VISIONOS: region, ANDROID_VR: gone, ANDROID: ageRestricted, IOS_PRODUCER: gone }),
     403, 'age');
-  // Every attempted route 404: the gone answer.
-  await rejectsCode(() => run({ VISIONOS: gone, ANDROID_VR: gone, IOS: gone, IOS_PRODUCER: gone }), 404);
+  // Every attempted route 404: the gone answer (gone
+  // confirmed stops the producer send, so its answer here
+  // is never spent).
+  await rejectsCode(() => run({ VISIONOS: gone, ANDROID_VR: gone, ANDROID: gone, IOS_PRODUCER: gone }), 404);
   // Both main routes refused, but refresh hands the same
   // generation back: the retry loop stops there instead of
   // re-asking the refused routes on the session that just
-  // refused them. Each route is fetched exactly once.
+  // refused them. Each attempted route is fetched exactly
+  // once (IOS is not a candidate, no source answered ok).
   const { svc: sameSessionSvc, called: sameSessionCalls } = recordingService(
     async () => refused(),
     { session }
@@ -1310,7 +1448,7 @@ test('error priority: refusal, HTTP refusal, then 404 only when every route 404s
   await rejectsCode(() => sameSessionSvc.getStreams('ABCDEFGHIJK'), 403);
   assert.deepEqual(
     sameSessionCalls,
-    ['VISIONOS', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'],
+    ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS_PRODUCER'],
     'a same-generation refresh ends the retry loop without re-fetching'
   );
 });
@@ -1321,7 +1459,10 @@ test('partial and complete-beside-failure results carry a bounded body-cache win
     return okData(name);
   }, { session: sessionStub({ refreshVisitorId: () => null }) });
   const partial = await svc.getStreams('ABCDEFGHIJK');
-  // A partial set beside a fresh refusal whose background
+  // VISIONOS whole with HLS beside a refused ANDROID_VR is
+  // partial (no whole surround source; ANDROID is not a
+  // candidate, VISIONOS having answered ok with no group
+  // missing). A partial set beside a fresh refusal whose background
   // replacement may delete its failure entry is not
   // body-cached: holding it would answer past the landing.
   assert.equal(partial.bodyCacheUntilAt, null);
@@ -1333,7 +1474,7 @@ test('partial and complete-beside-failure results carry a bounded body-cache win
   // A complete set beside a failed route is bounded by that
   // failure window all the same.
   const completeSvc = makeService(
-    visionosRefusedOthersOk,
+    visionosRefusedCompleteViaFallbacks,
     { session: sessionStub({ refreshVisitorId: () => null }) }
   );
   const completeBesideFailure = await completeSvc.getStreams('ABCDEFGHIJK');
@@ -1350,7 +1491,11 @@ test('partial and complete-beside-failure results carry a bounded body-cache win
     return okData(name);
   });
   const retried = await retrySvc.getStreams('ABCDEFGHIJK');
-  assert.ok(retried.bodyCacheUntilAt > nowMs());
+  // The retry rescue is partial beside the ANDROID_VR 404
+  // (no whole surround source), bounded by that plain
+  // failure window rather than not body-cached at all.
+  assert.ok(retried.bodyCacheUntilAt - nowMs() > 0 &&
+    retried.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs);
 });
 
 test('a source stating non-positive expiresInSeconds is a failed fetch', async () => {
@@ -1359,7 +1504,8 @@ test('a source stating non-positive expiresInSeconds is a failed fetch', async (
     return okData(name);
   });
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(called.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS'], 'IOS takes the expired source\u2019s place');
+  assert.deepEqual(called.sort(), ['ANDROID', 'ANDROID_VR', 'IOS', 'VISIONOS'],
+    'ANDROID takes the expired source\u2019s place, then IOS for the missing HLS');
   assert.equal(payload.expiresInSeconds, 3600);
   // The failure is failure-cached and the success response-cached:
   // a repeat spends no upstream fetch.
@@ -1367,19 +1513,23 @@ test('a source stating non-positive expiresInSeconds is a failed fetch', async (
   await svc.getStreams('ABCDEFGHIJK');
   assert.equal(called.length, after);
 
-  // Every source expired (negative values included): 502, the
-  // IOS_PRODUCER is tried, and repeats replay the failure cache.
+  // Every attempted source expired (negative values
+  // included): 502, the producer is tried (IOS is not a
+  // candidate, no source having answered ok), and repeats
+  // replay the failure cache.
   const { svc: allExpired, called: fetches } = recordingService(async (id, name) => okData(name, '-10'));
   await rejectsCode(() => allExpired.getStreams('ABCDEFGHIJK'), 502);
   const afterFail = fetches.length;
-  assert.equal(afterFail, 4, 'all four clients were tried once each');
+  assert.equal(afterFail, 4, 'main routes, ANDROID and the producer were tried once each');
   await assert.rejects(() => allExpired.getStreams('ABCDEFGHIJK'), { code: 502, cached: true });
   assert.equal(fetches.length, afterFail, 'repeat served from the failure cache');
 });
 
 test('partial set with no failed source still gets only a short body-cache window', async () => {
-  // Both main routes answer video-only: no failure at all, but the
-  // set is partial and must not be body-cached for the sources'
+  // Every route answers video-only (ANDROID for the missing
+  // group, IOS for the missing HLS, the producer for the
+  // still-missing group): no failure at all, but the set is
+  // partial and must not be body-cached for the sources'
   // full remaining lifetime.
   const svc = makeService(async (id, name) => videoOnlyData(name), {
     failureCacheMs: 1200,
@@ -1393,7 +1543,7 @@ test('partial set with no failed source still gets only a short body-cache windo
 
 test('the failure cache evicts oldest past its cap', async () => {
   // Failure entries: 334 gone videos record three entries each
-  // (both main routes and IOS), past the 1,000-entry cap, so the
+  // (both main routes and ANDROID), past the 1,000-entry cap, so the
   // oldest video's main routes are evicted and re-fetched on its
   // repeat while a recent video still replays from the cache.
   const idOf = (n) => `V${String(n).padStart(10, '0')}`;
@@ -1520,8 +1670,8 @@ test('an upstream connection failure is recorded for the failure window', async 
     () => svc.getStreams('ABCDEFGHIJK'), 502, 'upstream request failed');
   assert.deepEqual(
     called.sort(),
-    ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS'],
-    'each route once'
+    ['ANDROID', 'ANDROID_VR', 'IOS_PRODUCER', 'VISIONOS'],
+    'main routes, ANDROID and the producer once each; IOS is not a candidate with no ok source'
   );
   called.length = 0;
   await rejectsCodeMessage(
@@ -1529,11 +1679,13 @@ test('an upstream connection failure is recorded for the failure window', async 
   assert.deepEqual(called, [], 'the repeat replays every route, spending nothing');
 });
 
-test('a complete set beside a failed source is body-cached only for the failure window', async () => {
-  // Whole VISIONOS beside an ANDROID_VR 404 is complete, but
-  // the 404 is believed only for its failure window: holding
-  // the body for the sources' full span would suppress the
-  // re-ask long past the moment the failure itself lapses.
+test('a set beside a failed source is body-cached only for the failure window', async () => {
+  // Whole VISIONOS stating HLS beside an ANDROID_VR 404 is
+  // partial (no whole surround source; ANDROID is not a
+  // candidate), and the 404 is believed only for its
+  // failure window: holding the body for the sources' full
+  // span would suppress the re-ask long past the moment
+  // the failure itself lapses.
   const vrGone = makeService(
     async (id, name) => {
       return name === 'ANDROID_VR' ? gone() : okData(name);
@@ -1543,12 +1695,12 @@ test('a complete set beside a failed source is body-cached only for the failure 
   const a = await vrGone.getStreams('ABCDEFGHIJK');
   assert.ok(
     a.bodyCacheUntilAt - nowMs() > 0 && a.bodyCacheUntilAt - nowMs() <= 1200,
-    `complete body bounded by the failure window: ${a.bodyCacheUntilAt - nowMs()}`
+    `body bounded by the failure window: ${a.bodyCacheUntilAt - nowMs()}`
   );
 
-  // Same beside a refusal: IOS whole replaces a refused
-  // VISIONOS, ANDROID_VR whole — complete, same bound.
-  const vosRefused = makeService(visionosRefusedOthersOk, {
+  // Same beside a refusal: ANDROID whole replaces a refused
+  // VISIONOS and IOS states HLS — complete, same bound.
+  const vosRefused = makeService(visionosRefusedCompleteViaFallbacks, {
     failureCacheMs: 1200,
     session: sessionStub({ refreshVisitorId: () => null }),
   });
@@ -1558,10 +1710,11 @@ test('a complete set beside a failed source is body-cached only for the failure 
     `complete body bounded by the refusal window: ${b.bodyCacheUntilAt - nowMs()}`
   );
 
-  // A failure with no record beside live sources has no
-  // window to bound by: no body cache at all, so the next
-  // request re-asks at once instead of holding a partial
-  // set for the sources' full span.
+  // A failure with no record beside live sources (ANDROID
+  // and IOS answering whole, HLS missing) has no window to
+  // bound by: no body cache at all, so the next request
+  // re-asks at once instead of holding a partial set for
+  // the sources' full span.
   const vosError = makeService(
     async (id, name) => {
       if (name === 'VISIONOS') throw new Error('internal boom');
@@ -1602,10 +1755,10 @@ test('failure entries leave on eviction, sweep and success deletion', async () =
   // next a refusal that lapses, and the budget holds two
   // entries: inserting a third sweeps the lapsed one, so
   // the live oldest entry is not evicted to make room.
-  // (The restriction charges 410 counted units -- key, its
-  // message and its kind -- and each refusal 279: key and
-  // message. The budget holds the restriction plus one
-  // refusal.)
+  // (The restriction charges 552 counted units -- key, its
+  // message, its kind and its error code -- and each refusal
+  // 421: key, message and error code. The budget holds the
+  // restriction plus one refusal.)
   const sweeping = makeService(
     async (id, name) => {
       calls.push(`${id}:${name}`);
@@ -1619,7 +1772,7 @@ test('failure entries leave on eviction, sweep and success deletion', async () =
       session: throttledBackgroundSession(),
       failureCacheMs: 200,
       longFailureCacheMs: 10_000,
-      failureCacheMaxCharge: 689,
+      failureCacheMaxCharge: 973,
     }
   );
   await sweeping.getStreams('LMNOPQRSTUV'); // live oldest entry
@@ -1688,7 +1841,7 @@ test('an over-budget 404 does not slide the standing entries', async () => {
   // ANDROID_VR's reason is so long its failure entry is over the
   // whole budget and never stored, so it is re-fetched every
   // round. Steady traffic must not slide the stored
-  // VISIONOS/IOS entries' gone window forever.
+  // VISIONOS/ANDROID entries' gone window forever.
   const { svc, called } = recordingService(
     async (id, name) => (name === 'ANDROID_VR' ? gone('x'.repeat(5000)) : gone()),
     { failureCacheMs: 200, longFailureCacheMs: 2000, failureCacheMaxCharge: 1000 }
@@ -1752,7 +1905,7 @@ test('a local-resource failure is not recorded and spends no additional fetch', 
   });
   const first = await svc.getStreams('ABCDEFGHIJK');
   assert.equal(first.payload.streams.video[0].itag, 248, 'ANDROID_VR alone answers');
-  assert.deepEqual(calls.sort(), ['ANDROID_VR', 'VISIONOS'], 'no IOS replacement fetch');
+  assert.deepEqual(calls.sort(), ['ANDROID_VR', 'VISIONOS'], 'no ANDROID/IOS replacement fetch');
   assert.ok(
     first.bodyCacheUntilAt - nowMs() > 0 &&
       first.bodyCacheUntilAt - nowMs() <= testConfig.failureCacheMs,
@@ -1762,8 +1915,8 @@ test('a local-resource failure is not recorded and spends no additional fetch', 
   await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(calls, ['VISIONOS'], 'the route is re-fetched, not replayed');
 
-  // Both main routes fail, one locally: no retry, IOS or
-  // producer fetch is spent on top of the local failure.
+  // Both main routes fail, one locally: no retry, ANDROID,
+  // IOS or producer fetch is spent on top of the local failure.
   const { svc: both, called: bothCalls } = recordingService(async (id, name) => {
     if (name === 'VISIONOS') {
       throw httpError(502, 'upstream response too large', { localResourceFailure: true });
@@ -1773,8 +1926,9 @@ test('a local-resource failure is not recorded and spends no additional fetch', 
   await rejectsCode(() => both.getStreams('ABCDEFGHIJK'), 403);
   assert.deepEqual(bothCalls.sort(), ['ANDROID_VR', 'VISIONOS']);
 
-  // IOS itself fails locally beside a missing group: the
-  // producer complement is not spent either.
+  // IOS itself fails locally beside a missing group (after
+  // ANDROID answered video-only): the producer complement
+  // is not spent either.
   const { svc: complement, called: complementCalls } = recordingService(async (id, name) => {
     if (name === 'IOS') {
       throw httpError(502, 'upstream response too large', { localResourceFailure: true });
@@ -1783,6 +1937,7 @@ test('a local-resource failure is not recorded and spends no additional fetch', 
   });
   const partial = await complement.getStreams('ABCDEFGHIJK');
   assert.ok(partial.payload.streams.video.length > 0);
+  assert.deepEqual(complementCalls, ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS']);
   assert.ok(!complementCalls.includes('IOS_PRODUCER'), 'no producer after a local failure');
 });
 
@@ -1814,9 +1969,9 @@ test('a retry ending in a local-resource failure does not leave the old refusal 
 
 test('the body deadline follows the round outcome, not the standing failure entry', async () => {
   // The refusal entry is over the whole failure-cache budget
-  // and never stored; the same round result must carry the
-  // same body deadline as when the entry stands.
-  const svc = makeService(visionosRefusedOthersOk, {
+  // and never stored; the same complete round result must
+  // carry the same body deadline as when the entry stands.
+  const svc = makeService(visionosRefusedCompleteViaFallbacks, {
     failureCacheMs: 1200,
     failureCacheMaxCharge: 1,
     session: sessionStub({ refreshVisitorId: () => null }),
@@ -1874,16 +2029,19 @@ test('a session-resolution timeout is not failure-cached: after landing, the rep
 });
 
 test('a partial set re-fetches only its non-whole sources past its bound', async () => {
-  // No failure at all: VISIONOS answers video-only and
+  // No failure at all: VISIONOS, ANDROID (the usual
+  // fallback, VISIONOS answering video-only) and IOS
+  // (the HLS-missing fallback) answer video-only and
   // ANDROID_VR whole, so the set is partial. Kept in the
   // fetch-result cache to the fetch TTL, the video-only
-  // source would reproduce the same partial set at every
+  // sources would reproduce the same partial set at every
   // body bound; dropped at assembly, every re-ask the body
-  // cache does not absorb would re-fetch it at once. It is
-  // kept only to the partial bound instead: a re-ask inside
-  // the bound fetches nothing, and past it only VISIONOS
-  // re-fetches, the whole ANDROID_VR answer standing as a
-  // fetch-cache hit. A complete set re-fetches nothing.
+  // cache does not absorb would re-fetch them at once.
+  // They are kept only to the partial bound instead: a
+  // re-ask inside the bound fetches nothing, and past it
+  // only the non-whole sources re-fetch, the whole
+  // ANDROID_VR answer standing as a fetch-cache hit. A
+  // complete set re-fetches nothing.
   const { svc, called: fetches } = recordingService(
     async (id, name) => (name === 'ANDROID_VR' ? okData(name) : videoOnlyData(name)),
     { failureCacheMs: 200, longFailureCacheMs: 200 }
@@ -1895,7 +2053,7 @@ test('a partial set re-fetches only its non-whole sources past its bound', async
   assert.deepEqual(fetches, [], 'inside the bound, the non-whole source is a fetch-cache hit');
   await realSleep(250);
   await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(fetches, ['VISIONOS'], 'past the bound, only the non-whole source is re-fetched');
+  assert.deepEqual(fetches, ['VISIONOS', 'ANDROID', 'IOS'], 'past the bound, only the non-whole sources are re-fetched');
 
   const whole = recordingService(async (id, name) => okData(name));
   await whole.svc.getStreams('ABCDEFGHIJK');

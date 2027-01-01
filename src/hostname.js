@@ -41,4 +41,4 @@ function isWellFormedHostname(hostname, { requireDot, allowUnderscore }) {
   );
 }
 
-module.exports = { isWellFormedHostname, bareHost, IPV4_RE };
+module.exports = { isWellFormedHostname, bareHost };

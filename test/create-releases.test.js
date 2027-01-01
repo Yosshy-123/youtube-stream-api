@@ -1669,7 +1669,7 @@ test('the CLI error path does not echo a hostile HEAD version', (t) => {
   assert.equal((result.stdout + result.stderr).trim().split('\n').length, 1);
 });
 
-test('HEAD is verified against main once, at the start of the run', async () => {
+test('HEAD is verified against main once, after the scan and before creation', async () => {
   // Main advancing after that one check does not stop the
   // run: the highest stable release is created with Latest.
   const fake = fakeRun({

@@ -1,5 +1,5 @@
 'use strict';
-// Client definitions pinned to their exact values: the four
+// Client definitions pinned to their exact values: the five
 // clients, their identities, versions, user agents and locale.
 
 const test = require('node:test');
@@ -10,7 +10,17 @@ test('client definitions are pinned to their exact values', () => {
   // The client identities are load-bearing (coverage, tracks and
   // URL behavior differ per client), so every field is pinned:
   // changing a version, user agent, device or locale must be a
-  // deliberate edit here, never a silent drift.
+  // deliberate edit here, never a silent drift. The definition
+  // order is pinned too (deepEqual alone would not see it):
+  // main routes, usual fallback, HLS-missing fallback, final
+  // fallback.
+  assert.deepEqual(Object.keys(CLIENTS), [
+    'visionos',
+    'android_vr',
+    'android',
+    'ios',
+    'ios_producer',
+  ]);
   assert.deepEqual(CLIENTS, {
     visionos: {
       clientIdHeader: '101',
@@ -37,6 +47,19 @@ test('client definitions are pinned to their exact values', () => {
         userAgent: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
         osName: 'Android',
         osVersion: '12L',
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+    android: {
+      clientIdHeader: '3',
+      context: {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        androidSdkVersion: 30,
+        userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
+        osName: 'Android',
+        osVersion: '11',
         hl: 'en',
         gl: 'US',
       },

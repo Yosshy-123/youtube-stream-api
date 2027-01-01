@@ -57,8 +57,7 @@ function limitConcurrency(fn, max) {
       lane.queue.length = 0;
       lane.head = 0;
     } else if (lane.head >= LANE_COMPACT_THRESHOLD_JOBS && lane.head * 2 >= lane.queue.length) {
-      // Not pinned by a test: the queue length is internal,
-      // and the only pin would be heap measurement.
+      // Not pinned by a test, as above.
       lane.queue.splice(0, lane.head);
       lane.head = 0;
     }

@@ -710,7 +710,7 @@ test('server wiring injects each config value into its one site', () => {
   // spelling faked beside a changed mapping states it
   // twice.
   assert.equal(countOf(server,
-    /ERR_HTTP_REQUEST_TIMEOUT: \[408, 'request timeout'\],/), 1,
+    /ERR_HTTP_REQUEST_TIMEOUT: \[408, 'request timeout', 'request_timeout'\],/), 1,
     'the documented 408 answer stays mapped');
   assert.equal(countOf(server, /\bERR_HTTP_REQUEST_TIMEOUT\b/), 1,
     'the 408 key is stated exactly once');
@@ -1623,6 +1623,7 @@ test('the contract tables state their structured cells', () => {
   const fieldTables = [
     [['id', 'string'], ['title', 'string | null'],
       ['duration', 'number | null'], ['expiresInSeconds', 'number'],
+      ['isLive', 'boolean'], ['hlsManifestUrl', 'string | null'],
       ['streams', 'object']],
     [['itag', 'number | null'], ['quality', 'string | null'],
       ['container', 'string'], ['codecs', 'string | null'],
@@ -1722,7 +1723,7 @@ test('the contract tables state their structured cells', () => {
     ['docs/ja/architecture.md', '## 取得経路', '経路の優先順位'],
   ]) {
     const routeNames = (text) =>
-      [...text.matchAll(/\b(VISIONOS|ANDROID_VR|IOS_PRODUCER|IOS)\b/g)]
+      [...text.matchAll(/\b(VISIONOS|ANDROID_VR|IOS_PRODUCER|ANDROID|IOS)\b/g)]
         .map((match) => match[1]);
     // A terminology bullet in the form the documents
     // use: - **Label**: in English, - **Label**： in
@@ -1732,7 +1733,7 @@ test('the contract tables state their structured cells', () => {
         line.startsWith(`- **${label}**：`));
     assert.deepEqual(
       sectionTableCells(rel, heading).map((row) => row[0]),
-      ['VISIONOS', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'],
+      ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS', 'IOS_PRODUCER'],
       `${rel} route table must state the routes in order`);
     // Every priority line under the label states the
     // same order: a restatement at the same order is
@@ -1743,7 +1744,7 @@ test('the contract tables state their structured cells', () => {
     for (const line of priorityLines) {
       assert.deepEqual(
         routeNames(line),
-        ['VISIONOS', 'IOS', 'ANDROID_VR', 'IOS_PRODUCER'],
+        ['VISIONOS', 'ANDROID', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'],
         `${rel} route priority order must stand as stated`);
     }
   }
@@ -2394,15 +2395,12 @@ test('the stated numeric constants agree with their sources', () => {
   }
   // The configuration and format-selection documents'
   // code-contract figures: the PORT maximum and the
-  // hostname and label limits, and the format-URL
-  // port, label and hostname limits, in both
-  // languages.
+  // proxy hostname and label limits, and the format-URL
+  // port and host-spelling limits, in both languages.
   for (const [configuration, formatSelection, forms] of [
     ['docs/configuration.md', 'docs/format-selection.md', {
       portMax: /(?:from 1|port \(1) to ([\d,]+)/g,
       hostnameLabel: /(?:hostname|label) longer than (\d+) characters\b/g,
-      hostname: /hostname longer than (\d+) characters\b/g,
-      label: /label of (\d+) characters or more\b/g,
       formatPort:
         /or (\d+) only \(a (\d+) with leading zeros such as `:0(\d+)` is also accepted as (\d+)(?:\.|\))/g,
       hostSpelling: /host as spelled, port spelling aside, is at most ([\d,]+) bytes\b/g,
@@ -2410,8 +2408,6 @@ test('the stated numeric constants agree with their sources', () => {
     ['docs/ja/configuration.md', 'docs/ja/format-selection.md', {
       portMax: /(?:で、1|ポート（1)〜([\d,]+)/g,
       hostnameLabel: /(\d+)文字を超える(?:ホスト名|ラベル)/g,
-      hostname: /(\d+)文字を超えるホスト名/g,
-      label: /(\d+)文字以上のラベル/g,
       formatPort:
         /(\d+)のみであること（`:0(\d+)` のような先行ゼロ付きの(\d+)も(\d+)として受理/g,
       hostSpelling: /ホストの表記は([\d,]+)バイト以下/g,
@@ -2422,10 +2418,6 @@ test('the stated numeric constants agree with their sources', () => {
     assertFigures(
       read(configuration), forms.hostnameLabel, [253, 63],
       `${configuration} hostname and label limits must stand as stated`);
-    assertFigures(read(formatSelection), forms.hostname, 253,
-      `${formatSelection} hostname limit must stand as stated`);
-    assertFigures(read(formatSelection), forms.label, 64,
-      `${formatSelection} label limit must stand as stated`);
     assertFigures(read(formatSelection), forms.hostSpelling, 167,
       `${formatSelection} host spelling limit must stand as stated`);
     const portStatements = [...read(formatSelection).matchAll(forms.formatPort)];
@@ -2662,7 +2654,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
     'src/app.js': ['createHandler', 'jsonResponseHeaders'],
     'src/async.js': ['raceAbort', 'raceAbortTimeout', 'sleep'],
     'src/cache.js': ['createTtlCache'],
-    'src/clients.js': ['android_vr', 'ios', 'ios_producer', 'visionos'],
+    'src/clients.js': ['android', 'android_vr', 'ios', 'ios_producer', 'visionos'],
     'src/clock.js': ['nowMs'],
     'src/coalesce.js': ['createCoalescer'],
     'src/config.js': [
@@ -2681,7 +2673,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       'abortError', 'failureRecord', 'failureRecordOf',
       'httpError', 'isAbortError', 'isHttpError',
     ],
-    'src/hostname.js': ['IPV4_RE', 'bareHost', 'isWellFormedHostname'],
+    'src/hostname.js': ['bareHost', 'isWellFormedHostname'],
     'src/limit.js': ['limitConcurrency'],
     'src/player.js': ['createPlayerClient'],
     'src/route.js': ['createRouteFetcher'],
@@ -2689,7 +2681,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
     'src/session.js': ['createSessionProvider', 'fetchSession', 'sameSession'],
     'src/streams.js': [
       'buildPayload', 'cacheablePlayerResponse',
-      'expiresInSecondsOf', 'streamGroups',
+      'expiresInSecondsOf', 'hlsManifestUrlOf', 'streamGroups',
     ],
     'scripts/check-syntax.js': ['TEST_FILE_RE', 'checkFiles', 'scanTree'],
     'scripts/check-version-bump.js': [
@@ -2714,8 +2706,8 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       'hangOnAbort', 'listen', 'raceTimeout', 'realSleep',
       'rejectsCode', 'rejectsCodeMessage', 'rejectsCodeMessageIncludes',
       'request', 'runSync', 'stubHttpRes', 'tempDir', 'testConfig',
-      'trackLiveTimers', 'trackSockets', 'waitFor', 'withDateOffset',
-      'withEnv', 'withFixedNow',
+      'trackLiveTimers', 'trackSockets', 'waitFor',
+      'withConsoleError', 'withDateOffset', 'withEnv', 'withFixedNow',
     ],
     'test-helpers/service.js': [
       'ageRestricted', 'audioFormat', 'countedEvictedBackgroundSession',
@@ -2723,7 +2715,7 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       'makeCache', 'makeRawService', 'makeService', 'okAnswer', 'okData',
       'recordingPlayer', 'recordingService', 'refused', 'sessionOf',
       'sessionStub', 'throttledBackgroundSession', 'videoOnlyData',
-      'visionosRefusedOthersOk',
+      'visionosRefusedOthersOk', 'withHls', 'withoutHls',
     ],
     'test-helpers/session.js': [
       'boundFetchSession', 'deferredProvider', 'fillBothDeferred',

@@ -13,23 +13,17 @@ For the endpoint, the response contract, and ordering, see the [API reference](a
 ## Deduplication and audio tracks
 
 - Video is identified by `itag` and audio by (`itag`, track), and duplicates are removed. A format with a missing `itag` has no identity and is not deduplicated; all such formats are listed.
-- If the same format exists on multiple routes, the copy from the route earlier in [route priority order](architecture.md#terminology) wins, with all of its fields. The exception is DRC: for audio, when the same identifiable format exists as both a loudness-adjusted (DRC) version and a regular version, only the regular version is returned, regardless of route priority; if only the DRC version exists, it is returned. DRC is judged by an `xtags` query parameter whose value, percent-decoded once and split on colons, has a segment exactly `drc=1`.
+- If the same format exists on multiple routes, the copy from the route earlier in [route priority order](architecture.md#terminology) wins, with all of its fields. The exception is DRC: for audio, when the same identifiable format exists as both a loudness-adjusted (DRC) version and a regular version, only the regular version is returned, regardless of route priority; if only the DRC version exists, it is returned. DRC is judged only from the query -- the text after the first `?` and before the fragment, split on `&` -- by an `xtags=` parameter whose value, percent-decoded once and split on colons, has a segment exactly `drc=1`; an `xtags` spelled in the path, inside another parameter's value, or in the fragment is not a parameter, an undecodable `xtags` value does not flag DRC, and another `xtags` parameter still can. Copies claiming no identity are all kept, DRC or not.
 - Language tracks and surround audio are included only when a route returning them succeeds and the entry passes the conditions below. Surround audio is usually itag 256 / 258 with `track: null`, but not every `track: null` entry is surround.
 
 ## Format URL conditions
 
-A URL is returned only if it satisfies all of the following (the host is checked after URL parsing; DNS results and redirect destinations are not validated, and there is no allowlist of public hostnames).
+A format URL, and the `hlsManifestUrl` manifest URL, is returned only if it satisfies all of the following (a plain lowercase dotted host spelling within the length bound below is judged as spelled, with no port; every other spelling is judged by its hostname after URL parsing. DNS results and redirect destinations are not validated). Only a subdomain of `googlevideo.com` is accepted: a format on any other host is dropped, so if upstream moves to a new host, every format is dropped until the accepted host follows.
 
-- It begins literally with `https://` (scheme case-insensitive, no leading whitespace), contains no CR or LF anywhere, parses as a URL, and has a hostname.
-- The authority contains no credentials, ASCII whitespace, or control characters, and no IDNA deviation characters (`ß`, `ẞ`, final sigma `ς`, U+200D, U+200C, including percent-encoded spellings). A backslash after the authority acts as the path delimiter, except that a backslash before the first `/`, `?`, or `#` with an `@` after it in that segment is excluded. The host as spelled, port spelling aside, is at most 167 bytes.
-- The host is not an IP literal.
-- It does not end with any of the following names (a trailing dot does not change the host for this check):
-  - `.local` / `.internal` / `.localdomain` / `.arpa` / `.lan` / `.home` / `.corp` / `.intranet`
-  - `.private` / `.onion` / `.i2p` / `.test` / `.invalid` / `.example` / `.alt` / `.localhost`
+- It begins with `https://` (scheme case-insensitive, no leading whitespace), contains no CR or LF anywhere, parses as a URL, and has a hostname.
+- The authority contains no credentials, ASCII whitespace, or control characters. A backslash after the authority acts as the path delimiter, except that a backslash before the first `/`, `?`, or `#` with an `@` after it in that segment is excluded. The host as spelled, port spelling aside, is at most 167 bytes.
+- The host is a subdomain of `googlevideo.com` (not `googlevideo.com` itself, and no trailing dot).
 - The port is omitted, empty (`https://host:/...`), or 443 only (a 443 with leading zeros such as `:0443` is also accepted as 443. Any other explicit port is excluded).
-- It is not a single-label name (including with a trailing dot).
-- It is not a name invalid as a DNS label (an empty label, an underscore, a label starting or ending with a hyphen, or a label of 64 characters or more).
-- It is not a hostname longer than 253 characters excluding the trailing dot. Label and hostname lengths are measured on the punycode form after URL parsing, not on the spelling as stated.
 
 A format whose MIME type is not in the following form is also excluded.
 

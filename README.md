@@ -97,7 +97,7 @@ drop those options. The response is a single JSON object (shown here abbreviated
 [Response example](#response-example) for the full shape):
 
 ```json
-{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"streams":{"video":[...],"audio":[...]}}
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 
 Stop the server with Ctrl+C. If startup fails because the port is in use or
@@ -209,6 +209,8 @@ audio entry; its first audio entry is audio with no track information.
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
   "expiresInSeconds": 21600,
+  "isLive": false,
+  "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
     "video": [
       { "itag": 315, "quality": "2160p60", "container": "webm", "codecs": "vp9",

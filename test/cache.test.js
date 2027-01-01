@@ -179,7 +179,7 @@ test('container- and scalar-heavy values are charged per node, not by string tex
   // memo). The per-node charge puts it over a 20,000 budget
   // on its own, so it is not stored and evicts nothing.
   const cache = wrapCache({ maxEntries: 100, maxCharge: 20_000 });
-  const normal = { formats: [{ itag: 137, url: 'https://x.example.com/v' }] };
+  const normal = { formats: [{ itag: 137, url: 'https://x.googlevideo.com/v' }] };
   cache.set('normal', normal);
   cache.set('nulls', Array.from({ length: 1_000 }, () => null));
   cache.set('objects', Array.from({ length: 1_000 }, () => ({})));
@@ -250,7 +250,7 @@ test('normal-sized entries are unaffected by the production counted-size budget'
     streamingData: {
       adaptiveFormats: Array.from({ length: 40 }, () => ({
         itag: 137,
-        url: `https://rr.example.com/videoplayback?${'x'.repeat(500)}`,
+        url: `https://rr.googlevideo.com/videoplayback?${'x'.repeat(500)}`,
         mimeType: 'video/mp4',
       })),
     },

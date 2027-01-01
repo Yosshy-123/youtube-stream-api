@@ -5,8 +5,6 @@
 // union; on identical format identity the earlier source wins,
 // except that a plain audio copy displaces a DRC copy.
 
-const { isWellFormedHostname, IPV4_RE } = require('./hostname');
-
 // Numeric fields arrive in one form each, measured upstream:
 // itag/width/height/fps/bitrate are JSON numbers (num), and
 // size/sampleRate/duration/expiresInSeconds are integer
@@ -55,18 +53,12 @@ const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 // (isUsableUrl's fast path).
 const PLAIN_AUTHORITY_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-// A final label the URL parser reads as an IPv4 number --
-// decimal or hex spelling -- is not a plain authority for
-// isUsableUrl's fast path: the parser rewrites 1.2.3 to
-// 1.2.0.3 and refuses a.123 outright, so its hostname is
-// not the spelling itself.
-const NUMERIC_FINAL_LABEL_RE = /(?:^|\.)(?:\d+|0x[0-9a-f]*)$/;
-
-// No host allowlist: isUsableUrl accepts a dotted DNS name
-// on the default port with no userinfo or IP literal, and
-// rejects non-public destinations.
-// Nothing in this code fixes the set of upstream hostnames, so
-// an allowlist would be an invented restriction. There is no
+// Host allowlist: isUsableUrl accepts only a subdomain of
+// googlevideo.com on the default port with no userinfo or
+// IP literal. A format on any other host is dropped, so a
+// stated URL cannot aim a client at another destination;
+// the cost is that an upstream move to a new host drops
+// every format until this list follows. There is no
 // format-count cap either: the response byte cap (player.js)
 // bounds what one source can state, and a cap would drop
 // formats upstream stated. The cost is synchronous shaping
@@ -233,7 +225,6 @@ function shapeAudio(formats) {
       trackId,
       trackLabel,
       bitrate,
-      // 0 default track, 1 untracked, 2 other tracked.
       rank: track?.audioIsDefault === true ? 0 : track === null ? 1 : 2,
       groupKey: trackId
         ? `id:${trackId}`
@@ -289,33 +280,12 @@ function shapeAudio(formats) {
 // zero usable formats as a failed fetch.
 //
 // URL conditions are the docs/format-selection.md contract.
-// Reason: clients fetch these URLs, so a non-public
-// destination would aim them at internal addresses. Raw
+// Reason: clients fetch these URLs, so only a googlevideo.com
+// subdomain is accepted as a destination. Raw
 // text is checked as well as the parsed URL: the parser
 // strips some control characters and treats backslash as a
 // delimiter, so such a spelling is not the URL it parses as.
-const NON_PUBLIC_LABELS = new Set([
-  'localhost', 'local', 'internal', 'localdomain', 'arpa', 'lan', 'home',
-  'corp', 'intranet', 'private', 'onion', 'i2p',
-  // Reserved special-use names (RFC 2606 / RFC 9476).
-  'test', 'invalid', 'example', 'alt',
-]);
-
-// The input is a parsed URL hostname, already lower-cased by
-// the parser.
-const isNonPublicHost = (hostname) => {
-  // Judge without one trailing dot, or "a.localhost." walks
-  // past the label check below. More dots fail the hostname
-  // judgment in isUsableUrl.
-  const host = hostname.replace(/\.$/, '');
-  // IP literals are refused outright, not judged by range. The
-  // parser brackets IPv6 and normalizes IPv4, so these two
-  // shapes are every literal.
-  if (host.startsWith('[') || IPV4_RE.test(host)) return true;
-  // A non-public final label, with a dot before it.
-  return host.includes('.') &&
-    NON_PUBLIC_LABELS.has(host.slice(host.lastIndexOf('.') + 1));
-};
+const isAllowedHost = (hostname) => hostname.endsWith('.googlevideo.com');
 
 const isUsableUrl = (url) => {
   if (typeof url !== 'string') return false;
@@ -345,55 +315,29 @@ const isUsableUrl = (url) => {
   if (backslash !== -1 && segment.indexOf('@', backslash) !== -1) return false;
   // A plain authority (PLAIN_AUTHORITY_RE) within the
   // 167-byte spelling bound below is judged by the
-  // non-public check alone: its percent-decoded form is
-  // itself, with no IDNA deviation character in it, its
-  // byte length is its length, and the parser reads its
-  // hostname as itself with no port, well-formed as
-  // spelled -- so the decoding, byte-length, parsing and
-  // hostname judgments below would each pass it, and only
-  // the non-public judgment can refuse it. Every other
+  // allowlist check alone: its byte length is its length,
+  // and the parser reads its hostname as itself with no
+  // port -- so the byte-length and parsing judgments below
+  // would each pass it, and only the allowlist judgment
+  // can refuse it. Every other
   // spelling takes those judgments unchanged. This is the
   // measured shape upstream states, and classification
   // runs once per format in a response the byte cap bounds
   // by size, not by format count: the full judgments per
   // format are the longest synchronous stretch a large
   // format list imposes.
-  if (
-    authority.length <= 167 &&
-    PLAIN_AUTHORITY_RE.test(authority) &&
-    !NUMERIC_FINAL_LABEL_RE.test(authority)
-  ) {
-    return !isNonPublicHost(authority);
+  if (authority.length <= 167 && PLAIN_AUTHORITY_RE.test(authority)) {
+    return isAllowedHost(authority);
   }
-  // The IDNA deviation characters are read as different
-  // hosts by reader: the URL parser applies UTS #46
-  // non-transitional processing (faß.de becomes
-  // xn--fa-hia.de), while IDNA2003 readers map ß to "ss"
-  // (fass.de), final sigma to sigma, and drop ZWJ/ZWNJ,
-  // naming a different registrable domain. Those characters
-  // alone are refused in the authority; other non-ASCII
-  // names (münchen.de) read as the same punycode under both,
-  // and the punycode spelling itself is ASCII. Past the
-  // authority, non-ASCII changes no destination. The
-  // percent-decoded authority is judged too: fa%C3%9F.de is
-  // decoded and then read the same divergent way. An
-  // authority that does not decode is judged as spelled;
-  // URL parsing rejects it below.
-  let decodedAuthority;
-  try {
-    decodedAuthority = decodeURIComponent(authority);
-  } catch {
-    decodedAuthority = authority;
-  }
-  if (/[ßẞς\u200c\u200d]/.test(decodedAuthority)) return false;
   // The host as spelled, port spelling aside, is at most 167
   // bytes: ffmpeg truncates a proxy CONNECT authority at 171
   // bytes, and ":443" needs four of them, so a longer spelling
   // loses port digits or the tail of the host itself and can
   // be made to end at a non-public suffix the full name only
-  // contains. The spelling's byte length is judged, not the
-  // parsed name's, so a long percent-escaped spelling of a
-  // short name is refused too: the cost is a valid long host
+  // contains before its allowed suffix. The spelling's byte
+  // length is judged, not the parsed name's, so a long
+  // percent-escaped spelling of a short name is refused
+  // too: the cost is a valid long host
   // dropped for one client's proxy path.
   if (Buffer.byteLength(authority.replace(/:\d*$/, '')) > 167) return false;
   let parsed;
@@ -402,17 +346,13 @@ const isUsableUrl = (url) => {
   } catch {
     return false;
   }
-  if (
-    // Only the default https port: ":443" parses empty, so any
-    // port still spelled is another service on that host.
-    parsed.port !== '' ||
-    isNonPublicHost(parsed.hostname)
-  ) {
-    return false;
-  }
-  // Well-formed and dotted (hostname.js): a single label could
-  // be expanded by search domains into an internal name.
-  return isWellFormedHostname(parsed.hostname, { requireDot: true, allowUnderscore: false });
+  // Only the default https port: ":443" parses empty, so any
+  // port still spelled is another service on that host. The
+  // allowlist fixes the registrable domain; the stated
+  // subdomain labels are not judged further, because no
+  // label shape or IDNA reading of them names a destination
+  // outside googlevideo.com.
+  return parsed.port === '' && isAllowedHost(parsed.hostname);
 };
 
 // Classify once per format object, memoized: URL validation is
@@ -470,6 +410,15 @@ function shapeMergedStreams(adaptiveSources) {
   return { video: shapeVideo(video), audio: shapeAudio(audio) };
 }
 
+// The HLS manifest URL one source states, judged by the
+// same URL conditions as a format URL (isUsableUrl): a
+// manifest on any other host is not returned. Null when the
+// source states none usable.
+const hlsManifestUrlOf = (data) => {
+  const url = data.streamingData?.hlsManifestUrl;
+  return isUsableUrl(url) ? url : null;
+};
+
 // service.js calls this only with at least one usable source.
 // Metadata falls back per field to later sources.
 function buildPayload(id, adaptiveSources) {
@@ -489,6 +438,18 @@ function buildPayload(id, adaptiveSources) {
     // Shortest-lived source bounds the merged set. Every source
     // here stated a usable lifetime (service.js filtered).
     expiresInSeconds: Math.min(...adaptiveSources.map(expiresInSecondsOf)),
+    // Upstream states videoDetails.isLive: true only while
+    // the broadcast is live; a regular video and an ended
+    // broadcast state no isLive at all. Any source stating
+    // true decides it, so a route that omits it cannot hide
+    // a live broadcast another route stated.
+    isLive: adaptiveSources.some((d) => d.videoDetails?.isLive === true),
+    // First source stating a usable HLS manifest URL; null
+    // when none does. Live playback uses this manifest; the
+    // adaptive formats of a live broadcast are its recording
+    // so far, not a following live edge.
+    hlsManifestUrl:
+      adaptiveSources.map(hlsManifestUrlOf).find((v) => v !== null) ?? null,
     streams,
   };
 }
@@ -496,7 +457,9 @@ function buildPayload(id, adaptiveSources) {
 // The cacheable copy of a player response: the retained
 // counterpart of the fields the entry builders, shaping and
 // buildPayload read (see the note at videoEntry). Retained
-// exactly: title/lengthSeconds, expiresInSeconds, and
+// exactly: title/lengthSeconds, isLive when stated true
+// (the only value buildPayload reads), expiresInSeconds, a
+// usable hlsManifestUrl, and
 // the usable adaptiveFormats (the fields shaping reads
 // for that format's kind, plus audioTrack
 // id/displayName/audioIsDefault on audio) — enough for
@@ -546,18 +509,24 @@ function cacheablePlayerResponse(data) {
     formats.push(copy);
   }
   const out = {
-    videoDetails: details ? copyScalarFields({}, details, ['title', 'lengthSeconds']) : {},
+    videoDetails: details
+      ? copyScalarFields({}, details, ['title', 'lengthSeconds'])
+      : {},
     streamingData: { adaptiveFormats: formats },
   };
+  if (details?.isLive === true) out.videoDetails.isLive = true;
   // The one caller (route.js) has already judged usable
   // streams and a valid stated lifetime, so streamingData
   // and its expiresInSeconds are present here.
   copyScalarFields(out.streamingData, data.streamingData, ['expiresInSeconds']);
+  const hlsManifestUrl = hlsManifestUrlOf(data);
+  if (hlsManifestUrl !== null) out.streamingData.hlsManifestUrl = hlsManifestUrl;
   return out;
 }
 
 module.exports = {
   buildPayload,
+  hlsManifestUrlOf,
   streamGroups,
   expiresInSecondsOf,
   cacheablePlayerResponse,

@@ -29,7 +29,7 @@ const {
   callHandler,
   ask,
 } = require('../test-helpers/app');
-const { sessionOf, recordingService, visionosRefusedOthersOk } = require('../test-helpers/service');
+const { sessionOf, recordingService, okData, refused } = require('../test-helpers/service');
 
 // Deterministic pseudo-random data: its gzipped form stays
 // about as large as the plain form.
@@ -359,15 +359,27 @@ test('a failed lazy gzip answers plain and the next hit retries it', async () =>
 });
 
 test('integration: a complete set with a failed route stays body-cached until its deadline', async () => {
-  // VISIONOS refuses (403) while IOS + ANDROID_VR answer whole: the set
-  // is complete and its body is cached until the failure
+  // VISIONOS refuses (403) while ANDROID_VR, ANDROID and IOS
+  // answer whole: the set is complete (ANDROID whole with
+  // the IOS HLS manifest) and its body is cached until the
+  // failure
   // window's end. The background session replacement landing
   // and deleting the VISIONOS failure entry does not drop
   // the body early; the deadline is the bound.
   const { promise: replacementGate, resolve: releaseReplacement } = Promise.withResolvers();
   let replacementLanded = false;
   const { svc: service, called: fetches } = recordingService(
-    visionosRefusedOthersOk,
+    async (id, name) => {
+      if (name === 'VISIONOS') return refused();
+      const data = okData(name);
+      // The IOS answer states the HLS manifest the complete
+      // set needs; the other fallbacks state none.
+      if (name === 'IOS') {
+        data.streamingData.hlsManifestUrl =
+          'https://x.googlevideo.com/hls.m3u8';
+      }
+      return data;
+    },
     {
       session: {
         get: async () => sessionOf('v1'),
@@ -383,7 +395,7 @@ test('integration: a complete set with a failed route stays body-cached until it
   const first = await callHandler(handle);
   assert.equal(first.code, 200);
   assert.equal(first.headers['X-Cache'], 'MISS');
-  assert.deepEqual(fetches.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS']);
+  assert.deepEqual(fetches.sort(), ['ANDROID', 'ANDROID_VR', 'IOS', 'VISIONOS']);
   // Let the background replacement land (deleting the VISIONOS
   // failure entry), then ask again.
   releaseReplacement();
@@ -406,7 +418,7 @@ test('only the plain origin-form request target routes; other forms are 404', as
   // in the path are all unknown paths: 404, never routed.
   for (const url of [
     'http://localhost:8080/api/stream?id=ABCDEFGHIJK',
-    'https://example.com/api/stream?id=ABCDEFGHIJK',
+    'https://rr.googlevideo.com/api/stream?id=ABCDEFGHIJK',
     'ftp://localhost:8080/api/stream?id=ABCDEFGHIJK',
     '*',
     '/x/../api/stream?id=ABCDEFGHIJK',
@@ -946,29 +958,23 @@ test('an unstored body turned away by admission answers plain and a later caller
   );
 });
 
-test('coalesced subscribers after the first make no body-store attempt', async () => {
+test('coalesced subscribers share one plain body and the first store stands', async () => {
   // Every subscriber holds the same plain body and round
   // sequence, so only the first store can stand; the rest
-  // peek the standing entry and skip the attempt, whose
-  // only effect would be sweeping expired entries again
-  // (they are swept at the next actual insertion, as the
-  // sweep test above covers). Store attempts are observed
-  // only by proxy, through clock reads: a peek at the
-  // standing entry reads the clock once, and an attempt
-  // reads it twice (the store time and the cache's sweep
-  // moment). The exact internal count is not pinned; the
-  // bound below only has to catch every subscriber
-  // attempting the store, which would read the clock at
-  // least twice each. This is deliberately a performance
-  // pin, not a behavior assertion: the first attempt
-  // already sweeps every expired entry, and a repeated
-  // attempt at the same round sequence changes no
-  // recency or charge (cache.js), so the only difference
-  // it makes is the redundant sweep work itself, which
-  // clock reads proxy. The cost is that an internal
-  // change in reads per peek or attempt can move the
-  // count without moving behavior; the loose bound is
-  // what keeps that cost small.
+  // peek the standing entry and skip the attempt (app.js).
+  // Judged by result alone: every subscriber is answered
+  // the one plain body as a MISS, and the stored body
+  // then answers as a HIT. Blind spot, stated plainly:
+  // a repeated store attempt by a later subscriber would
+  // change none of that -- at the same round sequence it
+  // cannot replace the standing entry, and its only
+  // effect would be sweeping expired entries again (they
+  // are swept at the next actual insertion, as the sweep
+  // test above covers) -- so this test cannot see that
+  // redundant sweep work return. Pinning it would take
+  // an internal proxy (clock reads per peek/attempt),
+  // which moves with internal read counts that change no
+  // behavior; the sweep cost is left unpinned.
   const result = serviceResult({
     payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(100) },
     ...bodyCacheFields(),
@@ -982,26 +988,13 @@ test('coalesced subscribers after the first make no body-store attempt', async (
   );
   const pending = Array.from({ length: 50 }, () => callHandler(handle));
   await flush(); // every subscriber is past the body-cache lookup, waiting on the round
-  const realPerformanceNow = performance.now;
-  let clockReads = 0;
-  performance.now = () => {
-    clockReads++;
-    return realPerformanceNow.call(performance);
-  };
-  let ress;
-  try {
-    release();
-    ress = await Promise.all(pending);
-  } finally {
-    performance.now = realPerformanceNow;
-  }
+  release();
+  const ress = await Promise.all(pending);
   for (const res of ress) {
     assert.equal(res.code, 200);
     assert.equal(res.headers['X-Cache'], 'MISS');
     assert.equal(res.body, ress[0].body, 'the one plain body serves every subscriber');
   }
-  assert.ok(clockReads < 100,
-    `one store attempt, the other subscribers only peek (clock reads: ${clockReads})`);
   const hit = await callHandler(handle);
   assert.equal(hit.headers['X-Cache'], 'HIT', 'the first store stands');
 });

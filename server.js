@@ -5,7 +5,7 @@
 // owns ordering; for audio, pick by track, not position alone).
 //
 // Route roles are in clients.js; when each route runs is
-// service.js's rules, stated there only.
+// service.js's rules.
 //
 // This file wires src/ together and owns the HTTP lifecycle
 // (listen, timeouts, warmup, shutdown).
@@ -406,7 +406,7 @@ server.on('checkContinue', handleRequest);
 // at the first such form), so deleting the guard passes
 // the suite; it stays because the flood shape it bounds
 // is the one the handler path cannot pause.
-function rawJsonAnswer(socket, code, message, allowGet = false) {
+function rawJsonAnswer(socket, code, message, errorCode, allowGet = false, omitBody = false) {
   // A call arriving on a socket that has already closed
   // must not recreate its entry: socketState would mint a
   // fresh one, trackInFlight would count this answer on
@@ -425,7 +425,7 @@ function rawJsonAnswer(socket, code, message, allowGet = false) {
   state.closeQueued = true;
   socket.pause();
   const startedAt = process.hrtime.bigint();
-  const body = JSON.stringify({ error: message });
+  const body = JSON.stringify({ error: message, code: errorCode });
   const headers = jsonResponseHeaders(startedAt, Buffer.byteLength(body), {
     cached: false,
     gzipped: false,
@@ -437,7 +437,12 @@ function rawJsonAnswer(socket, code, message, allowGet = false) {
     ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
     `Date: ${new Date().toUTCString()}`,
     '',
-    body,
+    // A HEAD upgrade answer carries the headers alone, with
+    // the would-be body's Content-Length, as Node's own HEAD
+    // handling does on the handler and 417 paths; the parser
+    // failure answer below sends its body, the request there
+    // not having been interpreted, so its method is unknown.
+    omitBody ? '' : body,
   ].join('\r\n');
   trackInFlight(socket, socket, 'finish');
   const send = () => socket.end(answer, () => socket.destroy());
@@ -449,13 +454,17 @@ function rawJsonAnswer(socket, code, message, allowGet = false) {
 // CONNECT is 405 with Allow: GET, unless discarded behind
 // a closing response: the method itself is not allowed here.
 server.on('connect', (req, socket) => {
-  rawJsonAnswer(socket, 405, 'method not allowed', true);
+  rawJsonAnswer(socket, 405, 'method not allowed', 'method_not_allowed', true);
 });
 // An upgrade (WebSocket, h2c, ...) is not implemented and
 // gets 501, unless discarded behind a closing response;
-// the method may be GET, so this is not a 405.
+// the method may be GET, so this is not a 405. A HEAD
+// upgrade answer omits the body (rawJsonAnswer).
 server.on('upgrade', (req, socket) => {
-  rawJsonAnswer(socket, 501, 'upgrade not supported');
+  rawJsonAnswer(
+    socket, 501, 'upgrade not supported', 'upgrade_not_supported',
+    false, req.method === 'HEAD'
+  );
 });
 // An Expect other than a lone 100-continue is not met,
 // whether Node routed it to checkExpectation or
@@ -484,7 +493,7 @@ function expectationFailed(req, res) {
   // and a foreign-Expect follower is discarded above.
   state.closeQueued = true;
   res.shouldKeepAlive = false;
-  const body = Buffer.from(JSON.stringify({ error: 'expectation failed' }));
+  const body = Buffer.from(JSON.stringify({ error: 'expectation failed', code: 'expectation_failed' }));
   res.writeHead(
     417,
     jsonResponseHeaders(process.hrtime.bigint(), body.length, {
@@ -503,13 +512,13 @@ server.on('checkExpectation', expectationFailed);
 // past requestTimeout (including while a handler wait is in
 // flight on that socket) -- and everything else is a 400.
 const CLIENT_ERROR_ANSWERS = {
-  HPE_HEADER_OVERFLOW: [431, 'request header fields too large'],
-  ERR_HTTP_REQUEST_TIMEOUT: [408, 'request timeout'],
+  HPE_HEADER_OVERFLOW: [431, 'request header fields too large', 'headers_too_large'],
+  ERR_HTTP_REQUEST_TIMEOUT: [408, 'request timeout', 'request_timeout'],
 };
 server.on('clientError', (err, socket) => {
-  const [code, message] =
-    CLIENT_ERROR_ANSWERS[err.code] ?? [400, 'bad request'];
-  rawJsonAnswer(socket, code, message);
+  const [code, message, errorCode] =
+    CLIENT_ERROR_ANSWERS[err.code] ?? [400, 'bad request', 'bad_request'];
+  rawJsonAnswer(socket, code, message, errorCode);
 });
 server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
 server.keepAliveTimeoutBuffer = KEEP_ALIVE_TIMEOUT_BUFFER_MS;
