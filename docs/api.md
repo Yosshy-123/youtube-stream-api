@@ -90,10 +90,12 @@ The following is an excerpt; the formats included and their values may change be
     ],
     "audio": [
       { "itag": 258, "container": "mp4", "codecs": "mp4a.40.2", "bitrate": 389665,
-        "sampleRate": 48000, "size": 30767611, "track": null,
+        "sampleRate": 48000, "channels": 6, "size": 30767611,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." },
       { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-        "sampleRate": 48000, "size": 10202210, "track": null,
+        "sampleRate": 48000, "channels": 2, "size": 10202210,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." }
     ]
   }
@@ -120,7 +122,7 @@ Video and audio are returned separately; combine `video` and `audio` for playbac
 | `video` | Entries whose MIME type is `video/*` | Best quality first (height → fps → bitrate); a `null` or negative height, fps, or bitrate counts as 0, so the two tie. **The first entry is the best by this criterion** |
 | `audio` | Entries whose MIME type is `audio/*`, including language tracks and surround audio as far as they could be fetched | The **leading group** first (`isDefault: true` entries in descending bitrate order, then audio with no track information in descending bitrate order), then the non-default tracks, ordered by each track's highest bitrate (ties by the track's first appearance among the fetched formats, including a DRC copy later displaced by its plain copy), in descending bitrate order within a track; non-default entries with track information but neither a non-empty `id` nor a non-empty `label` form a single group for this ordering, while such `isDefault: true` entries sort within the leading group by bitrate alone, and a `null` or negative bitrate counts as 0, so the two tie. **If there is an `isDefault: true` entry, the first entry is the best of those**; otherwise it is the best audio with no track information, or, if the leading group is empty, the best non-default-track entry |
 
-Not all language tracks are guaranteed even on success: tracks only on a route that was not tried, failed, or was excluded as expired are missing. Audio stating no track information (`track: null`) — the shape surround audio is expected in, though surround is not identified as such and not every `track: null` entry is surround — follows the default track's audio when there is any and can head the list when there is none. See [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks).
+Not all language tracks are guaranteed even on success: tracks only on a route that was not tried, failed, or was excluded as expired are missing. Audio stating no track information (`track: null`) — the shape surround audio is expected in, though not every `track: null` entry is surround; pick surround by `channels` (for example, 6), not by the absence of track information — follows the default track's audio when there is any and can head the list when there is none. See [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks).
 
 ### Video fields (video)
 
@@ -146,6 +148,7 @@ Not all language tracks are guaranteed even on success: tracks only on a route t
 | `codecs` | string \| null | Codec (for example, `mp4a.40.2`, `opus`); see [Format URL conditions](format-selection.md#format-url-conditions) |
 | `bitrate` | number \| null | Bitrate (bps) |
 | `sampleRate` | number \| null | Sample rate (Hz) |
+| `channels` | number \| null | Audio channel count as stated upstream (for example, 2 for stereo, 6 for surround); `null` when upstream does not state it as a finite number |
 | `size` | number \| null | File size (bytes) |
 | `track` | object \| null | Audio track information |
 | `url` | string | Stream URL (with an expiry) |
@@ -153,7 +156,7 @@ Not all language tracks are guaranteed even on success: tracks only on a route t
 #### track
 
 - For a video with multiple tracks, this holds the track ID, display name, and whether it is the default, in the form `{ "id": "en.4", "label": "English original", "isDefault": true }`.
-- It is `null` for entries stating no track information, whatever they carry; surround audio is not identified as such.
+- It is `null` for entries stating no track information, whatever they carry; surround audio is told apart by `channels`, not by `track`.
 - When `track` is present, any of `id` / `label` / `isDefault` whose upstream value is missing or of the wrong type (`id` and `label` are strings, `isDefault` is a boolean) is `null`. See [Missing track information](format-selection.md#missing-track-information).
 
 ## Usage examples
@@ -321,7 +324,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 - A field upstream did not provide is `null`, rather than the key being omitted. `url` is always present.
 - The string fields `title`, `quality`, `codecs`, and track `id` / `label` are returned as stated, empty and whitespace-only values included; only a non-string becomes `null`. `container` is the lowercased MIME subtype and `codecs` is extracted from the MIME type. A format whose `url` or MIME type does not meet [Format URL conditions](format-selection.md#format-url-conditions) is excluded entirely instead.
-- Numeric fields are each read in one form only. `itag`, `width`, `height`, `fps`, and `bitrate` are read as JSON numbers, and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `size`, and `sampleRate` are read as integer strings only: an integer string (digits, with an optional leading `-`) whose result is finite is read, and a JSON number there becomes `null`.
+- Numeric fields are each read in one form only. `itag`, `width`, `height`, `fps`, `bitrate`, and `channels` are read as JSON numbers, and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `size`, and `sampleRate` are read as integer strings only: an integer string (digits, with an optional leading `-`) whose result is finite is read, and a JSON number there becomes `null`.
   - In ordering, a `null` or negative height, fps, or bitrate counts as 0, so the two tie (see [The two `streams` groups](#the-two-streams-groups)).
 
 ## Compatibility and retries

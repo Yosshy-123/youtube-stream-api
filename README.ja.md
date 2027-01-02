@@ -208,10 +208,12 @@ URLは省略して表記しています。この例では既定トラックの�
     ],
     "audio": [
       { "itag": 258, "container": "mp4", "codecs": "mp4a.40.2", "bitrate": 389665,
-        "sampleRate": 48000, "size": 30767611, "track": null,
+        "sampleRate": 48000, "channels": 6, "size": 30767611,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." },
       { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-        "sampleRate": 48000, "size": 10202210, "track": null,
+        "sampleRate": 48000, "channels": 2, "size": 10202210,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." }
     ]
   }
@@ -222,7 +224,7 @@ URLは省略して表記しています。この例では既定トラックの�
 
 ```json
 { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-  "sampleRate": 48000, "size": 10202210,
+  "sampleRate": 48000, "channels": 2, "size": 10202210,
   "track": { "id": "en.4", "label": "English original", "isDefault": true },
   "url": "https://...googlevideo.com/videoplayback?..." }
 ```

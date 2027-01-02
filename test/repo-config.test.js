@@ -1377,7 +1377,8 @@ const fieldTables = [
     ['size', 'number | null'], ['url', 'string']],
   [['itag', 'number | null'], ['container', 'string'],
     ['codecs', 'string | null'], ['bitrate', 'number | null'],
-    ['sampleRate', 'number | null'], ['size', 'number | null'],
+    ['sampleRate', 'number | null'], ['channels', 'number | null'],
+    ['size', 'number | null'],
     ['track', 'object | null'], ['url', 'string']],
 ];
 test('repeated documentation examples and benchmarks agree', () => {

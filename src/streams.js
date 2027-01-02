@@ -6,9 +6,10 @@
 // except that a plain audio copy displaces a DRC copy.
 
 // Numeric fields arrive in one form each, measured upstream:
-// itag/width/height/fps/bitrate are JSON numbers (num), and
-// size/sampleRate/duration/expiresInSeconds are integer
-// strings (numText). The other arrival form is not read.
+// itag/width/height/fps/bitrate/channels are JSON numbers
+// (num), and size/sampleRate/duration/expiresInSeconds
+// are integer strings (numText). The other arrival form
+// is not read.
 // A finite JSON number is taken as stated, fraction and sign
 // included. An integer string is read only in that spelling,
 // a leading minus included and a leading plus not; a
@@ -121,6 +122,7 @@ function audioEntry({ f, mime, itag, bitrate, track, trackId, trackLabel }) {
     ...mime,
     bitrate,
     sampleRate: numText(f.audioSampleRate),
+    channels: num(f.audioChannels),
     size: numText(f.contentLength),
     track: track
       ? {
@@ -473,7 +475,7 @@ const VIDEO_FIELDS = [
 ];
 const AUDIO_FIELDS = [
   'itag', 'mimeType', 'bitrate', 'contentLength',
-  'audioSampleRate', 'url',
+  'audioSampleRate', 'audioChannels', 'url',
 ];
 const TRACK_FIELDS = ['id', 'displayName', 'audioIsDefault'];
 const copyScalarFields = (out, source, fields) => {

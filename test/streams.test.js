@@ -27,6 +27,7 @@ const fmt = (over) => ({
 const audioFmt = (over) => ({
   mimeType: 'audio/webm; codecs="opus"',
   audioSampleRate: '48000',
+  audioChannels: 2,
   bitrate: 140_000,
   url: 'https://rr.googlevideo.com/a',
   ...over,
@@ -56,7 +57,7 @@ const sourceData = wrap({
     fmt({ itag: 137, height: 1080, qualityLabel: '1080p' }),
     fmt({ itag: 137, height: 1080, qualityLabel: '1080p' }), // duplicate itag
     fmt({ itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', audioSampleRate: '44100', bitrate: 128_000 }),
-    fmt({ itag: 251, mimeType: 'audio/webm; codecs="opus"', audioSampleRate: '48000', bitrate: 160_000 }),
+    fmt({ itag: 251, mimeType: 'audio/webm; codecs="opus"', audioSampleRate: '48000', audioChannels: 6, bitrate: 160_000 }),
   ],
 });
 
@@ -67,6 +68,8 @@ test('buildPayload groups, sorts and deduplicates', () => {
   assert.deepEqual(p.streams.video.map((v) => v.itag), [137, 136]); // best first, dup removed
   assert.deepEqual(p.streams.audio.map((a) => a.itag), [251, 140]); // bitrate desc
   assert.equal(p.streams.audio[0].sampleRate, 48000);
+  assert.equal(p.streams.audio[0].channels, 6); // stated count as-is
+  assert.equal(p.streams.audio[1].channels, null); // unstated: null, key present
   assert.equal(p.streams.audio[0].track, null); // untracked source entries stay null
   assert.equal(p.streams.video[0].container, 'mp4');
   assert.equal(p.streams.video[0].size, 1000);
@@ -154,7 +157,7 @@ test('field types are enforced: numeric reading follows arriving type, wrong typ
       streamingData: {
         adaptiveFormats: [
           fmt({ itag: '137', width: '1920', height: '1080', fps: '30', bitrate: '4500000', qualityLabel: 1080 }),
-          audioFmt({ itag: '251', bitrate: '140000', audioTrack: { id: 7, displayName: null, audioIsDefault: true } }),
+          audioFmt({ itag: '251', bitrate: '140000', audioChannels: '6', audioTrack: { id: 7, displayName: null, audioIsDefault: true } }),
         ],
       },
     },
@@ -171,6 +174,7 @@ test('field types are enforced: numeric reading follows arriving type, wrong typ
   );
   assert.equal(p.streams.audio[0].itag, null);
   assert.equal(p.streams.audio[0].bitrate, null);
+  assert.equal(p.streams.audio[0].channels, null); // JSON-number field: string not read
   // A numeric track id is a wrong type: null, never stringified
   // into the string id "7" (see the grouping test below).
   assert.deepEqual(p.streams.audio[0].track, { id: null, label: null, isDefault: true });
@@ -344,9 +348,10 @@ test('missing source fields become null, never missing keys', () => {
   assert.equal(v.width, null);
   assert.equal(v.size, null);
   const a = p.streams.audio[0];
-  assert.deepEqual(Object.keys(a), ['itag', 'container', 'codecs', 'bitrate', 'sampleRate', 'size', 'track', 'url']);
+  assert.deepEqual(Object.keys(a), ['itag', 'container', 'codecs', 'bitrate', 'sampleRate', 'channels', 'size', 'track', 'url']);
   assert.equal(a.itag, null);
   assert.equal(a.sampleRate, null);
+  assert.equal(a.channels, null);
   // A track whose default flag the source omitted reports null, not a
   // fabricated false (explicit false stays false: see track test).
   const tracked = p.streams.audio.find((x) => x.track);
@@ -761,8 +766,8 @@ test('negative numeric fields are as stated; zero stays zero', () => {
       videoDetails: { title: 'T', lengthSeconds: '-5' },
       adaptiveFormats: [
         fmt({ itag: -137, width: -1920, height: -1080, fps: -30, bitrate: -1, contentLength: '-100' }),
-        audioFmt({ itag: 251, bitrate: -140000, audioSampleRate: '-48000', contentLength: '0' }),
-        audioFmt({ itag: 250, bitrate: null }),
+        audioFmt({ itag: 251, bitrate: -140000, audioSampleRate: '-48000', audioChannels: -6, contentLength: '0' }),
+        audioFmt({ itag: 250, bitrate: null, audioChannels: 0 }),
       ],
     }),
     wrap({ adaptiveFormats: [
@@ -775,6 +780,8 @@ test('negative numeric fields are as stated; zero stays zero', () => {
   assert.deepEqual([v.width, v.height, v.fps, v.bitrate, v.size], [-1920, -1080, -30, -1, -100]);
   const a = p.streams.audio.find((x) => x.itag === 251);
   assert.equal(a.sampleRate, -48000);
+  assert.equal(a.channels, -6);
+  assert.equal(p.streams.audio.find((x) => x.itag === 250).channels, 0);
   assert.equal(a.size, 0);
   // Height ordering reads a stated negative as no height
   // at all, tying the missing height beside it (fps and
@@ -1095,6 +1102,7 @@ test('cacheablePlayerResponse keeps only the fields shaping reads', () => {
           // Fields shaping reads only on audio are not
           // retained on a video format.
           audioSampleRate: '48000',
+          audioChannels: 6,
           audioTrack: { id: 'en.4', displayName: 'English', audioIsDefault: true },
           signatureCipher: 'z'.repeat(50_000),
           indexRange: { start: '0', end: '10' },
@@ -1137,7 +1145,7 @@ test('cacheablePlayerResponse keeps only the fields shaping reads', () => {
   assert.deepEqual(Object.keys(cacheable.streamingData.adaptiveFormats[2]).sort(),
     ['bitrate', 'contentLength', 'fps', 'height', 'itag', 'mimeType', 'qualityLabel', 'url', 'width']);
   assert.deepEqual(Object.keys(cacheable.streamingData.adaptiveFormats[3]).sort(),
-    ['audioSampleRate', 'audioTrack', 'bitrate', 'itag', 'mimeType', 'url']);
+    ['audioChannels', 'audioSampleRate', 'audioTrack', 'bitrate', 'itag', 'mimeType', 'url']);
   assert.ok(cacheable.streamingData.adaptiveFormats[1].url.length > 9_000, 'a long URL is kept as stated');
   // Shaping the cacheable copy gives the same payload as the original.
   assert.deepEqual(
@@ -1281,7 +1289,7 @@ test('fractional values are as stated in every numeric field, never rounded', ()
           bitrate: 4_000_000.5,
           contentLength: '1000.5',
         }),
-        audioFmt({ itag: 251, audioSampleRate: '48000.5', bitrate: 140_000.5 }),
+        audioFmt({ itag: 251, audioSampleRate: '48000.5', audioChannels: 2.5, bitrate: 140_000.5 }),
       ],
     }),
   ]);
@@ -1298,6 +1306,7 @@ test('fractional values are as stated in every numeric field, never rounded', ()
   assert.equal(video.bitrate, 4_000_000.5);
   assert.equal(video.size, null);
   assert.equal(p.streams.audio[0].bitrate, 140_000.5);
+  assert.equal(p.streams.audio[0].channels, 2.5);
   // A decimal spelling is not an integer string in any field.
   const whole = buildPayload('ABCDEFGHIJK', [
     wrap({

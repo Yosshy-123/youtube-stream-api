@@ -77,10 +77,12 @@ YouTube URLからIDを取り出す場合は、11文字のID（例えばwatch URL
     ],
     "audio": [
       { "itag": 258, "container": "mp4", "codecs": "mp4a.40.2", "bitrate": 389665,
-        "sampleRate": 48000, "size": 30767611, "track": null,
+        "sampleRate": 48000, "channels": 6, "size": 30767611,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." },
       { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-        "sampleRate": 48000, "size": 10202210, "track": null,
+        "sampleRate": 48000, "channels": 2, "size": 10202210,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." }
     ]
   }
@@ -95,7 +97,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（例えばwatch URL
 | `title` | string \| null | 動画タイトル。[経路の優先順位](architecture.md#用語)で、組み立て時点で有効な経路のうち最初に空でない文字列を述べる経路の値をそのまま使います。空文字列だけの場合は `""`、どれもなければ `null` |
 | `duration` | number \| null | 秒単位の長さ。`title` と同じ順序で、使える値を述べる最初の経路へフォールバックします。0や負の値も述べた値としてそのまま返し、後行の経路へはフォールバックしません。使える値がなければ `null` |
 | `isLive` | boolean | 組み立て時点で有効な経路のいずれかが `videoDetails.isLive` を真偽値の `true` として述べる場合は `true`。欠損、`false`、真偽値でない値はライブ配信を述べないため、通常の動画と終了した配信では `false` であり、1つの経路が `true` を述べれば、述べていない別の経路より優先して決まります |
-| `hlsManifestUrl` | string \| null | 組み立て時点で有効な経路のうち、経路優先順位で最初に使えるHLSマニフェストURLを述べた経路の値。[形式URLの条件](format-selection.md#形式urlの条件)で判定し、どの経路も述べなければ `null`。ライブ再生はこのマニフェストを使います |
+| `hlsManifestUrl` | string \| null | 組み立て時点で有効な経路のうち、経路の優先順位で最初に使えるHLSマニフェストURLを述べた経路の値。[形式URLの条件](format-selection.md#形式urlの条件)で判定し、どの経路も述べなければ `null`。ライブ再生はこのマニフェストを使います |
 | `streams` | object | ストリーム一覧（下記の2グループ） |
 
 ### `streams` の2グループ
@@ -107,7 +109,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（例えばwatch URL
 | `video` | MIMEタイプが `video/*` のエントリ | 画質の良い順（高さ → fps → ビットレート）。`null` または負の高さ・fps・ビットレートは0として数え、同点になります。**先頭のエントリがこの基準で最良です** |
 | `audio` | MIMEタイプが `audio/*` のエントリ。取得できた範囲で言語トラックとサラウンド音声を含みます | **先頭群**が先（`isDefault: true` のエントリをビットレート降順、次にトラック情報のない音声をビットレート降順）、その後に非既定トラックが、各トラックの最大ビットレート降順（同点は、通常版に置き換えられるDRC版も含め、取得した形式の中でそのトラックが最初に現れた順）に続き、トラック内はビットレート降順です。トラック情報はあるが空でない `id` も空でない `label` もない非既定エントリは、この順序上1グループとして扱います。そうした `isDefault: true` のエントリは、先頭群の中でビットレートのみで並びます。`null` または負のビットレートは0として数え、同点になります。**`isDefault: true` のエントリがあれば、先頭はその中で最良のものです**。なければトラック情報のない最良の音声、先頭群が空なら非既定トラックの最良のエントリです |
 
-成功してもすべての言語トラックが揃うとは限りません。試されなかった・失敗した・期限切れ除外された経路にだけあるトラックは欠けます。トラック情報を述べない音声（`track: null`。サラウンド音声はその形で現れる想定ですが、サラウンドとして識別はせず、`track: null` のエントリがすべてサラウンドであるとは限りません）は、既定トラックの音声があればその後ろに来て、なければ先頭になり得ます。[重複排除と音声トラック](format-selection.md#重複排除と音声トラック)を参照してください。
+成功してもすべての言語トラックが揃うとは限りません。試されなかった・失敗した・期限切れ除外された経路にだけあるトラックは欠けます。トラック情報を述べない音声（`track: null`。サラウンド音声はその形で現れる想定ですが、`track: null` のエントリがすべてサラウンドであるとは限りません。サラウンドはトラック情報の有無ではなく `channels`（例：6）で選んでください）は、既定トラックの音声があればその後ろに来て、なければ先頭になり得ます。[重複排除と音声トラック](format-selection.md#重複排除と音声トラック)を参照してください。
 
 ### 映像フィールド（video）
 
@@ -133,6 +135,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（例えばwatch URL
 | `codecs` | string \| null | コーデック（例：`mp4a.40.2`、`opus`）。[形式URLの条件](format-selection.md#形式urlの条件)参照 |
 | `bitrate` | number \| null | ビットレート（bps） |
 | `sampleRate` | number \| null | サンプルレート（Hz） |
+| `channels` | number \| null | 上流が述べた音声チャンネル数（例：ステレオは2、サラウンドは6）。上流が有限の数値で述べなければ `null` |
 | `size` | number \| null | ファイルサイズ（バイト） |
 | `track` | object \| null | 音声トラック情報 |
 | `url` | string | ストリームURL（有効期限付き） |
@@ -140,7 +143,7 @@ YouTube URLからIDを取り出す場合は、11文字のID（例えばwatch URL
 #### track
 
 - 複数トラックの動画では、トラックID、表示名、既定かどうかを `{ "id": "en.4", "label": "English original", "isDefault": true }` の形で保持します。
-- トラック情報を述べないエントリでは、何を運んでいても `null` です。サラウンド音声をそれとして識別することはありません。
+- トラック情報を述べないエントリでは、何を運んでいても `null` です。サラウンド音声は `track` ではなく `channels` で見分けます。
 - `track` が存在する場合でも、上流の値が欠損または型違いの `id` / `label` / `isDefault` は `null` です（`id` と `label` は文字列、`isDefault` は真偽値）。[トラック情報の欠損](format-selection.md#トラック情報の欠損)を参照してください。
 
 ## 利用例
@@ -290,7 +293,7 @@ curl -q -g --fail -L --proto =https --proto-redir =https -H 'Range: bytes=0-' -o
 
 - 上流が提供しなかったフィールドは、キーを省略するのではなく `null` です。`url` は常に存在します。
 - 文字列フィールド `title`、`quality`、`codecs`、トラックの `id` / `label` は、空や空白のみの値を含め述べられたまま返します。文字列でない場合だけ `null` です。`container` は小文字化したMIMEサブタイプで、`codecs` はMIMEタイプから抽出します。`url` やMIMEタイプが[形式URLの条件](format-selection.md#形式urlの条件)を満たさない形式は、代わりに全体が除外されます。
-- 数値フィールドはそれぞれ1つの形式だけで読みます。`itag`、`width`、`height`、`fps`、`bitrate` はJSON数値として読み、有限の数値は負の値や小数を含めそのまま返します。そこに文字列があれば `null` です。`duration`、`size`、`sampleRate` は整数文字列としてだけ読みます。結果が有限の整数文字列（数字に任意の先行 `-`）を読み、そこにJSON数値があれば `null` です。
+- 数値フィールドはそれぞれ1つの形式だけで読みます。`itag`、`width`、`height`、`fps`、`bitrate`、`channels` はJSON数値として読み、有限の数値は負の値や小数を含めそのまま返します。そこに文字列があれば `null` です。`duration`、`size`、`sampleRate` は整数文字列としてだけ読みます。結果が有限の整数文字列（数字に任意の先行 `-`）を読み、そこにJSON数値があれば `null` です。
   - 並び順では、`null` または負の高さ・fps・ビットレートは0として数え、同点になります（[`streams` の2グループ](#streams-の2グループ)参照）。
 
 ## 互換性と再試行
