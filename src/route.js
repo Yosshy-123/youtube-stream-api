@@ -38,7 +38,7 @@
 // successes. Only validated answers enter the fetch-result
 // cache. Both caches are cache.js's one cache; the failure
 // cache is charged over the record's retained strings
-// (message, restriction kind), never truncated.
+// (message, restriction kind, error code), never truncated.
 //
 // A known-only attempt (service.js's send gates) reads the
 // two caches in the same order and resolves to null where
@@ -79,6 +79,54 @@ const AGE_STATUSES = new Set(['AGE_VERIFICATION_REQUIRED', 'CONTENT_CHECK_REQUIR
 // changing these patterns silently unclassifies restrictions.
 const AGE_REASON_RE = /confirm your age|age-restricted|inappropriate/i;
 const REGION_REASON_RE = /in your country|in your region|region-restricted/i;
+// The stated bot-check wording, as measured on a
+// LOGIN_REQUIRED answer; no other spelling of it is read,
+// and on any other status it does not name the error code
+// (the outward status there is that status's own, so a
+// bot_check code would not carry the documented 403).
+const BOT_REASON_RE = /confirm you’re not a bot/i;
+
+// One server-log line per new upstream failure answer of
+// the two kinds below: the route, the playability status
+// and reason (quoted and capped below), or the HTTP
+// status of a 403/429 answer. The outward answer does
+// not carry this; it is the observation record
+// classification wording is judged from.
+// Status and reason are quoted, so a stated newline
+// cannot forge a second log line, but each quote carries
+// at most the first LOG_QUOTE_CAP UTF-16 code units of
+// the stated value (design choice), capped before
+// escaping: a stated value can run to the upstream
+// response byte cap, and one multi-megabyte log line
+// stalls log ingestion. Measured statuses and reasons are
+// under 100 characters, so the cap leaves every measured
+// value whole; a longer value is quoted only to the cap
+// and its full stated length follows the quote, so the
+// truncation is stated, never silent, and the escaped
+// quote itself can run past the cap. JSON.stringify
+// alone leaves DEL, the C1 controls, the line/paragraph
+// separators and format characters (bidi controls
+// included) raw, so those
+// are escaped too, as in scripts/check-version-bump.js's
+// log sanitizer: the quoted text stays on one line, with
+// no terminal control or format-character reordering in
+// it.
+const LOG_QUOTE_CAP = 256;
+const quoteForLog = (value) =>
+  JSON.stringify(value.slice(0, LOG_QUOTE_CAP)).replace(
+    /[\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/gu,
+    (ch) => {
+      const cp = ch.codePointAt(0);
+      return cp > 0xffff
+        ? `\\u{${cp.toString(16)}}`
+        : `\\u${cp.toString(16).padStart(4, '0')}`;
+    }
+  );
+const quotedFieldForLog = (name, value) =>
+  `${name}=${quoteForLog(value)}` +
+  (value.length > LOG_QUOTE_CAP ? ` ${name}Chars=${value.length}` : '');
+const logUpstreamFailure = (clientKey, fields) =>
+  console.error(`upstream failure route=${clientKey} ${fields}`);
 
 function createRouteFetcher({ fetchPlayer, cache, failures }) {
   // A success deletes a failure that does not postdate it: a
@@ -137,6 +185,9 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
       data = await fetchPlayer(id, CLIENTS[clientKey], resolveSession, { signal, priorityLane });
     } catch (e) {
       const record = failureRecordOf(e);
+      if (record?.upstreamStatusCode) {
+        logUpstreamFailure(clientKey, `http=${record.upstreamStatusCode}`);
+      }
       return failed(record, record ? null : e, session, nowMs(), false);
     }
     const statedFailure = (code, message, details) =>
@@ -168,13 +219,35 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
           : detailParts.some((v) => REGION_REASON_RE.test(v))
             ? 'region'
             : null;
+      const botCheck =
+        status === 'LOGIN_REQUIRED' &&
+        detailParts.some((v) => BOT_REASON_RE.test(v));
+      logUpstreamFailure(
+        clientKey,
+        `${quotedFieldForLog('status', typeof status === 'string' ? status : 'unknown')} ` +
+          quotedFieldForLog('reason', detailParts.join(' '))
+      );
       return statedFailure(
         restricted === 'region' ? 404 : restricted === 'age' || status === 'LOGIN_REQUIRED' ? 403 : KNOWN_UNPLAYABLE_STATUSES.has(status) ? 404 : 502,
         detailParts.join(' ') ||
           `playability: ${
             typeof status === 'string' && status.trim() !== '' ? status : 'unknown'
           }`,
-        { restricted }
+        {
+          restricted,
+          errorCode:
+            restricted === 'age'
+              ? 'age_restricted'
+              : restricted === 'region'
+                ? 'region_restricted'
+                : botCheck
+                  ? 'bot_check'
+                  : status === 'LOGIN_REQUIRED'
+                    ? 'login_required'
+                    : KNOWN_UNPLAYABLE_STATUSES.has(status)
+                      ? 'video_unavailable'
+                      : 'upstream_error',
+        }
       );
     }
     const groups = streamGroups(data);
@@ -225,8 +298,8 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
       storedAt: failedAt,
       expiresAt: untilAt,
       chargeValue: record.restricted
-        ? [record.message, record.restricted]
-        : [record.message],
+        ? [record.message, record.restricted, record.errorCode]
+        : [record.message, record.errorCode],
     });
   }
 

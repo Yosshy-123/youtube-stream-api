@@ -10,7 +10,8 @@ const { testConfig } = require('./common');
 // A minimal response stub: it records the status, headers
 // and body the handler sends, and settles as a real response
 // does -- 'finish' then 'close' at end(), 'close' at
-// destroy() -- so the handler's flush wait, admission
+// destroy(), and 'close' only once however often destroy
+// follows -- so the handler's flush wait, admission
 // release and close judgment run through it. The close
 // after a normal end is the real order: a handler that
 // read every close as a disconnect would abort its round
@@ -31,10 +32,16 @@ function stubRes() {
     destroyCalls: 0,
     shouldKeepAlive: true,
   });
+  let closed = false;
+  const emitClose = () => {
+    if (closed) return;
+    closed = true;
+    res.emit('close');
+  };
   res.destroy = () => {
     res.destroyed = true;
     res.destroyCalls++;
-    res.emit('close');
+    emitClose();
   };
   res.writeHead = (code, headers) => {
     if (res.code !== null) throw new Error('writeHead called twice');
@@ -46,7 +53,7 @@ function stubRes() {
     res.body = body;
     res.writableEnded = true;
     res.emit('finish');
-    res.emit('close');
+    emitClose();
   };
   return res;
 }

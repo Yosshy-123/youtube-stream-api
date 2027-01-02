@@ -80,43 +80,13 @@
 // Historical package.json contents are likewise lenient
 // (warned and skipped); HEAD's is strict, per above.
 const { spawn } = require('node:child_process');
-const { parseSemver, compareSemver, sanitizeForLog } = require('./check-version-bump');
-
-// Only what a child needs to start; everything else reaches a
-// subprocess only as an explicit override. Windows startup keys
-// and the locale gh/git messages are read in are included.
-// Exported for the tests that judge the builder against
-// this list; childEnv below is exported for the test helper
-// and the server test, which build their child environments
-// with the same builder instead of keeping a second copy.
-const CHILD_ENV_KEYS = [
-  'PATH',
-  'HOME',
-  'TMPDIR',
-  'TEMP',
-  'TMP',
-  'SystemRoot',
-  'windir',
-  'SystemDrive',
-  'PATHEXT',
-  'ComSpec',
-  'USERPROFILE',
-  'APPDATA',
-  'LANG',
-  'LC_ALL',
-];
-
-function childEnv(overrides = {}) {
-  const env = {};
-  for (const key of CHILD_ENV_KEYS) {
-    if (process.env[key] !== undefined) env[key] = process.env[key];
-  }
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) delete env[key];
-    else env[key] = value;
-  }
-  return env;
-}
+const {
+  parseSemver,
+  compareSemver,
+  sanitizeForLog,
+  boundedDetail,
+} = require('./check-version-bump');
+const { childEnv } = require('./child-env');
 
 // The timeout and buffer bounds each subprocess as a whole,
 // so a hung call fails the run instead of eating the job
@@ -331,9 +301,25 @@ function remoteGitEnvOverrides(env) {
   return overrides;
 }
 
+// Every external string quoted below passes through
+// boundedDetail (check-version-bump.js: sanitized, then
+// capped at its last 256 code units with the full
+// sanitized length stated) -- stderr detail, a release
+// listing's tag name or unreadable entry line, a history
+// commit line, a tag's target, and a version's tag
+// (semver validation bounds a stable version's cores to
+// safe integers, but a prerelease identifier has no
+// length bound) -- except the two SHAs
+// verifyHeadIsMainTip warns with, which readSha has
+// already held to 40 hex characters, and the highest
+// stable tag in the Latest repair, bounded by those same
+// safe-integer cores. The runner's own fallback text
+// (the command line it ran, a spawn error) reaches here
+// as the stderr mustSucceed and readSha quote, so it is
+// capped with the rest.
 function mustSucceed(result, message) {
   if (result.code === 0) return;
-  const detail = result.stderr.trim();
+  const detail = boundedDetail(result.stderr.trim());
   throw new Error(detail ? `${message}: ${detail}` : message);
 }
 
@@ -373,14 +359,16 @@ async function fetchExistingReleases(run, env) {
       typeof entry.isPrerelease !== 'boolean' ||
       ((entry.tagName === null || entry.tagName === '') && !entry.isDraft)
     ) {
-      throw new Error(`could not list releases: unexpected entry ${line}`);
+      throw new Error(
+        `could not list releases: unexpected entry ${boundedDetail(line)}`
+      );
     }
     // A draft naming no tag cannot wedge a version and is
     // skipped; a published release naming none was refused
     // by the shape check above.
     if (entry.tagName === null || entry.tagName === '') continue;
     if (releases.has(entry.tagName)) {
-      throw new Error(`duplicate release for tag ${entry.tagName}`);
+      throw new Error(`duplicate release for tag ${boundedDetail(entry.tagName)}`);
     }
     releases.set(entry.tagName, {
       isDraft: entry.isDraft,
@@ -469,7 +457,7 @@ async function collectVersions(run, warn) {
     const version = show.code === 0 ? versionFromPackageJson(show.stdout) : null;
     const parsed = parseSemver(version);
     if (!parsed) {
-      warn(`skipping ${commit}: no valid semver version in package.json`);
+      warn(`skipping ${boundedDetail(commit)}: no valid semver version in package.json`);
       continue;
     }
     if (seen.has(version)) continue;
@@ -485,7 +473,9 @@ async function readSha(run, command, args, envOverrides, description) {
   if (result.code !== 0 || !/^[0-9a-f]{40}$/.test(sha)) {
     throw new Error(
       `could not check ${description}: ${
-        result.code !== 0 ? result.stderr.trim() : `unexpected ${command} output`
+        result.code !== 0
+          ? boundedDetail(result.stderr.trim())
+          : `unexpected ${command} output`
       }`
     );
   }
@@ -539,14 +529,15 @@ async function createReleases({
   // missing releases have already gone out.
   for (const entry of versions) {
     const tag = `v${entry.version}`;
+    const shownTag = boundedDetail(tag);
     const existing = existingReleases.get(tag);
     if (!existing) continue;
     if (existing.isDraft) {
-      throw new Error(`release ${tag} exists as a draft; publish or delete it manually`);
+      throw new Error(`release ${shownTag} exists as a draft; publish or delete it manually`);
     }
     if (existing.isPrerelease !== entry.prerelease) {
       throw new Error(
-        `release ${tag} exists with isPrerelease=${existing.isPrerelease}, ` +
+        `release ${shownTag} exists with isPrerelease=${existing.isPrerelease}, ` +
           `expected ${entry.prerelease}; fix or delete it manually`
       );
     }
@@ -554,17 +545,18 @@ async function createReleases({
   const existingTags = await fetchExistingTags(run, env, repository);
   for (const entry of versions) {
     const tag = `v${entry.version}`;
+    const shownTag = boundedDetail(tag);
     const target = existingTags.get(tag);
     if (!existingReleases.has(tag)) {
       if (target !== undefined) {
-        throw new Error(`tag ${tag} already exists without a release; refusing to reuse it`);
+        throw new Error(`tag ${shownTag} already exists without a release; refusing to reuse it`);
       }
     } else if (target === undefined) {
-      throw new Error(`release ${tag} exists but its tag is missing; restore it manually`);
+      throw new Error(`release ${shownTag} exists but its tag is missing; restore it manually`);
     } else if (target !== entry.commit) {
       throw new Error(
-        `tag ${tag} points at ${target}, not the first commit stating ` +
-          `${entry.version} (${entry.commit}); fix or delete it manually`
+        `tag ${shownTag} points at ${boundedDetail(target)}, not the first commit stating ` +
+          `${boundedDetail(entry.version)} (${boundedDetail(entry.commit)}); fix or delete it manually`
       );
     }
   }
@@ -572,10 +564,11 @@ async function createReleases({
   for (const entry of versions) {
     const { version, commit, prerelease } = entry;
     const tag = `v${version}`;
+    const shownTag = boundedDetail(tag);
     if (existingReleases.has(tag)) {
       // Draft, prerelease-flag and tag-target wedges were
       // checked for every version before the loop.
-      log(`release ${tag} already exists`);
+      log(`release ${shownTag} already exists`);
     } else {
       // Generated notes only from a strictly lower immediate
       // predecessor. Otherwise GitHub's own starting point can
@@ -600,8 +593,8 @@ async function createReleases({
         ...(prerelease ? ['--prerelease'] : []),
       ];
       const created = await run('gh', args, ghEnvOverrides(env));
-      mustSucceed(created, `could not create release ${tag}`);
-      log(`created release ${tag}`);
+      mustSucceed(created, `could not create release ${shownTag}`);
+      log(`created release ${shownTag}`);
     }
     previous = entry;
   }
@@ -643,4 +636,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { CHILD_ENV_KEYS, childEnv, collectVersions, createReleases, defaultRun };
+module.exports = { collectVersions, createReleases, defaultRun };

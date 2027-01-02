@@ -5,7 +5,7 @@
 // owns ordering; for audio, pick by track, not position alone).
 //
 // Route roles are in clients.js; when each route runs is
-// service.js's rules, stated there only.
+// service.js's rules.
 //
 // This file wires src/ together and owns the HTTP lifecycle
 // (listen, timeouts, warmup, shutdown).
@@ -43,9 +43,9 @@ const KEEP_ALIVE_TIMEOUT_MS = 75_000;
 // pipelined requests one connection can turn into retained
 // handler, coalescing and limiter state. Node's own cap
 // counts HTTP/1.1 only, so handleRequest counts every
-// request it handles toward the same cap; it is a design
-// choice, not a bound on inbound connections or on the
-// server-wide wait queue.
+// request it handles toward the same cap. The buffer span
+// and the cap are design choices; the cap is not a bound
+// on inbound connections or on the server-wide wait queue.
 const KEEP_ALIVE_TIMEOUT_BUFFER_MS = 1_000;
 const MAX_REQUESTS_PER_SOCKET = 128;
 const HEADERS_TIMEOUT_MS = 80_000;
@@ -66,6 +66,10 @@ const MAX_CONNECTIONS = 512;
 // through the response close. Design choice, stated at the
 // receiving bound's span.
 const RESPONSE_SETTLE_TIMEOUT_MS = 90_000;
+// Receiving deadlines are checked at this interval, so a
+// disconnection can lag by it; the shutdown grace bounds
+// how long in-flight responses may finish after a signal.
+// Design choices.
 const CONNECTIONS_CHECKING_INTERVAL_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 10_000;
 
@@ -113,17 +117,25 @@ const handler = createHandler(service, {
   bodyCacheMaxCharge: config.bodyCacheMaxCharge,
 });
 
-// Connected sockets mapped to their in-flight count, the
-// count of requests handled on the socket (handled, for
-// the per-socket request cap), the raw socket answer
+// Connected sockets mapped to their in-flight response
+// count (count), the count of requests passed to the
+// handler on the socket (handled, for the per-socket
+// request cap), the send closure of a raw socket answer
 // deferred behind earlier responses on the same socket
-// (rawJsonAnswer), and whether a response that closes the
-// connection is already queued on it (closeQueued), for
-// shutdown and for pipelining order.
-// Pipelined requests that are handled count individually,
-// a deferred raw answer counts from its arrival; a socket
-// is idle only at zero. The entry is removed when the
-// socket closes, discarding an answer still deferred; a
+// (deferredRawAnswer, null while none waits: an answer
+// sent at once, already sent, or discarded leaves it
+// null; rawJsonAnswer), and whether a response that
+// closes the connection is already queued on it
+// (closeQueued), for shutdown and for pipelining order.
+// handled rises only where handleRequest passes a
+// request to the handler, after the Expect judgment: a
+// 417 answer, a request discarded behind a closing
+// response, and a raw socket answer do not raise it.
+// count is separate: each in-flight response counts
+// individually, a deferred raw answer from its arrival;
+// a socket is idle only at zero. The entry is removed
+// when the socket closes, discarding an answer still
+// deferred; a
 // raw answer destroys its socket once flushed
 // (rawJsonAnswer), so that removal does not wait on a
 // client FIN that sits unread behind the pause.
@@ -135,8 +147,8 @@ const handler = createHandler(service, {
 // clears. A foreign-Expect follower Node routes to
 // checkExpectation is discarded uncounted the same way
 // (expectationFailed). The closing response's own count
-// holds shutdown
-// open until that response settles (trackInFlight), which
+// holds shutdown open until that response settles
+// (trackInFlight), which
 // is not the socket closing itself.
 const sockets = new Map();
 let shuttingDown = false;
@@ -406,10 +418,10 @@ server.on('checkContinue', handleRequest);
 // at the first such form), so deleting the guard passes
 // the suite; it stays because the flood shape it bounds
 // is the one the handler path cannot pause.
-function rawJsonAnswer(socket, code, message, allowGet = false) {
+function rawJsonAnswer(socket, code, message, errorCode, allowGet = false, omitBody = false) {
   // A call arriving on a socket that has already closed
   // must not recreate its entry: socketState would mint a
-  // fresh one, trackInFlight would count this answer on
+  // new one, trackInFlight would count this answer on
   // it, and no second close would ever remove it, so the
   // entry would stay for the life of the process. No
   // parser path has been observed to deliver such a call;
@@ -425,7 +437,7 @@ function rawJsonAnswer(socket, code, message, allowGet = false) {
   state.closeQueued = true;
   socket.pause();
   const startedAt = process.hrtime.bigint();
-  const body = JSON.stringify({ error: message });
+  const body = JSON.stringify({ error: message, code: errorCode });
   const headers = jsonResponseHeaders(startedAt, Buffer.byteLength(body), {
     cached: false,
     gzipped: false,
@@ -437,7 +449,12 @@ function rawJsonAnswer(socket, code, message, allowGet = false) {
     ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
     `Date: ${new Date().toUTCString()}`,
     '',
-    body,
+    // A HEAD upgrade answer carries the headers alone, with
+    // the would-be body's Content-Length, as Node's own HEAD
+    // handling does on the handler and 417 paths; the parser
+    // failure answer below sends its body, the request there
+    // not having been interpreted, so its method is unknown.
+    omitBody ? '' : body,
   ].join('\r\n');
   trackInFlight(socket, socket, 'finish');
   const send = () => socket.end(answer, () => socket.destroy());
@@ -449,13 +466,17 @@ function rawJsonAnswer(socket, code, message, allowGet = false) {
 // CONNECT is 405 with Allow: GET, unless discarded behind
 // a closing response: the method itself is not allowed here.
 server.on('connect', (req, socket) => {
-  rawJsonAnswer(socket, 405, 'method not allowed', true);
+  rawJsonAnswer(socket, 405, 'method not allowed', 'method_not_allowed', true);
 });
 // An upgrade (WebSocket, h2c, ...) is not implemented and
 // gets 501, unless discarded behind a closing response;
-// the method may be GET, so this is not a 405.
+// the method may be GET, so this is not a 405. A HEAD
+// upgrade answer omits the body (rawJsonAnswer).
 server.on('upgrade', (req, socket) => {
-  rawJsonAnswer(socket, 501, 'upgrade not supported');
+  rawJsonAnswer(
+    socket, 501, 'upgrade not supported', 'upgrade_not_supported',
+    false, req.method === 'HEAD'
+  );
 });
 // An Expect other than a lone 100-continue is not met,
 // whether Node routed it to checkExpectation or
@@ -484,7 +505,7 @@ function expectationFailed(req, res) {
   // and a foreign-Expect follower is discarded above.
   state.closeQueued = true;
   res.shouldKeepAlive = false;
-  const body = Buffer.from(JSON.stringify({ error: 'expectation failed' }));
+  const body = Buffer.from(JSON.stringify({ error: 'expectation failed', code: 'expectation_failed' }));
   res.writeHead(
     417,
     jsonResponseHeaders(process.hrtime.bigint(), body.length, {
@@ -503,13 +524,13 @@ server.on('checkExpectation', expectationFailed);
 // past requestTimeout (including while a handler wait is in
 // flight on that socket) -- and everything else is a 400.
 const CLIENT_ERROR_ANSWERS = {
-  HPE_HEADER_OVERFLOW: [431, 'request header fields too large'],
-  ERR_HTTP_REQUEST_TIMEOUT: [408, 'request timeout'],
+  HPE_HEADER_OVERFLOW: [431, 'request header fields too large', 'headers_too_large'],
+  ERR_HTTP_REQUEST_TIMEOUT: [408, 'request timeout', 'request_timeout'],
 };
 server.on('clientError', (err, socket) => {
-  const [code, message] =
-    CLIENT_ERROR_ANSWERS[err.code] ?? [400, 'bad request'];
-  rawJsonAnswer(socket, code, message);
+  const [code, message, errorCode] =
+    CLIENT_ERROR_ANSWERS[err.code] ?? [400, 'bad request', 'bad_request'];
+  rawJsonAnswer(socket, code, message, errorCode);
 });
 server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
 server.keepAliveTimeoutBuffer = KEEP_ALIVE_TIMEOUT_BUFFER_MS;
@@ -569,8 +590,7 @@ server.listen(config.port, () => {
 // waits through the response close and discarding a
 // deferred raw answer -- and the process exits non-zero:
 // work was cut off, and a clean exit code would report a
-// shutdown that did not finish. The grace period is a
-// design choice.
+// shutdown that did not finish.
 let forcedShutdown = false;
 function forceShutdown() {
   if (forcedShutdown) process.exit(1);

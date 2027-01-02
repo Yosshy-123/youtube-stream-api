@@ -2,8 +2,8 @@
 // Service tests: session resolution for a queued round,
 // unknown playability statuses, expiresInSeconds and
 // expired sources, the response cache's keep rule, and
-// cooldown evidence (IOS_PRODUCER-only and four-attempt
-// rounds).
+// cooldown evidence (producer-only success and the
+// full-format refusal tally).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -13,8 +13,10 @@ const { flush, waitFor, testConfig, withFixedNow, rejectsCode, rejectsCodeMessag
 const {
   okData,
   videoOnlyData,
+  withHls,
   refused,
   gone,
+  ageRestricted,
   visionosRefusedOthersOk,
   sessionStub,
   countedSession,
@@ -65,24 +67,29 @@ test('a round queued in the limiter resolves its session at job start, not at qu
 });
 
 test('an unknown playability status runs the fallbacks, never the retry or the gone judgment', async () => {
-  // Both main routes unknown, IOS answers: the payload exists,
-  // and no session was replaced for the unknown statuses.
+  // Both main routes unknown, ANDROID answers: the payload
+  // exists, and no session was replaced for the unknown
+  // statuses. IOS then runs for the missing HLS and also
+  // answers unknown, beside the ANDROID payload.
   const { refreshes, session } = countedSession();
   const { svc, called } = recordingService(async (id, name) => {
-    if (name === 'IOS') return okData(name);
+    if (name === 'ANDROID') return okData(name);
     return { playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'new wall' } };
   }, { session });
   const { payload } = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(payload.streams.video[0].itag, 137);
-  assert.deepEqual(called.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS'], 'IOS fallback ran for the unknown status');
+  assert.equal(payload.streams.video[0].itag, 300, 'ANDROID leads the merge');
+  assert.deepEqual(called.sort(), ['ANDROID', 'ANDROID_VR', 'IOS', 'VISIONOS'],
+    'ANDROID fallback ran for the unknown status, then IOS for the missing HLS');
   assert.deepEqual(
     refreshes,
     { foreground: 0, background: 0 },
     'unknown status earns no session replacement'
   );
 
-  // Every route unknown: the producer still runs, the answer
-  // is 502, and still no session replacement or retry.
+  // Every attempted route unknown: the producer still runs
+  // (IOS is not a candidate, no source having answered ok),
+  // the answer is 502, and still no session replacement or
+  // retry.
   const { refreshes: refreshes2, session: session2 } = countedSession();
   const { svc: allUnknown, called: allUnknownCalled } = recordingService(async () => ({
     playabilityStatus: { status: 'SOME_FUTURE_STATUS', reason: 'new wall' },
@@ -90,8 +97,8 @@ test('an unknown playability status runs the fallbacks, never the retry or the g
   await rejectsCodeMessage(() => allUnknown.getStreams('ABCDEFGHIJK'), 502, 'new wall');
   assert.deepEqual(
     allUnknownCalled.sort(),
-    ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS'],
-    'each route tried once, no retry'
+    ['ANDROID', 'ANDROID_VR', 'IOS_PRODUCER', 'VISIONOS'],
+    'main routes, ANDROID and the producer tried once each, no retry'
   );
   assert.deepEqual(refreshes2, { foreground: 0, background: 0 });
 
@@ -99,16 +106,17 @@ test('an unknown playability status runs the fallbacks, never the retry or the g
 
 test('a response with no playabilityStatus at all is an unknown-status 502', async () => {
   // No status stated is the unknown judgment, not a crash
-  // and not a refusal: every route is tried once, the
-  // producer included, no session is replaced, and the
-  // outward answer names the status as unknown.
+  // and not a refusal: every attempted route is tried once,
+  // the producer included (IOS is not a candidate, no
+  // source having answered ok), no session is replaced,
+  // and the outward answer names the status as unknown.
   const { refreshes, session } = countedSession();
   const { svc, called } = recordingService(async () => ({}), { session });
   await rejectsCodeMessage(() => svc.getStreams('ABCDEFGHIJK'), 502, 'playability: unknown');
   assert.deepEqual(
     called.sort(),
-    ['ANDROID_VR', 'IOS', 'IOS_PRODUCER', 'VISIONOS'],
-    'each route tried once, no retry'
+    ['ANDROID', 'ANDROID_VR', 'IOS_PRODUCER', 'VISIONOS'],
+    'main routes, ANDROID and the producer tried once each, no retry'
   );
   assert.deepEqual(
     refreshes,
@@ -123,20 +131,21 @@ test('unknown status mixed with 404: the outward status is 502 either way round'
   // (LOGIN_REQUIRED / HTTP 403/429) outranks them, the mix is
   // a 502 — 404 is reserved for gone confirmed or every
   // attempted route answering 404, so which route said what
-  // does not flip the outward status.
+  // does not flip the outward status. IOS is not a
+  // candidate in either mix, no source having answered ok.
   const byClient = (map) => async (id, name) => ({
     playabilityStatus: { status: map[name], reason: name },
   });
   const goneFirst = makeService(byClient({
     VISIONOS: 'UNPLAYABLE', ANDROID_VR: 'SOME_FUTURE_STATUS',
-    IOS: 'UNPLAYABLE', IOS_PRODUCER: 'SOME_FUTURE_STATUS',
+    ANDROID: 'UNPLAYABLE', IOS_PRODUCER: 'SOME_FUTURE_STATUS',
   }));
   await rejectsCodeMessage(
     () => goneFirst.getStreams('ABCDEFGHIJK'),
     502, 'ANDROID_VR', 'the unknown statuses make the mix a 502 despite the 404s ahead of them');
   const unknownFirst = makeService(byClient({
     VISIONOS: 'SOME_FUTURE_STATUS', ANDROID_VR: 'UNPLAYABLE',
-    IOS: 'SOME_FUTURE_STATUS', IOS_PRODUCER: 'UNPLAYABLE',
+    ANDROID: 'SOME_FUTURE_STATUS', IOS_PRODUCER: 'UNPLAYABLE',
   }));
   await rejectsCodeMessage(
     () => unknownFirst.getStreams('ABCDEFGHIJK'),
@@ -204,13 +213,17 @@ test('a source expired by payload time is dropped from the merge, with no replac
     return okData(name);
   }, { cache });
   const result = await svc.getStreams('ABCDEFGHIJK');
+  // The expired VISIONOS answer stated HLS, so no fallback
+  // was a candidate before the drop, and the drop itself
+  // retriggers none: the payload's HLS is null beside the
+  // live ANDROID_VR source.
   assert.deepEqual(called, ['ANDROID_VR'], 'no replacement fetch inside the round');
+  assert.equal(result.payload.hlsManifestUrl, null);
   assert.deepEqual(
     result.payload.streams.video.map((v) => v.itag),
     [248],
     'only the live ANDROID_VR source is merged'
   );
-  assert.equal(result.payload.expiresInSeconds, 3_600, 'expiry judged on live sources');
   assert.ok(
     result.bodyCacheUntilAt > nowMs() &&
       result.bodyCacheUntilAt <= nowMs() + testConfig.failureCacheMs,
@@ -258,8 +271,10 @@ test('expiry equality: a source expiring at payload time drops; a body deadline 
 
     // VISIONOS refuses at 2_000_000 and its one-second
     // failure window bounds the body; the clock stands at
-    // that bound when the round judges it, IOS and
-    // ANDROID_VR answering whole meanwhile.
+    // that bound when the round judges it, ANDROID_VR and
+    // ANDROID answering whole and IOS stating HLS meanwhile
+    // (complete beside the refusal, so the bound is the
+    // failure window and not the partial no-deadline rule).
     setNow(2_000_000);
     const { promise: visionosRefused, resolve: markRefused } = Promise.withResolvers();
     const bounded = makeService(async (id, name) => {
@@ -272,6 +287,7 @@ test('expiry equality: a source expiring at payload time drops; a body deadline 
         await flush(); // the refusal is recorded at 2_000_000
         setNow(2_001_000);
       }
+      if (name === 'IOS') return withHls(okData(name));
       return okData(name);
     }, { failureCacheMs: 1_000 });
     const boundedResult = await bounded.getStreams('ABCDEFGHIJK');
@@ -345,8 +361,10 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
   cache.set('ios:ABCDEFGHIJK', okData('IOS', '1'), { ttlMs: 60_000, storedAt: nowMs() - 2_000 });
   const { svc, called } = recordingService(visionosRefusedOthersOk, { cache, session: sessionStub({ refreshVisitorId: () => null }) });
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.deepEqual(called.sort(), ['ANDROID_VR', 'VISIONOS'], 'IOS answered from cache, then expired out');
-  assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [248]);
+  assert.deepEqual(called.sort(), ['ANDROID', 'ANDROID_VR', 'VISIONOS'],
+    'ANDROID answered new, IOS from cache, then expired out');
+  assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [300, 248],
+    'ANDROID and ANDROID_VR remain; the drop retriggers no producer');
 });
 
 test('an expired IOS_PRODUCER source beside refusals surfaces the refusal', async () => {
@@ -359,32 +377,38 @@ test('an expired IOS_PRODUCER source beside refusals surfaces the refusal', asyn
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   assert.ok(!called.includes('IOS_PRODUCER'), 'IOS_PRODUCER answered from cache, then expired out');
   // The repeat request reaches the IOS_PRODUCER again and its
-  // fresh answer is served.
+  // new answer is served.
   const second = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(called.includes('IOS_PRODUCER'), 'IOS_PRODUCER re-fetched on the repeat request');
   assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [299]);
 });
 
-test('a dropped expired source bounds a partial body by the plain window beside long-window failures', async () => {
-  // Both main routes 404 in a gone round, so their failure
-  // bounds are the long window; IOS answers video-only and
-  // the producer complement answers from an expired cache
-  // copy, dropped at assembly. The partial body's deadline
-  // is the dropped source's plain window, not the gone
-  // routes' long one.
+test('a dropped expired source bounds a partial body by the plain window beside a long-window restriction', async () => {
+  // VISIONOS answers age-restricted, so its failure bound
+  // is the long window and the fallback sends stop;
+  // ANDROID_VR answers video-only and the producer
+  // complement reads a known answer under the gate: an
+  // expired cache copy, dropped at assembly. The partial
+  // body's deadline is the dropped source's plain window,
+  // not the restriction's long one.
   const cache = makeCache(60_000);
   cache.set('ios_producer:ABCDEFGHIJK', okData('IOS_PRODUCER', '1'), {
     ttlMs: 60_000,
     storedAt: nowMs() - 2_000,
   });
   const { svc, called } = recordingService(
-    async (id, name) => (name === 'IOS' ? videoOnlyData(name) : gone()),
+    async (id, name) => {
+      if (name === 'VISIONOS') return ageRestricted();
+      if (name === 'ANDROID_VR') return videoOnlyData(name);
+      return okData(name);
+    },
     { cache }
   );
   const result = await svc.getStreams('ABCDEFGHIJK');
-  assert.ok(!called.includes('IOS_PRODUCER'), 'the producer answered from cache, then expired out');
-  assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [137]);
-  assert.equal(result.payload.streams.audio.length, 0, 'the body is the partial IOS set');
+  assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR'],
+    'the restriction stops the fallback sends; the producer answered from cache, then expired out');
+  assert.deepEqual(result.payload.streams.video.map((v) => v.itag), [248]);
+  assert.equal(result.payload.streams.audio.length, 0, 'the body is the partial ANDROID_VR set');
   assert.ok(
     result.bodyCacheUntilAt > nowMs() &&
       result.bodyCacheUntilAt <= nowMs() + testConfig.failureCacheMs,
@@ -410,12 +434,14 @@ test('an IOS_PRODUCER-only payload does not clear the cooldown: the next video s
   fetches.length = 0;
   const second = await svc.getStreams('LMNOPQRSTUV');
   assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [299]);
-  // Each client once, no retry loop: the IOS_PRODUCER success did
-  // not clear the window the refusals armed. Only the background
-  // replacement is spent again.
+  // Each attempted client once (IOS is not a candidate, no
+  // source having answered ok), no retry loop: the producer
+  // success did not clear the window the full-format
+  // refusals armed. Only the background replacement is
+  // spent again.
   assert.deepEqual(fetches.sort(), [
+    'LMNOPQRSTUV:ANDROID',
     'LMNOPQRSTUV:ANDROID_VR',
-    'LMNOPQRSTUV:IOS',
     'LMNOPQRSTUV:IOS_PRODUCER',
     'LMNOPQRSTUV:VISIONOS',
   ]);
@@ -426,18 +452,20 @@ test('an IOS_PRODUCER-only payload does not clear the cooldown: the next video s
   );
 });
 
-test('two refusals among four fresh attempts arm the cooldown', async () => {
+test('two refusals among four new attempts arm the cooldown', async () => {
   const { refreshes, session } = countedSession(() => null);
   const svc = makeService(async (id, name) => {
-    if (id === 'ABCDEFGHIJK' && (name === 'VISIONOS' || name === 'IOS')) {
+    if (id === 'ABCDEFGHIJK' && (name === 'VISIONOS' || name === 'ANDROID')) {
       return refused();
     }
     if (id === 'ABCDEFGHIJK') return gone();
     return refused();
   }, { session, refusalCooldownMs: 60_000 });
-  // VISIONOS and IOS refuse; ANDROID_VR and the IOS_PRODUCER 404. Only one
-  // main route refused, so no provisional window: the final tally
-  // of two fresh refusals is what arms.
+  // VISIONOS and ANDROID refuse; ANDROID_VR and the producer
+  // 404 (IOS is not a candidate, no source having answered
+  // ok). Only one main route refused, so no provisional
+  // window: the final tally of two new full-format
+  // refusals is what arms.
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   const refreshesAfterFirst = refreshes.foreground;
   assert.ok(refreshesAfterFirst > 0, 'the first round spent its retry');

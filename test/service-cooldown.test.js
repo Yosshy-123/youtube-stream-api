@@ -25,12 +25,17 @@ const {
   makeService,
 } = require('../test-helpers/service');
 
-// Seed a video whose IOS copy stays cached while the ANDROID_VR and
-// VISIONOS failure records lapse, so a later round can arm the
-// cooldown provisionally (both main routes refuse fresh) and then
-// succeed from the cached IOS copy alone.
+// Seed a video whose ANDROID copy stays cached while the main
+// routes' and IOS's failure records lapse, so a later round can
+// arm the cooldown provisionally (both main routes newly refuse)
+// and then succeed from the cached ANDROID copy alone. Seeding
+// reaches ANDROID as the usual fallback (VISIONOS refuses) and
+// IOS as the HLS-missing fallback (the ANDROID copy states no
+// HLS); IOS answers expired there and in the later round, so it
+// is neither a second refusal in the seed tally nor a fresh
+// success in the later one.
 const makeCooldownFreshnessService = ({ refreshTo = 'v1' } = {}) => {
-  const state = { mode: 'seed', foregroundRefreshes: 0, refuseMainRoutes: 0, iosFetches: 0 };
+  const state = { mode: 'seed', foregroundRefreshes: 0, refuseMainRoutes: 0, androidFetches: 0 };
   // refreshTo 'v1' is a refresh that lands nowhere (the same
   // session back); 'v2' is a real replacement. Only foreground
   // (retry) replacements are counted: a background replacement
@@ -48,8 +53,8 @@ const makeCooldownFreshnessService = ({ refreshTo = 'v1' } = {}) => {
         return refused();
       }
       if (id === 'LMNOPQRSTUV') return okData(name);
-      if (name === 'IOS') {
-        state.iosFetches++;
+      if (name === 'ANDROID') {
+        state.androidFetches++;
         return okData(name);
       }
       if (state.mode === 'seed') {
@@ -59,6 +64,9 @@ const makeCooldownFreshnessService = ({ refreshTo = 'v1' } = {}) => {
         return okData(name, '0'); // expired lifetime: a failed fetch, failure-recorded (150ms), no success cached
       }
       if (session?.visitorId === 'v2') return okData(name);
+      if (name === 'IOS') {
+        return okData(name, '0'); // expired again: no new success, no refusal tally
+      }
       state.refuseMainRoutes++;
       return refused();
     },
@@ -237,12 +245,13 @@ test('dominated evidence inside a window is recorded even when a success was rec
   });
 });
 
-test('cooldown clearing judges the latest fresh success, not the earliest', async () => {
+test('cooldown clearing judges the latest new success, not the earliest', async () => {
   // The window arms at +2s. In the next round ANDROID_VR
-  // succeeds fetched at +1s (before arming), VISIONOS 404s
-  // once the clock stands at +3s, and IOS succeeds fetched
-  // at +3s (after arming). The latest success clears the
-  // window; judged by the earliest, it would stand and the
+  // succeeds fetched at +1s (before arming), VISIONOS and
+  // ANDROID 404 once the clock stands at +3s, and IOS
+  // succeeds fetched at +3s (after arming). The latest
+  // success clears the window; judged by the earliest, it
+  // would stand and the
   // probe round would spend no retry.
   const { refreshes, session } = countedThrottledBackgroundSession();
   const { promise: vrFetched, resolve: markVrFetched } = Promise.withResolvers();
@@ -260,6 +269,7 @@ test('cooldown clearing judges the latest fresh success, not the earliest', asyn
             setNow(1_003_000);
             return gone();
           }
+          if (name === 'ANDROID') return gone(); // the usual fallback adds no success
           return okData(name); // IOS, fetched at +3s
         }
         return refused(); // the probe
@@ -280,7 +290,7 @@ test('cooldown clearing judges the latest fresh success, not the earliest', asyn
 
 test('steady refusal traffic does not extend the cooldown window', async () => {
   // Failure window shorter than the cooldown: each repeat is a
-  // fresh refusal inside the window. If meeting the conditions
+  // new refusal inside the window. If meeting the conditions
   // extended the window, session replacement would be postponed
   // for as long as traffic continues.
   let replacementLands = false;
@@ -294,7 +304,7 @@ test('steady refusal traffic does not extend the cooldown window', async () => {
   );
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   const afterArm = refreshes.foreground;
-  await realSleep(600); // failure lapsed, window running: fresh refusal again
+  await realSleep(600); // failure lapsed, window running: new refusal again
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   assert.equal(refreshes.foreground, afterArm, 'inside the window: no session-replacement retry');
   await realSleep(1200); // past the original window, inside where an extension would run
@@ -342,9 +352,10 @@ test('a round that started before a success does not re-arm the cooldown', async
 
 test('a gone round beside a refusal round records no success: the cooldown still arms', async () => {
   // Round A (both main routes refuse) is gated in flight
-  // while round B finishes with no fresh success and no
-  // refusal tally (every route 404). B must record no
-  // success: if it did, the moved sequence would stop A
+  // while round B finishes with no new success and no
+  // refusal tally (main routes and ANDROID 404, gone
+  // confirmed). B must record no success: if it did, the
+  // moved sequence would stop A
   // arming the cooldown, and the probe would spend a
   // session-replacement retry inside what should be the
   // window.
@@ -378,7 +389,7 @@ test('a gone round beside a refusal round records no success: the cooldown still
   );
 });
 
-test('a fresh success expiring exactly at finalization does not clear the cooldown', async () => {
+test('a new success expiring exactly at finalization does not clear the cooldown', async () => {
   // The window arms at 1_000_000. In the next round
   // VISIONOS succeeds fetched at arming, stating a
   // one-second lifetime; ANDROID_VR answers 404 once the
@@ -418,7 +429,7 @@ test('a fresh success expiring exactly at finalization does not clear the cooldo
   });
 });
 
-test('disconnect tombstone: reconnect waits out the grace, then fetches fresh', async () => {
+test('disconnect tombstone: reconnect waits out the grace, then fetches new', async () => {
   let fetches = 0;
   const svc = makeService(async (id, name, session, { signal }) => {
     fetches++;
@@ -436,7 +447,7 @@ test('disconnect tombstone: reconnect waits out the grace, then fetches fresh', 
   controller.abort();
   await assert.rejects(first, { name: 'AbortError' });
   // Immediate reconnect coalesces onto a delayed round: no new
-  // upstream fetch until the grace passes, then a fresh round —
+  // upstream fetch until the grace passes, then a new round —
   // not a failure-cache replay.
   const second = svc.getStreams('ABCDEFGHIJK');
   await realSleep(300);
@@ -444,7 +455,7 @@ test('disconnect tombstone: reconnect waits out the grace, then fetches fresh', 
   const { payload } = await second;
   assert.equal(payload.streams.video[0].itag, 137);
   assert.ok(Date.now() - abortedAt >= 900, `grace honored: ${Date.now() - abortedAt}ms`);
-  assert.equal(fetches, 4, 'exactly one fresh round after the grace');
+  assert.equal(fetches, 4, 'exactly one new round after the grace');
 });
 
 test('fallbacks and retries take the limiter priority lane', async () => {
@@ -452,8 +463,8 @@ test('fallbacks and retries take the limiter priority lane', async () => {
   await makeService(fallback.fetchPlayer).getStreams('ABCDEFGHIJK');
   assert.deepEqual(
     Object.fromEntries(fallback.calls.map((c) => [c.name, c.priorityLane])),
-    { VISIONOS: false, ANDROID_VR: false, IOS: true },
-    'main routes normal lane, IOS fallback priority lane'
+    { VISIONOS: false, ANDROID_VR: false, ANDROID: true, IOS: true },
+    'main routes normal lane, ANDROID and IOS fallbacks priority lane'
   );
 
   const retry = recordingPlayer(async (id, name, session) => {
@@ -612,15 +623,16 @@ test('a cooldown armed during session replacement stops the retry fetch', async 
 
 test('a cache-only success does not clear the refusal cooldown', async () => {
   const { svc, state } = makeCooldownFreshnessService();
-  await svc.getStreams('ABCDEFGHIJK'); // seed the IOS copy
-  await realSleep(250); // ANDROID_VR/VISIONOS failure records lapse; IOS copy lives on
+  await svc.getStreams('ABCDEFGHIJK'); // seed the ANDROID copy
+  await realSleep(250); // failure records lapse; the ANDROID copy lives on
   state.mode = 'refuse';
-  const iosFetchesBefore = state.iosFetches;
-  // Both main routes refuse fresh (provisional cooldown, this round
-  // exempt), the retry finds no better session, and the payload
-  // is the cached IOS copy alone: no fresh success anywhere.
+  const androidFetchesBefore = state.androidFetches;
+  // Both main routes newly refuse (provisional cooldown, this round
+  // exempt), the retry finds no better session, IOS answers
+  // expired, and the payload is the cached ANDROID copy alone:
+  // no new success anywhere.
   await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(state.iosFetches, iosFetchesBefore, 'IOS answered from cache');
+  assert.equal(state.androidFetches, androidFetchesBefore, 'ANDROID answered from cache');
   // The window stands: a probe round spends no session-replacement
   // retry inside it.
   const refreshesBefore = state.foregroundRefreshes;
@@ -628,13 +640,13 @@ test('a cache-only success does not clear the refusal cooldown', async () => {
   assert.equal(state.foregroundRefreshes, refreshesBefore, 'cooldown still suppresses retries');
 });
 
-test('an exempt round\'s own fresh success clears the cooldown', async () => {
+test('an exempt round\'s own new success clears the cooldown', async () => {
   const { svc, state } = makeCooldownFreshnessService({ refreshTo: 'v2' });
   await svc.getStreams('ABCDEFGHIJK');
-  await realSleep(250); // failure records lapse; IOS copy lives on
+  await realSleep(250); // failure records lapse; the ANDROID copy lives on
   state.mode = 'refuse';
   // Main routes refuse on v1, the session-replacement retry succeeds
-  // fresh on v2: the exempt round itself proves recovery.
+  // new on v2: the exempt round itself proves recovery.
   const result = await svc.getStreams('ABCDEFGHIJK');
   assert.equal(result.cached, false);
   const refreshesBefore = state.foregroundRefreshes;
@@ -642,42 +654,45 @@ test('an exempt round\'s own fresh success clears the cooldown', async () => {
   assert.ok(state.foregroundRefreshes > refreshesBefore, 'cooldown cleared: the probe retries again');
 });
 
-test('main routes refusing through retries beside a fresh IOS success keep the cooldown', async () => {
-  // Both main routes refuse fresh, the exempt round retries
-  // them on replaced sessions and they refuse again, and IOS
-  // answers fresh: the final tally is still refusal-dominated
-  // (two fresh refusals), so the IOS success neither clears
-  // the provisional window nor records a last success. The
-  // next videos spend no retry loop at all — three player
-  // fetches and no foreground replacement each — instead of
-  // re-arming and clearing every round.
+test('main routes refusing through retries beside new ANDROID and IOS successes keep the cooldown', async () => {
+  // Both main routes newly refuse, the exempt round retries
+  // them on replaced sessions and they refuse again, and
+  // ANDROID (the usual fallback) and IOS (HLS still missing
+  // beside it) answer fresh: the final tally is still
+  // refusal-dominated (two new refusals), so those
+  // successes neither clear the provisional window nor
+  // record a last success. The next videos spend no retry
+  // loop at all — four player fetches and no foreground
+  // replacement each — instead of re-arming and clearing
+  // every round.
   const fetchesById = new Map();
   const { refreshes, session } = countedSession();
   const svc = makeService(
     async (id, name) => {
       fetchesById.set(id, (fetchesById.get(id) ?? 0) + 1);
-      if (name === 'IOS') return okData(name);
+      if (name === 'ANDROID' || name === 'IOS') return okData(name);
       return refused();
     },
     { session, refusalCooldownMs: 60_000 }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.equal(first.payload.streams.video[0].itag, 137, 'IOS answers the first video');
-  assert.equal(fetchesById.get('ABCDEFGHIJK'), 7, 'main routes, two retry rounds, IOS');
+  assert.equal(first.payload.streams.video[0].itag, 300, 'ANDROID answers the first video');
+  assert.equal(fetchesById.get('ABCDEFGHIJK'), 8, 'main routes, two retry rounds, ANDROID, IOS');
   assert.equal(refreshes.foreground, 2);
   assert.equal(refreshes.background, 1);
   for (const id of ['LMNOPQRSTUV', 'MNOPQRSTUVW']) {
     const result = await svc.getStreams(id);
-    assert.equal(result.payload.streams.video[0].itag, 137, 'IOS still answers');
-    assert.equal(fetchesById.get(id), 3, 'main routes and IOS only: no retry loop');
+    assert.equal(result.payload.streams.video[0].itag, 300, 'ANDROID still answers');
+    assert.equal(fetchesById.get(id), 4, 'main routes, ANDROID and IOS only: no retry loop');
   }
   assert.equal(refreshes.foreground, 2, 'no further foreground replacement inside the window');
   assert.equal(refreshes.background, 3, 'one background replacement per round');
 });
 
 test('a refusal-dominated round that disconnects still arms the cooldown', async () => {
-  // VISIONOS and IOS refuse fresh beside an ANDROID_VR success,
-  // and the round disconnects while the producer is in flight.
+  // VISIONOS, ANDROID and IOS newly refuse beside an
+  // ANDROID_VR video-only success, and the round disconnects
+  // while the producer is in flight.
   // The tally runs however the round ends, so the next round's
   // retry loop is suppressed by the window.
   const { refreshes, session } = countedSession();
@@ -708,9 +723,9 @@ test('a refusal-dominated round that disconnects still arms the cooldown', async
   assert.equal(refreshes.foreground, before, 'cooldown from the disconnected round suppresses retries');
 });
 
-test('a fresh adaptive success in a round that then aborts clears the cooldown', async () => {
+test('a new full-format success in a round that then aborts clears the cooldown', async () => {
   // Arm the window, then disconnect a round whose VISIONOS
-  // fetch already succeeded fresh while ANDROID_VR hangs: the
+  // fetch already succeeded new while ANDROID_VR hangs: the
   // clearing judgment runs on the abort path too. An expired
   // success in the same shape clears nothing.
   const run = async (expiresInSeconds) => {
@@ -738,7 +753,7 @@ test('a fresh adaptive success in a round that then aborts clears the cooldown',
     const controller = new AbortController();
     const round = svc.getStreams('LMNOPQRSTUV', { signal: controller.signal });
     round.catch(() => {});
-    await waitFor(() => visionosDone, 'the fresh VISIONOS success to land');
+    await waitFor(() => visionosDone, 'the new VISIONOS success to land');
     if (expiresInSeconds === '1') await realSleep(1_100); // let that success expire
     controller.abort();
     await assert.rejects(round, { name: 'AbortError' });
@@ -751,7 +766,7 @@ test('a fresh adaptive success in a round that then aborts clears the cooldown',
 });
 
 test('a provisional window clears when the final tally is not refusal-dominated', async () => {
-  // Both main routes refuse fresh (provisional window), the
+  // Both main routes newly refuse (provisional window), the
   // retry turns one into an age restriction: the final tally
   // has one refusal, so the window the round started is
   // cleared and the next video's refusals retry again.
@@ -777,7 +792,7 @@ test('a provisional window clears when the final tally is not refusal-dominated'
 
 test('a round ending while another holds the exemption slot does not delete it', async () => {
   // Round A provisionally arms the window and sits in its
-  // retry backoff, exempt. A fresh success clears the window,
+  // retry backoff, exempt. A new success clears the window,
   // round B provisionally arms a new one and takes the single
   // exemption slot, and A then ends: A's round-end processing
   // must not delete B's exemption, so B's retry still runs
@@ -802,7 +817,7 @@ test('a round ending while another holds the exemption slot does not delete it',
     'round A main routes to refuse and arm provisionally'
   );
   await realSleep(200); // A is in its backoff, exempt in its own window
-  await svc.getStreams('LMNOPQRSTUV'); // fresh success: window cleared
+  await svc.getStreams('LMNOPQRSTUV'); // new success: window cleared
   const roundB = svc.getStreams('MNOPQRSTUVW'); // both main routes refuse: B arms, takes the slot
   roundB.catch(() => {});
   await rejectsCode(roundA, 403);
@@ -839,18 +854,19 @@ test('the last-success check is by sequence alone, not the wall clock', async ()
 });
 
 test('a producer refusal does not tally toward the cooldown', async () => {
-  // One adaptive refusal (VISIONOS) beside fresh adaptive
-  // successes and a producer refusal: the producer is not
-  // cooldown evidence either way, so the tally is one, the
-  // success records, and no window arms. The probe round's
-  // retry loop therefore still runs.
+  // One full-format refusal (VISIONOS) beside new
+  // full-format successes and a producer refusal: the
+  // producer is not cooldown evidence either way, so the
+  // tally is one, the success records, and no window arms.
+  // The probe round's retry loop therefore still runs.
   const { refreshes, session } = countedThrottledBackgroundSession();
   const svc = makeService(
     async (id, name, session) => {
       if (id === 'ABCDEFGHIJK') {
         if (name === 'VISIONOS' || name === 'IOS_PRODUCER') return refused();
-        // Video-only adaptive answers: IOS replaces VISIONOS,
-        // the merged set still misses audio, producer runs.
+        // Video-only full-format answers (ANDROID_VR, then
+        // ANDROID and IOS as the fallbacks): the merged set
+        // still misses audio, so the producer runs.
         return videoOnlyData(name);
       }
       if (session?.visitorId === 'v2') return okData(name);
@@ -859,10 +875,81 @@ test('a producer refusal does not tally toward the cooldown', async () => {
     { session, refusalCooldownMs: 60_000, failureCacheMs: 10_000, longFailureCacheMs: 10_000 }
   );
   const first = await svc.getStreams('ABCDEFGHIJK');
-  assert.ok(first.payload.streams.video.length > 0, 'adaptive video-only set answers');
+  assert.ok(first.payload.streams.video.length > 0, 'full-format video-only set answers');
   const { payload } = await svc.getStreams('LMNOPQRSTUV');
   assert.equal(payload.streams.video[0].itag, 137, 'no cooldown: the probe retry ran');
   assert.ok(refreshes.foreground > 0, 'the probe spent its session replacement');
+});
+
+test('cooldown evidence: ANDROID and IOS successes clear, a producer success does not', async () => {
+  // Each case arms the window on an all-refusing video, then
+  // answers a second video with exactly one new success and
+  // a tally below refusal-dominated, so whether the probe
+  // video's retry loop runs judges that success alone. The
+  // fetches of the answering round are pinned, so no other
+  // new full-format success can sneak in beside the named
+  // one: ANDROID answers beside 404s (IOS then 404s too);
+  // IOS answers beside 404s and a cached ANDROID copy seeded
+  // before the window armed (the copy is what makes IOS a
+  // candidate at all, and it is not fetched again); the
+  // producer answers beside main-route 404s and one ANDROID
+  // refusal, IOS never becoming a candidate.
+  const cases = [
+    {
+      label: 'ANDROID',
+      clears: true,
+      itag: 300,
+      fetches: ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS'],
+      answer: (name) => (name === 'ANDROID' ? okData(name) : gone()),
+    },
+    {
+      label: 'IOS',
+      clears: true,
+      itag: 300, // the cached ANDROID copy merges ahead of IOS
+      fetches: ['VISIONOS', 'ANDROID_VR', 'IOS'],
+      seed: (name) => (name === 'ANDROID' ? okData(name) : gone()),
+      answer: (name) => (name === 'IOS' ? okData(name) : gone()),
+    },
+    {
+      label: 'IOS_PRODUCER',
+      clears: false,
+      itag: 299,
+      fetches: ['VISIONOS', 'ANDROID_VR', 'ANDROID', 'IOS_PRODUCER'],
+      answer: (name) => {
+        if (name === 'IOS_PRODUCER') return okData(name);
+        if (name === 'ANDROID') return refused();
+        return gone();
+      },
+    },
+  ];
+  for (const { label, clears, itag, fetches, seed, answer } of cases) {
+    const { refreshes, session } = countedSession();
+    let phase = seed ? 'seed' : 'answer';
+    const { svc, called } = recordingService(
+      async (id, name) => {
+        if (id !== 'LMNOPQRSTUV') return refused(); // the arming and probe videos
+        return phase === 'seed' ? seed(name) : answer(name);
+      },
+      { session, refusalCooldownMs: 60_000, failureCacheMs: 150, longFailureCacheMs: 150 }
+    );
+    if (seed) {
+      await svc.getStreams('LMNOPQRSTUV'); // cache the ANDROID copy
+      await realSleep(250); // failure records lapse; the copy lives on
+      phase = 'answer';
+    }
+    await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403); // arms the window
+    called.length = 0;
+    const { payload } = await svc.getStreams('LMNOPQRSTUV');
+    assert.deepEqual(called, fetches, `${label}: the answering round's fetches`);
+    assert.equal(payload.streams.video[0].itag, itag, `${label}: the answering source`);
+    const beforeProbe = refreshes.foreground;
+    await rejectsCode(() => svc.getStreams('MNOPQRSTUVW'), 403);
+    assert.equal(
+      refreshes.foreground > beforeProbe,
+      clears,
+      `${label} success ${clears ? 'clears' : 'does not clear'} the cooldown`
+    );
+  }
 });
 
 test('cooldown tally: HTTP-level refusals count, plain 502 failures do not', async () => {

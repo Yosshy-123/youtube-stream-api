@@ -12,12 +12,12 @@ const { spawnSync } = require('node:child_process');
 const { Readable } = require('node:stream');
 // Child processes get an explicitly listed environment, not
 // the whole inherited one: the one builder, shared with the
-// release script's subprocesses (scripts/create-releases.js),
+// release script's subprocesses (scripts/child-env.js),
 // copies only what a child needs to start (plus the locale
 // git/gh messages are read in) and applies the overrides each
 // spawn states. Nothing else (proxy variables, NODE_OPTIONS,
 // ...) can leak in and move the behavior under test.
-const { childEnv } = require('../scripts/create-releases');
+const { childEnv } = require('../scripts/child-env');
 
 // The harness's own timers and clock are the real ones, captured
 // before any test mocks them: a waitFor deadline, realSleep or
@@ -36,6 +36,15 @@ const realSleep = (ms) => new Promise((r) => realSetTimeout(r, ms));
 // cannot stall the flush it waits on.
 const flush = () => new Promise((r) => realSetImmediate(r));
 
+// The code lines of a source, full-line comments removed:
+// a mention in one is not a read or wiring. Other comment
+// and spelling forms are not tracked; the guards using
+// this state that limit where they stand.
+const codeOnly = (source) =>
+  source.split('\n')
+    .filter((line) => !line.trimStart().startsWith('//'))
+    .join('\n');
+
 // Apply [key, value] entries to process.env, deleting a
 // key whose value is undefined.
 const applyEnv = (entries) => {
@@ -46,31 +55,29 @@ const applyEnv = (entries) => {
 };
 
 // The environment names src/config.js reads, derived
-// here once from its source -- the process.env.NAME form
-// used there, the bracket forms process.env['NAME'] and
-// process.env["NAME"], and a destructuring
-// { NAME, OTHER: alias } = process.env -- so every harness
-// list that saves or clears the environment around a
-// config load states this one list instead of restating
-// the names. https_proxy is read only to reject it; it
-// stands first, because where names fold case (Windows)
-// it is HTTPS_PROXY itself. An alias
-// (const env = process.env), a rest binding, and a
-// computed or template-literal name state no name in
-// this reading and are not tracked.
+// here once from its source in the process.env.NAME form
+// used there, so every harness list that saves or clears
+// the environment around a config load states this one
+// list instead of restating the names. https_proxy is
+// read only to reject it; it stands first, because where
+// names fold case (Windows) it is HTTPS_PROXY itself.
+// Any other process.env spelling there (a bracket read,
+// say) would leak past this list, so it fails loud here
+// instead of being read: full-line comments are removed
+// first, as repo-config's codeOnly does, so a mention in
+// one does not trip it.
 const configEnvNames = (() => {
-  const source = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'config.js'), 'utf8');
+  const source = codeOnly(fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'config.js'), 'utf8'));
   const names = [];
-  for (const match of source.matchAll(
-    /\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*\])/g)) {
-    names.push(match[1] ?? match[2] ?? match[3]);
+  for (const match of source.matchAll(/\bprocess\.env\.([A-Za-z_]\w*)/g)) {
+    names.push(match[1]);
   }
-  for (const match of source.matchAll(/\{([^{}]*)\}\s*=\s*process\.env\b/g)) {
-    for (const entry of match[1].split(',')) {
-      const name = /^\s*([A-Za-z_]\w*)\s*(?::|=|$)/.exec(entry);
-      if (name) names.push(name[1]);
-    }
+  const occurrences = [...source.matchAll(/\bprocess\.env\b/g)].length;
+  if (occurrences !== names.length) {
+    throw new Error(
+      'src/config.js reads process.env outside the ' +
+      'process.env.NAME form configEnvNames derives');
   }
   const unique = [...new Set(names)];
   return [
@@ -79,38 +86,42 @@ const configEnvNames = (() => {
   ];
 })();
 
-// The production wiring values the harness needs, taken
-// from src/config itself so no copy can drift. Config
-// reads its environment at load, so it is loaded here
-// with those variables cleared -- the ambient environment
-// can neither move nor fail a test that only needs a
-// bound -- and the saved environment and any prior
-// module-cache entry are restored afterwards.
-const testConfig = (() => {
+// Load src/config fresh under exactly the stated
+// environment: every name config reads is cleared first
+// (configEnvNames, https_proxy first for case-folding
+// environments), then the stated entries are applied.
+// Every name cleared or stated, and any prior
+// module-cache entry, is restored afterwards, and the
+// fresh entry dropped, so no later load inherits a
+// test's environment.
+const loadConfig = (env = {}) => {
   const configPath = require.resolve('../src/config');
-  const savedEnv = configEnvNames
+  const savedEnv = [...new Set([...configEnvNames, ...Object.keys(env)])]
     .map((key) => [key, process.env[key]]);
   for (const [key] of savedEnv) delete process.env[key];
+  applyEnv(Object.entries(env));
   const cachedModule = require.cache[configPath];
   delete require.cache[configPath];
   try {
-    const config = require(configPath);
-    return Object.fromEntries(
-      [
-        'maxHeaderSizeBytes', 'port', 'cacheTtlMs',
-        'cacheMaxEntries', 'cacheMaxCharge',
-        'bodyCacheMaxEntries', 'bodyCacheMaxCharge', 'failureCacheMaxEntries',
-        'failureCacheMaxCharge', 'upstreamConcurrency', 'maxInFlightDecodedBytes',
-        'failureCacheMs', 'longFailureCacheMs', 'sessionPoolSize',
-        'upstreamTimeoutMs', 'refusalCooldownMs', 'sessionMaxAgeMs',
-        'retryDelaysMs',
-      ].map((key) => [key, config[key]])
-    );
+    return require(configPath);
   } finally {
     delete require.cache[configPath];
     if (cachedModule) require.cache[configPath] = cachedModule;
     applyEnv(savedEnv);
   }
+};
+
+// The production wiring values the harness needs, taken
+// from src/config itself so no copy can drift, loaded
+// with the ambient environment cleared so it can neither
+// move nor fail a test that only needs a bound.
+const testConfig = (() => {
+  const config = loadConfig();
+  // Every config key except the proxy and API-key wiring:
+  // derived from config's own keys, so a new wiring value
+  // stands here without a second hand-written list.
+  const { httpsProxy, apiKey, ...values } = config;
+  return values;
 })();
 
 // Poll until the condition holds, instead of sleeping a fixed
@@ -217,12 +228,30 @@ const withEnv = async (overrides, fn) => {
   }
 };
 
-// One HTTP request to a spawned server. The bound is a
-// socket-inactivity timeout, not a total deadline: a
-// server that keeps sending without finishing is not cut
-// by it, while one that goes silent fails the request at
-// the timeout instead of hanging the test until the
-// runner's own timeout.
+// Run fn with console.error captured into logged (each
+// call's first argument, as stated), restoring the
+// real one afterwards even when fn throws. Answers
+// fn's answer, so a test judges the captured lines
+// inside the run or after it, through the array it
+// stated.
+const withConsoleError = async (logged, fn) => {
+  const realError = console.error;
+  console.error = (e) => logged.push(e);
+  try {
+    return await fn();
+  } finally {
+    console.error = realError;
+  }
+};
+
+// One HTTP request to a spawned server. The time bound
+// is a socket-inactivity timeout, not a total deadline:
+// a server that keeps sending without finishing is not
+// cut by it, while one that goes silent fails the
+// request at the timeout instead of hanging the test
+// until the runner's own timeout. The body is capped at
+// 16MiB (a design choice, runSync's subprocess bound):
+// past it the request is destroyed and fails.
 const request = (port, method, urlPath, agent) =>
   // Resolving and rejecting are idempotent, so whichever
   // of the end, response-error and request-error paths
@@ -230,15 +259,23 @@ const request = (port, method, urlPath, agent) =>
   // nothing.
   new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, agent }, (res) => {
-      // Decode as a stream, not chunk by chunk: a multi-byte
+      const chunks = [];
+      let bytes = 0;
+      res.on('data', (c) => {
+        bytes += c.length;
+        if (bytes > 16 * 1_024 * 1_024) {
+          req.destroy(new Error(`response exceeded the 16MiB limit: ${method} ${urlPath}`));
+          return;
+        }
+        chunks.push(c);
+      });
+      // Decoded whole, not chunk by chunk: a multi-byte
       // character split across chunks would garble if each
       // chunk were stringified on its own.
-      res.setEncoding('utf8');
-      let body = '';
-      res.on('data', (c) => (body += c));
-      res.on('end', () =>
-        resolve({ status: res.statusCode, headers: res.headers, body })
-      );
+      res.on('end', () => resolve({
+        status: res.statusCode, headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
       // A response cut mid-body rejects like a request error,
       // instead of hanging until the timeout below.
       res.on('error', reject);
@@ -290,15 +327,73 @@ const freePort = () =>
 // environment: env is childEnv(envOverrides) -- the listed
 // keys plus the stated overrides, never the inherited
 // environment whole -- so a hung or environment-sensitive
-// run fails as itself. The bound defaults to ten seconds;
-// a run whose own work needs longer states it.
+// run fails as itself. The time bound defaults to ten
+// seconds; a run whose own work needs longer states it.
+// The output bound is stated rather than left to
+// spawnSync's 1MiB default, which a verbose failure
+// diagnostic would cross and be killed for, masking the
+// failure it was printing: 16MiB per stream, the release
+// runner's own subprocess bound (a design choice).
 const runSync = (command, args, { cwd, envOverrides, timeoutMs = 10_000 } = {}) =>
   spawnSync(command, args, {
     cwd,
     encoding: 'utf8',
     env: childEnv(envOverrides),
     timeout: timeoutMs,
+    maxBuffer: 16 * 1_024 * 1_024,
   });
+
+// Drain a child stream keeping only its last 64KiB of
+// text (a design choice), with the full length stated
+// after the kept tail once anything fell off, so the
+// truncation is never silent: a child that floods its
+// stdout or stderr cannot grow the test process without
+// bound, and draining continues however much arrives,
+// so the child never blocks on a full pipe either. The
+// tail is where a failure's verdict sits. A needle, where
+// stated, is judged chunk by chunk as the text arrives
+// -- with the previous tail's end carried over, so a
+// needle split across chunks still counts -- because
+// the kept tail alone could have dropped the very line
+// the judgment asks about. At most the kept tail carries
+// over a chunk boundary, so a needle past 65,537 code
+// units split across chunks can be missed: needles state
+// a short verdict line, inside that bound. A cut splitting
+// a surrogate pair drops the orphaned half. text()
+// answers the kept tail for a failure message;
+// sawNeedle() the chunk judgment; stop() detaches the
+// drain where the caller bounded its watch to one phase,
+// and presumes another drain stays attached or the stream
+// is ending: with no drain left, a child writing past its
+// pipe buffer blocks.
+const collectTail = (stream, needle) => {
+  stream.setEncoding('utf8');
+  let tail = '';
+  let total = 0;
+  let needleSeen = false;
+  const onData = (chunk) => {
+    total += chunk.length;
+    if (needle && !needleSeen) {
+      needleSeen = (tail.slice(1 - needle.length) + chunk).includes(needle);
+    }
+    const combined = chunk.length >= 65_536 ? chunk : tail + chunk;
+    tail = combined.slice(-65_536);
+    if (
+      tail.length < combined.length &&
+      /^[\uDC00-\uDFFF]/.test(tail) &&
+      /[\uD800-\uDBFF]/.test(combined[combined.length - tail.length - 1])
+    ) {
+      tail = tail.slice(1);
+    }
+  };
+  stream.on('data', onData);
+  return {
+    text: () =>
+      total > tail.length ? `${tail} [${total} chars total]` : tail,
+    sawNeedle: () => needleSeen,
+    stop: () => stream.removeListener('data', onData),
+  };
+};
 
 // The code-only rejection judgment, stated once: the
 // operation (thunk or promise, as the caller states it)
@@ -417,17 +512,21 @@ const stubHttpRes = (statusCode, body, headers = {}) => {
 };
 
 module.exports = {
+  codeOnly,
   configEnvNames,
+  loadConfig,
   testConfig,
   realSleep,
   flush,
   waitFor,
+  withConsoleError,
   withDateOffset,
   withFixedNow,
   withEnv,
   applyEnv,
   raceTimeout,
   runSync,
+  collectTail,
   assertChildExits,
   rejectsCode,
   rejectsCodeMessage,

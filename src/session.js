@@ -657,8 +657,6 @@ function createSessionProvider({ poolSize, maxAgeMs, fetchImpl }) {
       );
     if (!starter) return Promise.resolve(old);
     const starterPrevious = starter.value;
-    // fill() hands back the joined fill's promise, or
-    // starts the starter's fill.
     const landing = fill(starter);
     starter.inflight.replacing = true;
     if (!background) {

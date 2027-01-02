@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { scanTree } = require('../scripts/check-syntax');
-const { configEnvNames } = require('../test-helpers/common');
+const { codeOnly, configEnvNames } = require('../test-helpers/common');
 
 const root = path.join(__dirname, '..');
 // The syntax checker's scan is the one tree walk that
@@ -25,7 +25,8 @@ test('every module outside test/ except server.js loads', () => {
   const cleared = configEnvNames;
   for (const rel of jsFiles.filter((rel) => rel.startsWith('src/') || rel === 'server.js')) {
     if (rel === 'src/config.js') continue;
-    const source = fs.readFileSync(path.join(root, rel), 'utf8');
+    const source = codeOnly(
+      fs.readFileSync(path.join(root, rel), 'utf8'));
     assert.ok(!/\bprocess\.env\b/.test(source),
       `${rel} must not read the environment`);
   }

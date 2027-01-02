@@ -41,6 +41,16 @@ test('isHttpError is the outward shape: integer code in 400..599 and a string me
     assert.equal(isHttpError(e), false);
     assert.equal(failureRecordOf(e), null);
   }
+  // The machine-readable code is part of the same shape: a
+  // non-string errorCode is internal, not a body value JSON
+  // cannot state; absent and string forms are the shape.
+  for (const errorCode of [42, 10n, null, {}]) {
+    const e = httpError(403, 'x', { errorCode });
+    assert.equal(isHttpError(e), false, String(errorCode));
+    assert.equal(failureRecordOf(e), null);
+  }
+  assert.equal(isHttpError(httpError(403, 'x')), true);
+  assert.equal(isHttpError(httpError(403, 'x', { errorCode: 'bot_check' })), true);
 });
 
 test('abort errors are identified by name alone', () => {
@@ -56,8 +66,8 @@ test('abort errors are identified by name alone', () => {
 
 test('failure records are created whole; the boundary translations state one form each', () => {
   const expectedRecord = (code, message, over = {}) => ({
-    code, message, upstreamStatusCode: null, restricted: null,
-    localResourceFailure: false, ...over,
+    code, message, errorCode: 'upstream_error', upstreamStatusCode: null,
+    restricted: null, localResourceFailure: false, ...over,
   });
   assert.deepEqual(failureRecord(404, 'gone'), expectedRecord(404, 'gone'));
   // The player boundary: a thrown httpError states an upstream
@@ -87,4 +97,23 @@ test('failure records are created whole; the boundary translations state one for
     failureRecordOf(httpError(502, 'upstream timeout')),
     failureRecord(502, 'upstream timeout')
   );
+  // A stated machine-readable code crosses the boundary as
+  // stated; unstated, the record carries the default above.
+  assert.deepEqual(
+    failureRecordOf(httpError(403, 'bot wall', { errorCode: 'bot_check' })),
+    expectedRecord(403, 'bot wall', { errorCode: 'bot_check' })
+  );
+  assert.deepEqual(
+    failureRecord(404, 'gone', { errorCode: 'video_unavailable' }),
+    expectedRecord(404, 'gone', { errorCode: 'video_unavailable' })
+  );
+  // Only the two refusal statuses cross as upstreamStatusCode;
+  // any other stated value records as none.
+  for (const upstreamStatusCode of [500, '403', 'x\nforged', null]) {
+    assert.deepEqual(
+      failureRecordOf(httpError(502, 'upstream HTTP x', { upstreamStatusCode })),
+      expectedRecord(502, 'upstream HTTP x'),
+      String(upstreamStatusCode)
+    );
+  }
 });

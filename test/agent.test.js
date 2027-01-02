@@ -356,11 +356,11 @@ test('the raw proxy authority is judged as written, not as the URL parser rewrit
     assert.throws(() => parseProxyUrl(url), /HTTPS_PROXY/, url);
   }
   assert.equal(parseProxyUrl('http://0.0.0.0:3128').hostname, '0.0.0.0');
-  assert.equal(parseProxyUrl('http://01.example.com:3128').hostname, '01.example.com');
+  assert.equal(parseProxyUrl('http://01.googlevideo.com:3128').hostname, '01.googlevideo.com');
   assert.equal(parseProxyUrl('http://example.com.:3128').hostname, 'example.com.');
   assert.equal(parseProxyUrl('http://EXAMPLE.COM:3128').hostname, 'example.com');
   // A single-label or underscore proxy host is a legitimate
-  // local name, unlike a stream URL host.
+  // local name.
   assert.equal(parseProxyUrl('http://proxy:8080').hostname, 'proxy');
   assert.equal(parseProxyUrl('http://my_proxy:8080').hostname, 'my_proxy');
   // A leading-zero port is read as the port it spells.

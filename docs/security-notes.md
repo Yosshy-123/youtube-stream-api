@@ -15,7 +15,7 @@ If `HTTPS_PROXY` contains credentials, that username and password are sent to th
 
 ## Validating upstream responses and format URLs
 
-- A returned format URL must meet [Format URL conditions](format-selection.md#format-url-conditions). Format URLs are fetched by the caller, so those risks fall on the caller; the conditions do not verify what the host resolves to or where a redirect leads. When handing a format URL to ffmpeg, `-protocol_whitelist https,tls,tcp,httpproxy` before each `-i` limits that input, including redirects, to HTTPS (and the `http_proxy` proxy when that is set); it does not limit which HTTPS host is contacted.
+- A returned format URL, and the `hlsManifestUrl` manifest URL, must meet [Format URL conditions](format-selection.md#format-url-conditions). Format URLs are fetched by the caller, so those risks fall on the caller; the conditions do not verify what the host resolves to or where a redirect leads. When handing a format URL to ffmpeg, `-protocol_whitelist https,tls,tcp,httpproxy` before each `-i` limits that input, including redirects, to HTTPS (and the `http_proxy` proxy when that is set); it does not limit which HTTPS host is contacted.
 - A field with an unexpected type generally becomes `null` or falls back to another route's value (see [Response](api.md#response)). Upstream headers and bodies have internal limits ([State and limits](state-and-limits.md)); there is no limit on the number of formats per route beyond the player response body limit.
 - Decoding of the upstream `Content-Encoding` supports only a single gzip; no header, an empty value, and `identity` pass through, and anything else is unsupported (see [Upstream connections and state](architecture.md#upstream-connections-and-state)).
 

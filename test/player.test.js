@@ -320,7 +320,7 @@ test('invalid UTF-8 is invalid JSON; valid UTF-8 is read as stated', async () =>
   const corrupted = Buffer.concat([
     Buffer.from(
       '{"streamingData":{"adaptiveFormats":[' +
-        '{"url":"https://example.com/videoplayback?sig=abc'
+        '{"url":"https://rr.googlevideo.com/videoplayback?sig=abc'
     ),
     Buffer.from([0xff]),
     Buffer.from('"}]}}'),
@@ -933,7 +933,7 @@ test('a normal-shaped large response is parsed', async () => {
   // content, not structure.
   const formats = Array.from({ length: 40 }, (_, i) => ({
     itag: 137 + i,
-    url: `https://rr.example.com/videoplayback?x=${'[{,:}]'.repeat(80)}`,
+    url: `https://rr.googlevideo.com/videoplayback?x=${'[{,:}]'.repeat(80)}`,
     mimeType: 'video/mp4; codecs="avc1.640028"',
   }));
   const body = JSON.stringify({
@@ -990,7 +990,7 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
     'the budget failure is marked local (service.js neither caches nor tallies it)'
   );
 
-  // Released: a fresh fetch of the same size fits again.
+  // Released: a new fetch of the same size fits again.
   const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos);
   third.catch(() => {});
   await flush();

@@ -12,7 +12,7 @@ const http = require('node:http');
 const zlib = require('node:zlib');
 const { httpError } = require('../src/errors');
 const { nowMs } = require('../src/clock');
-const { flush, raceTimeout, listen, request, waitFor, withFixedNow, trackSockets } = require('../test-helpers/common');
+const { flush, raceTimeout, listen, request, waitFor, withFixedNow, trackSockets, withConsoleError } = require('../test-helpers/common');
 const {
   withGzip,
   withHeldGzip,
@@ -29,7 +29,7 @@ const {
   callHandler,
   ask,
 } = require('../test-helpers/app');
-const { sessionOf, recordingService, visionosRefusedOthersOk } = require('../test-helpers/service');
+const { sessionOf, recordingService, okData, refused } = require('../test-helpers/service');
 
 // Deterministic pseudo-random data: its gzipped form stays
 // about as large as the plain form.
@@ -80,7 +80,7 @@ test('body-cache deadline is the service absolute moment: gzip time does not ext
       const first = await callHandler(handle, { headers: { 'accept-encoding': 'gzip' } });
       assert.equal(first.code, 200);
       // The deadline bounds retention for later hits, not
-      // this round's own answer: the fresh body is sent as
+      // this round's own answer: the new body is sent as
       // a MISS even though the gzip wait crossed it. (A hit
       // waiter crossing its deadline falls through instead;
       // the tests below pin that side.)
@@ -131,7 +131,7 @@ test('a gzip landing after its body expired does not evict a live body', async (
 
 test('a hit whose body is replaced during its gzip wait answers from the standing newer body', async () => {
   // The waited-on body is evicted while its lazy gzip is
-  // held, a fresh round then stores a newer body for the
+  // held, a new round then stores a newer body for the
   // same id, and the waited-on body's own deadline passes
   // before the held compression lands. The waiter must
   // still answer from that standing newer body as a HIT --
@@ -233,7 +233,7 @@ test('a hit whose deadline passes during its gzip wait falls through to the serv
   // compression is held, with no newer body standing.
   // When it lands, the waiter must not answer with the
   // expired body (plain or gzipped): it falls through to
-  // the service and answers the fresh round as a MISS. A
+  // the service and answers the new round as a MISS. A
   // fixed clock the test moves past the deadline pins the
   // overlap without a sleep, as in the newer-body test
   // above: load cannot move the deadline before the
@@ -259,11 +259,11 @@ test('a hit whose deadline passes during its gzip wait falls through to the serv
       const waited = await waiter;
       assert.equal(waited.code, 200);
       assert.equal(waited.headers['X-Cache'], 'MISS',
-        'the expired body does not answer; the fresh round does');
+        'the expired body does not answer; the new round does');
       assert.equal(counter.calls, 2, 'the waiter fell through to the service');
       assert.equal(waited.headers['Content-Encoding'], 'gzip');
       assert.equal(JSON.parse(zlib.gunzipSync(waited.body).toString()).data[0], '2',
-        'the fresh body answers, not the expired one');
+        'the new body answers, not the expired one');
       const again = await callHandler(handle);
       assert.equal(again.headers['X-Cache'], 'HIT');
       assert.equal(JSON.parse(again.body.toString()).data[0], '2');
@@ -301,12 +301,12 @@ test('a hit at exactly its deadline after its gzip wait falls through to the ser
       const waited = await waiter;
       assert.equal(waited.code, 200);
       assert.equal(waited.headers['X-Cache'], 'MISS',
-        'at the deadline the stored body does not answer; the fresh round does');
+        'at the deadline the stored body does not answer; the new round does');
       assert.equal(counter.calls, 2, 'the waiter fell through to the service');
       assert.equal(
         JSON.parse(zlib.gunzipSync(waited.body).toString()).data[0],
         '2',
-        'the fresh body answers, not the expired one'
+        'the new body answers, not the expired one'
       );
     });
   });
@@ -359,15 +359,27 @@ test('a failed lazy gzip answers plain and the next hit retries it', async () =>
 });
 
 test('integration: a complete set with a failed route stays body-cached until its deadline', async () => {
-  // VISIONOS refuses (403) while IOS + ANDROID_VR answer whole: the set
-  // is complete and its body is cached until the failure
+  // VISIONOS refuses (403) while ANDROID_VR, ANDROID and IOS
+  // answer whole: the set is complete (ANDROID whole with
+  // the IOS HLS manifest) and its body is cached until the
+  // failure
   // window's end. The background session replacement landing
   // and deleting the VISIONOS failure entry does not drop
   // the body early; the deadline is the bound.
   const { promise: replacementGate, resolve: releaseReplacement } = Promise.withResolvers();
   let replacementLanded = false;
   const { svc: service, called: fetches } = recordingService(
-    visionosRefusedOthersOk,
+    async (id, name) => {
+      if (name === 'VISIONOS') return refused();
+      const data = okData(name);
+      // The IOS answer states the HLS manifest the complete
+      // set needs; the other fallbacks state none.
+      if (name === 'IOS') {
+        data.streamingData.hlsManifestUrl =
+          'https://x.googlevideo.com/hls.m3u8';
+      }
+      return data;
+    },
     {
       session: {
         get: async () => sessionOf('v1'),
@@ -383,7 +395,7 @@ test('integration: a complete set with a failed route stays body-cached until it
   const first = await callHandler(handle);
   assert.equal(first.code, 200);
   assert.equal(first.headers['X-Cache'], 'MISS');
-  assert.deepEqual(fetches.sort(), ['ANDROID_VR', 'IOS', 'VISIONOS']);
+  assert.deepEqual(fetches.sort(), ['ANDROID', 'ANDROID_VR', 'IOS', 'VISIONOS']);
   // Let the background replacement land (deleting the VISIONOS
   // failure entry), then ask again.
   releaseReplacement();
@@ -406,7 +418,7 @@ test('only the plain origin-form request target routes; other forms are 404', as
   // in the path are all unknown paths: 404, never routed.
   for (const url of [
     'http://localhost:8080/api/stream?id=ABCDEFGHIJK',
-    'https://example.com/api/stream?id=ABCDEFGHIJK',
+    'https://rr.googlevideo.com/api/stream?id=ABCDEFGHIJK',
     'ftp://localhost:8080/api/stream?id=ABCDEFGHIJK',
     '*',
     '/x/../api/stream?id=ABCDEFGHIJK',
@@ -484,11 +496,12 @@ test('coalesced callers share one error body: serialized and gzipped once', asyn
 });
 
 test('distinct errors never share a body form', async () => {
-  // Sharing is by error identity alone: a different message
+  // Sharing is by identity alone: a different message
   // answers its own body, and the same message on a distinct
-  // error object -- as a failure-cache replay surfaces, a
-  // fresh error per round -- is serialized and gzipped for
-  // itself, never answered from the first error's forms.
+  // recordless error object is serialized and gzipped for
+  // itself, never answered from the first error's forms. A
+  // failure-cache replay instead carries its standing
+  // record's identity (the integration test below).
   const messages = ['a'.repeat(5_000), 'b'.repeat(5_000), 'a'.repeat(5_000)];
   let next = 0;
   const handle = throwingHandler(() => httpError(502, messages[next++]));
@@ -504,6 +517,42 @@ test('distinct errors never share a body form', async () => {
     }
     assert.notEqual(ress[0].body, ress[2].body, 'same text, distinct error: no shared form');
     assert.equal(gzip.calls, 3, 'each distinct error compresses for itself');
+  });
+});
+
+test('integration: a failure-cache replay shares the new failure body forms', async () => {
+  // Both main routes answer an age restriction with a long
+  // reason: the surfaced record stands in the failure
+  // cache, and the repeat round replays it, surfacing a
+  // new error over the same record. Its body forms are
+  // the ones the new failure made -- serialized and
+  // gzipped once -- while X-Cache is each round's own
+  // judgment (MISS, then HIT).
+  const message = 'x'.repeat(5_000);
+  const { svc: service, called: fetches } = recordingService(
+    async () => ({ playabilityStatus: { status: 'AGE_VERIFICATION_REQUIRED', reason: message } })
+  );
+  const handle = makeHandler(service);
+  await withConsoleError([], async () => {
+    await withHeldGzip(0, async (gzip) => {
+      const first = await callHandler(handle, { headers: { 'accept-encoding': 'gzip' } });
+      assert.equal(first.code, 403);
+      assert.equal(first.headers['X-Cache'], 'MISS');
+      assert.equal(first.headers['Content-Encoding'], 'gzip');
+      assert.equal(JSON.parse(zlib.gunzipSync(first.body).toString()).error, message);
+      const fetchesAfterFirst = fetches.length;
+      const replay = await callHandler(handle, { headers: { 'accept-encoding': 'gzip' } });
+      assert.equal(replay.code, 403);
+      assert.equal(replay.headers['X-Cache'], 'HIT', 'the replay round is all cache');
+      assert.equal(fetches.length, fetchesAfterFirst, 'the repeat replayed, not fetched');
+      assert.equal(replay.body, first.body, 'the one gzipped form serves the replay');
+      const plain = await callHandler(handle);
+      assert.equal(plain.headers['Content-Encoding'], undefined);
+      assert.equal(JSON.parse(plain.body.toString()).error, message);
+      const plainReplay = await callHandler(handle);
+      assert.equal(plainReplay.body, plain.body, 'the one plain form serves every replay');
+      assert.equal(gzip.calls, 1, 'the error body is gzipped once across rounds');
+    });
   });
 });
 
@@ -535,25 +584,19 @@ test('a GET carrying an unread body closes the connection after the response', a
   // therefore carries Connection: close and the socket is not
   // kept alive — on the success path and on errors alike. A
   // body is declared by any Transfer-Encoding header at all,
-  // or by a Content-Length that is not absent or all zeros
-  // (an empty one included). No spelling is read as a number.
+  // or by a Content-Length that is not absent or all zeros.
+  // Only the forms the HTTP parser passes to the handler
+  // stand here: a signed, fractional, empty or otherwise
+  // malformed Content-Length is a parser failure (400)
+  // before the handler runs, and surrounding whitespace is
+  // trimmed by the parser, so those spellings never arrive.
+  // No spelling is read as a number.
   // [headers, closes the connection]
   for (const [headers, closes] of [
     [{ 'content-length': '5' }, true],
     [{ 'content-length': '005' }, true],
-    [{ 'content-length': ' 5' }, true],
-    [{ 'content-length': '5 ' }, true],
-    [{ 'content-length': '+5' }, true],
-    [{ 'content-length': '5.0' }, true],
-    [{ 'content-length': '0x5' }, true],
-    [{ 'content-length': ['5'] }, true],
-    [{ 'content-length': '9'.repeat(30) }, true],
-    [{ 'content-length': '-5' }, true],
-    [{ 'content-length': 'abc' }, true],
-    [{ 'content-length': '' }, true],
     [{ 'transfer-encoding': 'chunked' }, true],
     [{ 'transfer-encoding': 'identity' }, true],
-    [{ 'transfer-encoding': '' }, true],
     [{}, false],
     [{ 'content-length': '0' }, false],
     [{ 'content-length': '00' }, false],
@@ -946,29 +989,23 @@ test('an unstored body turned away by admission answers plain and a later caller
   );
 });
 
-test('coalesced subscribers after the first make no body-store attempt', async () => {
+test('coalesced subscribers share one plain body and the first store stands', async () => {
   // Every subscriber holds the same plain body and round
   // sequence, so only the first store can stand; the rest
-  // peek the standing entry and skip the attempt, whose
-  // only effect would be sweeping expired entries again
-  // (they are swept at the next actual insertion, as the
-  // sweep test above covers). Store attempts are observed
-  // only by proxy, through clock reads: a peek at the
-  // standing entry reads the clock once, and an attempt
-  // reads it twice (the store time and the cache's sweep
-  // moment). The exact internal count is not pinned; the
-  // bound below only has to catch every subscriber
-  // attempting the store, which would read the clock at
-  // least twice each. This is deliberately a performance
-  // pin, not a behavior assertion: the first attempt
-  // already sweeps every expired entry, and a repeated
-  // attempt at the same round sequence changes no
-  // recency or charge (cache.js), so the only difference
-  // it makes is the redundant sweep work itself, which
-  // clock reads proxy. The cost is that an internal
-  // change in reads per peek or attempt can move the
-  // count without moving behavior; the loose bound is
-  // what keeps that cost small.
+  // peek the standing entry and skip the attempt (app.js).
+  // Judged by result alone: every subscriber is answered
+  // the one plain body as a MISS, and the stored body
+  // then answers as a HIT. Blind spot, stated plainly:
+  // a repeated store attempt by a later subscriber would
+  // change none of that -- at the same round sequence it
+  // cannot replace the standing entry, and its only
+  // effect would be sweeping expired entries again (they
+  // are swept at the next actual insertion, as the sweep
+  // test above covers) -- so this test cannot see that
+  // redundant sweep work return. Pinning it would take
+  // an internal proxy (clock reads per peek/attempt),
+  // which moves with internal read counts that change no
+  // behavior; the sweep cost is left unpinned.
   const result = serviceResult({
     payload: { id: 'ABCDEFGHIJK', data: 'x'.repeat(100) },
     ...bodyCacheFields(),
@@ -982,26 +1019,13 @@ test('coalesced subscribers after the first make no body-store attempt', async (
   );
   const pending = Array.from({ length: 50 }, () => callHandler(handle));
   await flush(); // every subscriber is past the body-cache lookup, waiting on the round
-  const realPerformanceNow = performance.now;
-  let clockReads = 0;
-  performance.now = () => {
-    clockReads++;
-    return realPerformanceNow.call(performance);
-  };
-  let ress;
-  try {
-    release();
-    ress = await Promise.all(pending);
-  } finally {
-    performance.now = realPerformanceNow;
-  }
+  release();
+  const ress = await Promise.all(pending);
   for (const res of ress) {
     assert.equal(res.code, 200);
     assert.equal(res.headers['X-Cache'], 'MISS');
     assert.equal(res.body, ress[0].body, 'the one plain body serves every subscriber');
   }
-  assert.ok(clockReads < 100,
-    `one store attempt, the other subscribers only peek (clock reads: ${clockReads})`);
   const hit = await callHandler(handle);
   assert.equal(hit.headers['X-Cache'], 'HIT', 'the first store stands');
 });

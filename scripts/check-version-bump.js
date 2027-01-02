@@ -3,10 +3,11 @@
 // Plain semver only: build metadata does not raise precedence
 // yet would name a distinct tag.
 //
-// This file is the shared home of sanitizeForLog/semver: the
-// version job extracts and runs it alone, so it must require
-// only Node builtins. Other scripts import from here, so a
-// tree carries one copy of each helper.
+// This file is the shared home of sanitizeForLog,
+// boundedDetail and semver: the version job extracts and
+// runs it alone, so it must require only Node builtins.
+// Other scripts import from here, so a tree carries one
+// copy of each helper.
 //
 // Dependabot is exempt from raising (its changes here are
 // .github/ pins; a raise would mint a release of unchanged
@@ -26,20 +27,84 @@ const fs = require('node:fs');
 // joiner, and every Unicode format character (category
 // Cf) in unverified log strings, so embedded text cannot
 // start a new log line, move the cursor, recolor the log,
-// or reorder what a reader sees (log spoofing). Printable
-// text passes through unchanged, including a leading
-// "::": callers must not place unverified text at the
-// start of a line.
+// or reorder what a reader sees with a format character
+// (log spoofing). That is the whole claim: other
+// characters, printable or not, pass through unchanged,
+// a leading "::" included, so callers must not place
+// unverified text at the start of a line.
+const SANITIZE_RE = /[\u0000-\u001f\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/gu;
+const SANITIZED_CHAR_RE = /^[\u0000-\u001f\u007f-\u009f\u034f\u2028\u2029\p{Cf}]$/u;
+
+function escapeForLog(ch) {
+  const cp = ch.codePointAt(0);
+  return cp > 0xffff ? `\\u{${cp.toString(16)}}` : `\\u${cp.toString(16).padStart(4, '0')}`;
+}
+
 function sanitizeForLog(text) {
-  return text.replace(
-    /[\u0000-\u001f\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/gu,
-    (ch) => {
-      const cp = ch.codePointAt(0);
-      return cp > 0xffff
-        ? `\\u{${cp.toString(16)}}`
-        : `\\u${cp.toString(16).padStart(4, '0')}`;
+  return text.replace(SANITIZE_RE, escapeForLog);
+}
+
+// External detail quoted into a thrown error, a log line
+// or a CLI diagnostic is sanitized first and then capped
+// at 256 UTF-16 code units of that sanitized text (a
+// design choice): the detail can run to a subprocess's
+// buffer limit or an argv path's length, and one
+// multi-megabyte log line stalls log ingestion. The cap
+// and the full length stated after a cut both count the
+// sanitized text, so the quoted copy itself never runs
+// past the cap however much escaping expanded the detail,
+// and the truncation is stated, never silent. The tail
+// is kept by default, where a subprocess's own verdict
+// sits; a diagnostic that names itself at its head (a
+// compiler report line, this CLI's failure prefix) keeps
+// the head instead. A surrogate pair the cut would split
+// drops its orphaned half instead of quoting a lone
+// surrogate the log would only garble; a lone surrogate
+// the detail itself states is quoted as stated. Values
+// used as identity or argv stay exact; only the quoted
+// copy is capped. src/route.js's log quote is a different
+// shape: it caps the stated value before escaping, so
+// its escaped quote can run past its cap.
+// The sanitized copy of the whole detail is never built
+// (escaping expands it severalfold before the cap could
+// cut it): one scan counts the sanitized length, and past
+// the cap a second collects only the kept window -- the
+// cap plus the code unit past the cut judging a split pair.
+function boundedDetail(detail, keep = 'tail') {
+  const sanitizedLength = (ch) =>
+    SANITIZED_CHAR_RE.test(ch)
+      ? (ch.codePointAt(0) > 0xffff ? ch.codePointAt(0).toString(16).length + 4 : 6)
+      : ch.length;
+  let total = 0;
+  for (const ch of detail) total += sanitizedLength(ch);
+  if (total <= 256) return sanitizeForLog(detail);
+  const start = keep === 'head' ? 0 : total - 257;
+  const pieces = [];
+  let pos = 0;
+  for (const ch of detail) {
+    const length = sanitizedLength(ch);
+    const next = pos + length;
+    if (next > start && pos < start + 257) {
+      const piece = SANITIZED_CHAR_RE.test(ch) ? escapeForLog(ch) : ch;
+      pieces.push(piece.slice(Math.max(0, start - pos), start + 257 - pos));
     }
-  );
+    pos = next;
+    if (pos >= start + 257) break;
+  }
+  const window = pieces.join('');
+  let kept;
+  if (keep === 'head') {
+    kept = window.slice(0, 256);
+    if (/[\uD800-\uDBFF]$/.test(kept) && /^[\uDC00-\uDFFF]/.test(window[256])) {
+      kept = kept.slice(0, -1);
+    }
+  } else {
+    kept = window.slice(1);
+    if (/^[\uDC00-\uDFFF]/.test(kept) && /[\uD800-\uDBFF]/.test(window[0])) {
+      kept = kept.slice(1);
+    }
+  }
+  return `${kept} [${total} chars total]`;
 }
 
 const SEMVER_RE =
@@ -156,9 +221,24 @@ if (require.main === module) {
     (result.ok ? console.log : console.error)(sanitizeForLog(result.message));
     process.exit(result.ok ? 0 : 1);
   } catch (err) {
-    console.error(sanitizeForLog(`version check failed: ${err.message}`));
+    // The diagnostic names itself at its head -- the
+    // failure prefix and the file it could not read --
+    // while its tail is the underlying error quoting that
+    // same file again, so the head is kept and the full
+    // sanitized length stated (boundedDetail): a file
+    // argument of argv length cannot put a multi-megabyte
+    // line in the log.
+    console.error(
+      boundedDetail(`version check failed: ${err.message}`, 'head')
+    );
     process.exit(1);
   }
 }
 
-module.exports = { parseSemver, compareSemver, checkVersionBump, sanitizeForLog };
+module.exports = {
+  parseSemver,
+  compareSemver,
+  checkVersionBump,
+  sanitizeForLog,
+  boundedDetail,
+};

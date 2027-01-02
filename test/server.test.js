@@ -10,8 +10,11 @@ const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { makeHandler, stubService, serviceResult } = require('../test-helpers/app');
-const { runSync, request, freePort, waitFor, listen, raceTimeout, realSleep, trackSockets } = require('../test-helpers/common');
-const { childEnv } = require('../scripts/create-releases');
+const {
+  runSync, request, freePort, waitFor, listen, raceTimeout,
+  realSleep, trackSockets, collectTail,
+} = require('../test-helpers/common');
+const { childEnv } = require('../scripts/child-env');
 const { refusingProxy } = require('../test-helpers/agent');
 
 // Windows has no SIGTERM delivery to child processes; kill()
@@ -23,13 +26,30 @@ const noSigterm = process.platform === 'win32' && 'no SIGTERM on Windows';
 // run there.
 const noFdLimit = process.platform === 'win32' && 'no ulimit on Windows';
 const connectRequest = 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n';
+// Every response collected below is capped at 16MiB (a
+// design choice, common.js request's bound): past it the
+// socket is destroyed and the exchange fails.
+const MAX_RESPONSE_BYTES = 16 * 1_024 * 1_024;
+const pastResponseCap = (bytes, socket, reject, timer) => {
+  if (bytes <= MAX_RESPONSE_BYTES) return false;
+  clearTimeout(timer);
+  socket.destroy();
+  reject(new Error('response exceeded the 16MiB limit'));
+  return true;
+};
 
 // Spawn server.js on a free port, pointed at the stub proxy, and
-// wait for its listening line. stdout and stderr are accumulated
-// from the start (and drained, so a chatty child cannot block
-// on a full pipe) and ride along in the failure message when
-// the child exits early or never starts: the reason is in that
-// output, not in the exit code alone.
+// wait for its listening line. stdout and stderr are drained
+// from the start through collectTail (so a chatty child cannot
+// block on a full pipe, and a flooding one cannot grow this
+// process without bound: only the last 64KiB of each is kept,
+// with the full length stated) and ride along in the failure
+// message when the child exits early or never starts: the
+// reason is in that output, not in the exit code alone. The
+// listening line and the failed-to-listen verdict are judged
+// chunk by chunk as they arrive (collectTail's needle), not
+// from the kept tail, which a flood could have pushed them
+// out of.
 //
 // The free port is probed, not reserved (see freePort): another
 // process can claim it before the child listens, which is the
@@ -41,7 +61,8 @@ const connectRequest = 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:44
 // firstPort states the first attempt's port instead of
 // probing one, so a test can hold that port itself and
 // watch the retry actually fire; later attempts always
-// probe fresh.
+// probe fresh. The collectors return with the child, so
+// a caller can judge later output through the same drain.
 async function spawnServer(t, proxyUrl, fdLimit, firstPort) {
   for (let attempt = 1; ; attempt++) {
     const port = attempt === 1 && firstPort !== undefined ? firstPort : await freePort();
@@ -65,23 +86,21 @@ async function spawnServer(t, proxyUrl, fdLimit, firstPort) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     t.after(() => child.kill('SIGKILL'));
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d) => (stdout += d));
-    child.stderr.on('data', (d) => (stderr += d));
+    const stdout = collectTail(child.stdout, 'listening');
+    const stderr = collectTail(child.stderr, 'failed to listen');
     try {
       await new Promise((resolve, reject) => {
         const timer = setTimeout(
           () =>
             reject(
               new Error(
-                `server did not start in time; stdout: ${stdout}; stderr: ${stderr}`
+                `server did not start in time; stdout: ${stdout.text()}; stderr: ${stderr.text()}`
               )
             ),
           10_000
         );
         const onData = () => {
-          if (stdout.includes('listening')) {
+          if (stdout.sawNeedle()) {
             clearTimeout(timer);
             child.stdout.removeListener('data', onData);
             child.removeListener('exit', onExit);
@@ -91,15 +110,15 @@ async function spawnServer(t, proxyUrl, fdLimit, firstPort) {
         const onExit = (code) => {
           clearTimeout(timer);
           const err = new Error(
-            `server exited early: ${code}; stdout: ${stdout}; stderr: ${stderr}`
+            `server exited early: ${code}; stdout: ${stdout.text()}; stderr: ${stderr.text()}`
           );
-          err.failedToListen = stderr.includes('failed to listen');
+          err.failedToListen = stderr.sawNeedle();
           reject(err);
         };
         child.stdout.on('data', onData);
         child.once('exit', onExit);
       });
-      return { child, port };
+      return { child, port, stdout, stderr };
     } catch (err) {
       if (!err.failedToListen || attempt >= 3) throw err;
       // The probed port was claimed in between: try a fresh one.
@@ -115,19 +134,39 @@ async function spawnServer(t, proxyUrl, fdLimit, firstPort) {
 // reported as its own flag, never folded into a
 // successful-looking result: callers assert it is false, so a
 // hung connection fails as a timeout instead of passing on
-// whatever partial bytes arrived.
-const responseComplete = (buf) => {
-  const headEnd = buf.indexOf('\r\n\r\n');
-  if (headEnd === -1) return false;
-  const head = buf.subarray(0, headEnd).toString('latin1');
-  const length = /^content-length:\s*(\d+)\s*$/im.exec(head);
-  return length !== null && buf.length - headEnd - 4 >= Number(length[1]);
+// whatever partial bytes arrived. Past MAX_RESPONSE_BYTES
+// the socket is destroyed and the exchange rejects instead.
+// Completeness is judged incrementally: the head
+// terminator is searched per chunk with three bytes
+// carried over (it can split across chunks), the head
+// concatenated once when it lands, then only the byte
+// count compared -- not the whole response recopied
+// per chunk, quadratic in its size.
+const makeResponseCheck = () => {
+  let needed = null, carry = Buffer.alloc(0), scanned = 0;
+  return (chunk, chunks, bytes) => {
+    if (needed !== null) return bytes >= needed;
+    const joined = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+    const at = joined.indexOf('\r\n\r\n');
+    if (at === -1) {
+      carry = joined.subarray(-3);
+      scanned = bytes;
+      return false;
+    }
+    const headEnd = scanned - carry.length + at;
+    const head = Buffer.concat(chunks).subarray(0, headEnd).toString('latin1');
+    const length = /^content-length:\s*(\d+)\s*$/im.exec(head);
+    needed = length === null ? Infinity : headEnd + 4 + Number(length[1]);
+    return bytes >= needed;
+  };
 };
 
 const rawExchange = (port, text) =>
-  new Promise((resolve) => {
+  new Promise((resolve, reject) => {
     const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
     const chunks = [];
+    const complete = makeResponseCheck();
+    let bytes = 0;
     let timedOut = false;
     let settled = false;
     const finish = () => {
@@ -142,8 +181,9 @@ const rawExchange = (port, text) =>
       finish();
     }, 10_000);
     socket.on('data', (c) => {
+      if (pastResponseCap(bytes += c.length, socket, reject, timer)) return;
       chunks.push(c);
-      if (responseComplete(Buffer.concat(chunks))) finish();
+      if (complete(c, chunks, bytes)) finish();
     });
     socket.on('error', () => {});
     socket.on('close', () => finish());
@@ -154,7 +194,9 @@ const rawExchange = (port, text) =>
 // must arrive in order on the one connection. A timeout is
 // reported as its own flag, as in rawExchange, so a connection
 // the server never closes fails as a timeout instead of
-// passing on partial bytes. The bound starts at socket
+// passing on partial bytes; past MAX_RESPONSE_BYTES the
+// socket is destroyed and done rejects, as in rawExchange.
+// The bound starts at socket
 // creation, so it must outlast everything a caller
 // legitimately does inside it: a waitFor (10s by default)
 // for the handler to reach upstream, then the exchange
@@ -170,19 +212,25 @@ function openRawSocket(t, port, boundMs = 20_000) {
   const socket = net.connect(port, '127.0.0.1');
   t.after(() => socket.destroy());
   const chunks = [];
+  let bytes = 0;
   let timedOut = false;
-  const done = new Promise((resolve) => {
+  const done = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       timedOut = true;
       socket.destroy();
     }, boundMs);
-    socket.on('data', (c) => chunks.push(c));
+    socket.on('data', (c) => {
+      if (!pastResponseCap(bytes += c.length, socket, reject, timer)) chunks.push(c);
+    });
     socket.on('error', () => {});
     socket.on('close', () => {
       clearTimeout(timer);
       resolve({ data: Buffer.concat(chunks).toString('latin1'), timedOut });
     });
   });
+  // A caller may attach to done only after other waits;
+  // an early overflow rejection must not read unhandled.
+  done.catch(() => {});
   return { socket, done };
 }
 
@@ -334,6 +382,21 @@ function assertClosingAnswerAlone({ data, timedOut }) {
     `closing answer alone, got ${JSON.stringify(statuses)}`
   );
 }
+
+test('rawExchange and openRawSocket destroy and fail past the 16MiB response cap', async (t) => {
+  const flood = Buffer.alloc(MAX_RESPONSE_BYTES + 1, 'x');
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.end(flood);
+  });
+  trackSockets(t, server);
+  await listen(server);
+  const port = server.address().port;
+  await assert.rejects(
+    rawExchange(port, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'), /16MiB limit/);
+  const { done } = openRawSocket(t, port);
+  await assert.rejects(done, /16MiB limit/);
+});
 
 test('server.js boots and serves the handler', async (t) => {
   // The boot warmup fetches visitor sessions upstream; point it at
@@ -559,11 +622,15 @@ test('server.js finishes an in-flight request on SIGTERM before exiting', { skip
     const req = http.request(
       { host: '127.0.0.1', port, path: '/api/stream?id=ABCDEFGHIJK', agent },
       (res) => {
-        let body = '';
-        res.on('data', (c) => (body += c));
+        const chunks = [];
+        let bytes = 0;
+        res.on('error', reject);
+        res.on('data', (c) => {
+          if (!pastResponseCap(bytes += c.length, req, reject)) chunks.push(c);
+        });
         res.on('end', () => {
           respondedAt = Date.now();
-          resolve({ status: res.statusCode, body });
+          resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() });
         });
       }
     );
@@ -624,20 +691,24 @@ test('requestTimeout bounds receiving a request, not the handler wait after it a
     new Promise((resolve, reject) => {
       const started = Date.now();
       const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
-      let data = '';
+      const chunks = [];
+      const data = () => Buffer.concat(chunks).toString();
       // Bounded like rawExchange: a connection that never
       // closes fails this exchange as a timeout instead of
       // hanging until the runner's own per-test timeout. The
       // bound sits well past the 2.5s handler wait below.
       const timer = setTimeout(() => {
         socket.destroy();
-        reject(new Error(`raw exchange timed out; received: ${data.split('\r\n')[0]}`));
+        reject(new Error(`raw exchange timed out; received: ${data().split('\r\n')[0]}`));
       }, 10_000);
-      socket.on('data', (c) => (data += c));
+      let bytes = 0;
+      socket.on('data', (c) => {
+        if (!pastResponseCap(bytes += c.length, socket, reject, timer)) chunks.push(c);
+      });
       socket.on('error', () => {});
       socket.on('close', () => {
         clearTimeout(timer);
-        resolve({ statusLine: data.split('\r\n')[0], elapsedMs: Date.now() - started });
+        resolve({ statusLine: data().split('\r\n')[0], elapsedMs: Date.now() - started });
       });
     });
 
@@ -668,10 +739,10 @@ test('CONNECT, upgrade, Expect and unknown methods get their JSON answers', asyn
   );
   assert.equal(connect.timedOut, false, 'CONNECT answer completed, not timed out');
   assert.ok(connect.data.startsWith('HTTP/1.1 405 '));
-  for (const header of ['Allow: GET', 'X-Cache: MISS', 'Vary: Accept-Encoding', 'Content-Length: 30']) {
+  for (const header of ['Allow: GET', 'X-Cache: MISS', 'Vary: Accept-Encoding', 'Content-Length: 58']) {
     assert.ok(connect.data.includes(`\r\n${header}\r\n`));
   }
-  assert.ok(connect.data.endsWith('{"error":"method not allowed"}'));
+  assert.ok(connect.data.endsWith('{"error":"method not allowed","code":"method_not_allowed"}'));
 
   // Expect: 100-continue gets no 100: the final response answers
   // directly, without the client sending the declared body.
@@ -701,7 +772,7 @@ test('CONNECT, upgrade, Expect and unknown methods get their JSON answers', asyn
   assert.equal(unknown.timedOut, false, 'unknown-method answer completed, not timed out');
   assert.ok(unknown.data.startsWith('HTTP/1.1 400 '));
   assert.ok(unknown.data.includes('\r\nConnection: close\r\n'));
-  assert.ok(unknown.data.endsWith('{"error":"bad request"}'));
+  assert.ok(unknown.data.endsWith('{"error":"bad request","code":"bad_request"}'));
 
   // An upgrade is answered, not dropped: 501 in the same JSON
   // shape (the method is GET, so no Allow), then close.
@@ -712,7 +783,29 @@ test('CONNECT, upgrade, Expect and unknown methods get their JSON answers', asyn
   assert.equal(upgrade.timedOut, false, 'upgrade answer completed, not timed out');
   assert.ok(upgrade.data.startsWith('HTTP/1.1 501 '));
   assert.ok(!upgrade.data.includes('\r\nAllow:'));
-  assert.ok(upgrade.data.endsWith('{"error":"upgrade not supported"}'));
+  assert.ok(upgrade.data.endsWith('{"error":"upgrade not supported","code":"upgrade_not_supported"}'));
+
+  // A HEAD upgrade answer carries the headers alone, with the
+  // would-be body's Content-Length, as on the handler path.
+  const headUpgrade = await rawExchange(
+    port,
+    'HEAD /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'
+  );
+  assert.equal(headUpgrade.timedOut, false, 'HEAD upgrade answer completed, not timed out');
+  assert.ok(headUpgrade.data.startsWith('HTTP/1.1 501 '));
+  assert.ok(headUpgrade.data.includes('\r\nContent-Length: 64\r\n'));
+  assert.ok(headUpgrade.data.endsWith('\r\n\r\n'), 'no body follows a HEAD upgrade answer');
+
+  // A parser failure is the exception: the request was not
+  // interpreted, so its method is unknown and the body is sent
+  // before the connection closes, HEAD spelling included.
+  const headMalformed = await rawExchange(
+    port,
+    'HEAD /api/stream?id=ABCDEFGHIJK HTTP/1.1\r\nHost: x\r\nBad Header: y\r\n\r\n'
+  );
+  assert.equal(headMalformed.timedOut, false, 'HEAD parser-failure answer completed');
+  assert.ok(headMalformed.data.startsWith('HTTP/1.1 400 '));
+  assert.ok(headMalformed.data.endsWith('{"error":"bad request","code":"bad_request"}'));
 
   await stopChild(child);
 });
@@ -752,7 +845,7 @@ test('only a lone Expect: 100-continue reaches the handler; list, parameter and 
     assert.ok(answer.data.includes('\r\nX-Cache: MISS\r\n'), `${name}: 417 is a MISS`);
     assert.ok(!answer.data.includes('\r\nAllow:'), `${name}: 417 has no Allow`);
     assert.ok(
-      answer.data.endsWith('{"error":"expectation failed"}'),
+      answer.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'),
       `${name}: 417 body`
     );
     assert.equal(
@@ -773,7 +866,7 @@ test('only a lone Expect: 100-continue reaches the handler; list, parameter and 
   const follower = await done;
   assert.equal(follower.timedOut, false, 'follower case: server closed after the 417');
   assert.deepEqual(follower.data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 417']);
-  assert.ok(follower.data.endsWith('{"error":"expectation failed"}'));
+  assert.ok(follower.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'));
   assert.equal(
     state.connects - connectsBeforeFollower,
     0,
@@ -792,7 +885,7 @@ test('only a lone Expect: 100-continue reaches the handler; list, parameter and 
   const tenFollower = await ten.done;
   assert.equal(tenFollower.timedOut, false, 'HTTP/1.0 follower case: server closed after the 417');
   assert.deepEqual(tenFollower.data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 417']);
-  assert.ok(tenFollower.data.endsWith('{"error":"expectation failed"}'));
+  assert.ok(tenFollower.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'));
   assert.equal(
     state.connects - connectsBefore10Follower,
     0,
@@ -872,21 +965,21 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
       'AAAAAAAAAAA',
       connectRequest,
       '405',
-      '{"error":"method not allowed"}',
+      '{"error":"method not allowed","code":"method_not_allowed"}',
     ],
     [
       'upgrade',
       'BBBBBBBBBBB',
       'GET /api/stream?id=BBBBBBBBBBB HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n',
       '501',
-      '{"error":"upgrade not supported"}',
+      '{"error":"upgrade not supported","code":"upgrade_not_supported"}',
     ],
     [
       'malformed',
       'CCCCCCCCCCC',
       'FOO /api/stream?id=CCCCCCCCCCC HTTP/1.1\r\nHost: x\r\n\r\n',
       '400',
-      '{"error":"bad request"}',
+      '{"error":"bad request","code":"bad_request"}',
     ],
   ];
   for (const [name, id, second, status, body] of cases) {
@@ -944,9 +1037,11 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
   // prefix of the body -- and its Date is its arrival.
   // Delivery and the arrival Date without a flood behind
   // the answer are pinned by the dated case below.
-  let floodStderr = '';
-  const onFloodStderr = (d) => (floodStderr += d);
-  child.stderr.on('data', onFloodStderr);
+  // Drained through collectTail like spawnServer's own
+  // stderr, and the warning judged chunk by chunk: the
+  // flood must not grow this process, and a warning the
+  // flood pushed out of the kept tail still counts.
+  const floodStderr = collectTail(child.stderr, 'MaxListenersExceededWarning');
   {
     const releaseProxy = holdProxyGate(t, state);
     const both = await stageInFlight(
@@ -986,7 +1081,7 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
       const rawBodyAt = rawAnswer.indexOf('{"error"');
       assert.ok(
         rawBodyAt !== -1 &&
-          '{"error":"bad request"}'.startsWith(rawAnswer.slice(rawBodyAt)),
+          '{"error":"bad request","code":"bad_request"}'.startsWith(rawAnswer.slice(rawBodyAt)),
         'flooded raw answers: the raw body starts and nothing follows it'
       );
       const rawDate = /^date: (.+)$/im.exec(rawAnswer);
@@ -998,10 +1093,10 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
     }
   }
   await realSleep(100); // any listener warning reaches stderr
-  child.stderr.removeListener('data', onFloodStderr);
+  floodStderr.stop();
   assert.ok(
-    !floodStderr.includes('MaxListenersExceededWarning'),
-    `flooded raw answers: no listener warning under the flood: ${floodStderr}`
+    !floodStderr.sawNeedle(),
+    `flooded raw answers: no listener warning under the flood: ${floodStderr.text()}`
   );
   assert.equal(child.exitCode, null, 'flooded raw answers: server did not crash');
 
@@ -1024,7 +1119,7 @@ test('pipelined CONNECT, upgrade and malformed requests wait for the in-flight h
     releaseProxy();
     const datedAnswers = await dated.done;
     assertAnswerPair(datedAnswers.data, datedAnswers.timedOut, 'dated raw answer',
-      '400', '{"error":"bad request"}', 'handler answer first, raw answer second');
+      '400', '{"error":"bad request","code":"bad_request"}', 'handler answer first, raw answer second');
     const rawDate = /^date: (.+)$/im.exec(
       datedAnswers.data.slice(datedAnswers.data.indexOf('HTTP/1.1 400'))
     );
@@ -1084,7 +1179,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
       'declared-body close, one follower',
       () => closingGet() + get(),
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
     [
       // The foreign Expect arrives through checkExpectation
@@ -1096,7 +1191,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         closingGet() +
         `GET /api/stream?id=${id()} HTTP/1.1\r\nHost: x\r\nExpect: banana\r\n\r\n`,
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
     [
       '417 behind a stalled handler, one follower',
@@ -1105,7 +1200,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         `GET /api/stream?id=${id()} HTTP/1.1\r\nHost: x\r\nExpect: banana\r\n\r\n` +
         get(),
       ['HTTP/1.1 502', 'HTTP/1.1 417'],
-      '{"error":"expectation failed"}',
+      '{"error":"expectation failed","code":"expectation_failed"}',
     ],
     [
       // The closing 417 carries no Host header: it is judged
@@ -1117,7 +1212,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         `GET /api/stream?id=${id()} HTTP/1.1\r\nExpect: banana\r\n\r\n` +
         get(),
       ['HTTP/1.1 502', 'HTTP/1.1 417'],
-      '{"error":"expectation failed"}',
+      '{"error":"expectation failed","code":"expectation_failed"}',
     ],
     [
       'lone Expect close, one follower',
@@ -1125,13 +1220,13 @@ test('pipelined requests behind a closing response spend no upstream round', asy
         `GET /api/stream?id=${id()} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n` +
         get(),
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
     [
       'declared-body close, five followers',
       () => closingGet() + get() + get() + get() + get() + get(),
       ['HTTP/1.1 502'],
-      '{"error":"upstream request failed"}',
+      '{"error":"upstream request failed","code":"upstream_error"}',
     ],
   ];
   for (const [name, build, statuses, body] of cases) {
@@ -1158,7 +1253,7 @@ test('pipelined requests behind a closing response spend no upstream round', asy
   const { data, timedOut } = await done;
   assert.equal(timedOut, false, 'shutdown case: server closed after the closing answer');
   assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 502']);
-  assert.ok(data.endsWith('{"error":"upstream request failed"}'));
+  assert.ok(data.endsWith('{"error":"upstream request failed","code":"upstream_error"}'));
   assertOneRound(state.connects - connectsBefore, 'shutdown case: the follower spent no upstream round');
   if (noSigterm) child.kill('SIGTERM');
   else {
@@ -1190,8 +1285,8 @@ test('a follower flood behind a closing response leaves the next connection answ
   // timeout while the flood is still flushing, so
   // either closing body is that answer.
   const closingBodies = [
-    '{"error":"upstream request failed"}',
-    '{"error":"upstream timeout"}',
+    '{"error":"upstream request failed","code":"upstream_error"}',
+    '{"error":"upstream timeout","code":"upstream_error"}',
   ];
   assert.ok(
     !data.includes('"error"') ||
@@ -1283,7 +1378,7 @@ test('a raw answer behind a closing response is never sent', async (t) => {
     assert.equal(timedOut, false, `${name}: server closed after the 404, not timed out`);
     assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 404'], `${name}: 404 alone`);
     assert.ok(data.includes('\r\nConnection: close\r\n'), `${name}: the 404 closes`);
-    assert.ok(data.endsWith('{"error":"not found"}'), `${name}: no raw answer follows`);
+    assert.ok(data.endsWith('{"error":"not found","code":"not_found"}'), `${name}: no raw answer follows`);
   }
 
   const { socket, done, connectsBefore } = await stageInFlight(
@@ -1303,7 +1398,7 @@ test('a raw answer behind a closing response is never sent', async (t) => {
   );
   assert.ok(data.includes('\r\nConnection: close\r\n'), 'behind closing handler: the 502 closes');
   assert.ok(
-    data.endsWith('{"error":"upstream request failed"}'),
+    data.endsWith('{"error":"upstream request failed","code":"upstream_error"}'),
     'behind closing handler: no raw answer follows the 502'
   );
   assertOneRound(
@@ -1353,14 +1448,14 @@ test('a half-closed client still receives a deferred raw answer ahead of its FIN
       'AAAAAAAAAAA',
       'FOO /nope HTTP/1.1\r\nHost: x\r\n\r\n',
       '400',
-      '{"error":"bad request"}',
+      '{"error":"bad request","code":"bad_request"}',
     ],
     [
       'CONNECT',
       'BBBBBBBBBBB',
       connectRequest,
       '405',
-      '{"error":"method not allowed"}',
+      '{"error":"method not allowed","code":"method_not_allowed"}',
     ],
   ];
   for (const [name, id, second, status, body] of cases) {
@@ -1458,7 +1553,7 @@ test('a pipelined CONNECT arriving during shutdown grace waits, then exits clean
   const { data, timedOut } = await done;
   assert.equal(timedOut, false, 'server closed after both answers, not timed out');
   assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 502', 'HTTP/1.1 405']);
-  assert.ok(data.endsWith('{"error":"method not allowed"}'));
+  assert.ok(data.endsWith('{"error":"method not allowed","code":"method_not_allowed"}'));
   const { code, signal } = await awaitExit(exited);
   assert.equal(signal, null, 'process exited on its own, not by a signal');
   assert.equal(code, 0, 'both answers sent inside the grace period: clean exit');
@@ -1531,7 +1626,7 @@ test('a handler request pipelined behind a raw answer still shuts down cleanly',
   const { data, timedOut } = await done;
   assert.equal(timedOut, false, 'server closed after the raw answer, not timed out');
   assert.deepEqual(data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 405']);
-  assert.ok(data.endsWith('{"error":"method not allowed"}'));
+  assert.ok(data.endsWith('{"error":"method not allowed","code":"method_not_allowed"}'));
   const { code, signal, at, started } = await stopChild(
     child, 'shutdown after a raw answer with a pipelined follower is clean'
   );
@@ -1628,7 +1723,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
     assert.ok(noHost.data.includes(`\r\n${header}\r\n`));
   }
   assert.ok(/\r\nX-Response-Time: [\d.]+ms\r\n/.test(noHost.data));
-  assert.ok(noHost.data.endsWith('{"error":"upstream request failed"}'));
+  assert.ok(noHost.data.endsWith('{"error":"upstream request failed","code":"upstream_error"}'));
 
   const noHostExpect = await rawExchange(
     port,
@@ -1638,7 +1733,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
   assert.ok(noHostExpect.data.startsWith('HTTP/1.1 417 '));
   assert.ok(noHostExpect.data.includes('\r\nConnection: close\r\n'));
   assert.ok(noHostExpect.data.includes('\r\nCache-Control: no-store\r\n'));
-  assert.ok(noHostExpect.data.endsWith('{"error":"expectation failed"}'));
+  assert.ok(noHostExpect.data.endsWith('{"error":"expectation failed","code":"expectation_failed"}'));
 
   // The header bound is size alone: three thousand small
   // headers inside the size cap reach the handler (404 for
@@ -1652,7 +1747,7 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
     manyHeaders.data.startsWith('HTTP/1.1 404 '),
     'three thousand small headers inside the size cap reach the handler'
   );
-  assert.ok(manyHeaders.data.endsWith('{"error":"not found"}'));
+  assert.ok(manyHeaders.data.endsWith('{"error":"not found","code":"not_found"}'));
 
   const huge = await rawExchange(
     port,
@@ -1660,7 +1755,21 @@ test('parser-level answers: 417 for a foreign Expect, 431 past the pinned header
   );
   assert.equal(huge.timedOut, false, '431 answer completed, not timed out');
   assert.ok(huge.data.startsWith('HTTP/1.1 431 '));
-  assert.ok(huge.data.endsWith('{"error":"request header fields too large"}'));
+  assert.ok(huge.data.endsWith('{"error":"request header fields too large","code":"headers_too_large"}'));
+
+  // The counted-size boundary itself: the URL and each
+  // header's name and value count (30 bytes here besides
+  // the pad), so a counted 16,383 reaches the handler and
+  // a counted 16,384 is a 431.
+  for (const [pad, status] of [[16_353, 'HTTP/1.1 404 '], [16_354, 'HTTP/1.1 431 ']]) {
+    const boundary = await rawExchange(
+      port,
+      `GET /nope HTTP/1.1\r\nHost: x\r\nX-Pad: ${'a'.repeat(pad)}\r\nConnection: close\r\n\r\n`
+    );
+    assert.equal(boundary.timedOut, false, `counted ${30 + pad} answer completed`);
+    assert.ok(boundary.data.startsWith(status),
+      `counted ${30 + pad} answers ${status.trim()}`);
+  }
 });
 
 test('sixty malformed and oversized-header clientError answers complete under a 64-descriptor limit', { skip: noFdLimit }, async (t) => {
@@ -1685,23 +1794,27 @@ test('sixty malformed and oversized-header clientError answers complete under a 
   const { url } = await refusingProxy(t);
   const { child, port } = await spawnServer(t, url, 64);
   const exchange = (text) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const socket = net.connect(port, '127.0.0.1', () => socket.write(text));
-      let data = '';
+      const chunks = [];
+      let bytes = 0;
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
         socket.destroy();
       }, 4_000);
       socket.on('data', (c) => {
-        data += c;
-        // Answer complete: close normally, with a FIN.
-        if (data.trimEnd().endsWith('}')) socket.end();
+        if (pastResponseCap(bytes += c.length, socket, reject, timer)) return;
+        chunks.push(c);
+        // Answer complete: close normally, with a FIN. The
+        // cumulative last non-whitespace character is this
+        // chunk's, where it has one.
+        if (c.toString().trimEnd().endsWith('}')) socket.end();
       });
       socket.on('error', () => {});
       socket.on('close', () => {
         clearTimeout(timer);
-        resolve({ data, timedOut });
+        resolve({ data: Buffer.concat(chunks).toString(), timedOut });
       });
     });
   for (let i = 0; i < 60; i++) {
@@ -1719,8 +1832,8 @@ test('sixty malformed and oversized-header clientError answers complete under a 
     assert.ok(
       data.endsWith(
         oversized
-          ? '{"error":"request header fields too large"}'
-          : '{"error":"bad request"}'
+          ? '{"error":"request header fields too large","code":"headers_too_large"}'
+          : '{"error":"bad request","code":"bad_request"}'
       ),
       `answer ${i} body complete`
     );
@@ -1759,7 +1872,7 @@ test('handler admission past 128 executions answers 503 closing and discards its
   assert.deepEqual(turnedAway.data.match(/HTTP\/1\.1 \d+/g), ['HTTP/1.1 503'],
     'one 503 answer; the follower behind it is discarded');
   assert.ok(turnedAway.data.includes('\r\nConnection: close\r\n'));
-  assert.ok(turnedAway.data.endsWith('{"error":"server busy"}'));
+  assert.ok(turnedAway.data.endsWith('{"error":"server busy","code":"server_busy"}'));
   releaseGate();
   const admitted = await first.done;
   assert.equal(admitted.timedOut, false, 'the admitted socket closed at its cap');
@@ -1784,11 +1897,16 @@ test('inbound connections past 512 are destroyed unanswered', async (t) => {
   // A connection inside the cap still answers.
   const survivor = sockets.find((socket) => !socket.destroyed);
   assert.ok(survivor, 'a connection inside the cap stands');
-  const answered = new Promise((resolve) => {
-    let data = '';
+  const answered = new Promise((resolve, reject) => {
+    const chunks = [];
+    const complete = makeResponseCheck();
+    let bytes = 0;
     survivor.on('data', (chunk) => {
-      data += chunk;
-      if (responseComplete(Buffer.from(data))) resolve(data);
+      if (pastResponseCap(bytes += chunk.length, survivor, reject)) return;
+      chunks.push(chunk);
+      if (complete(chunk, chunks, bytes)) {
+        resolve(Buffer.concat(chunks).toString('latin1'));
+      }
     });
   });
   survivor.write('GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');

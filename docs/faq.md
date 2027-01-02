@@ -16,7 +16,7 @@ A 404 is an unknown path, a region restriction, or a video confirmed gone, in th
 
 ## Qualities or audio tracks are missing
 
-The available qualities vary by video, and only formats that were fetched and passed the [format selection rules](format-selection.md) are returned, so language tracks and surround audio appear only when a route returning them succeeded. One group can be empty even after a completion fetch is attempted; that is not an error. For how long a partial set is retained, see [Caching and state](api.md#caching-and-state).
+The available qualities vary by video, and only formats that were fetched and passed the [format selection rules](format-selection.md) are returned, so language tracks and surround audio appear only when a route returning them succeeded. One group can be empty even after a fallback fetch is attempted; that is not an error. For how long a partial set is retained, see [Caching and state](api.md#caching-and-state).
 
 ## A GET on a stream URL returns 403
 

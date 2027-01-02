@@ -373,7 +373,7 @@ test('the real homepage fetch: visitor token, gzip, and failure shapes', async (
   const redirectedBody = html('visitor-redirect');
   const redirected = await homepageSession(t, (socket) => {
     socket.end(
-      'HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\n' +
+      'HTTP/1.1 302 Found\r\nLocation: https://rr.googlevideo.com/\r\n' +
       `Content-Length: ${Buffer.byteLength(redirectedBody)}\r\n\r\n${redirectedBody}`
     );
   });

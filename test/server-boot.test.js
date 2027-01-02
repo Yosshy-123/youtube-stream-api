@@ -4,10 +4,9 @@
 // must set PORT/proxy before anything here loads server.js (or
 // src/app.js / src/config.js), and the boot's process signal
 // handlers must not be shared with another test. Keep this file
-// to this one test. The helpers it imports load src/agent.js
-// and scripts/create-releases.js, and test-helpers/common.js
-// loads src/config.js for testConfig with the names
-// config reads saved and cleared,
+// to this one test. The helpers it imports load src/agent.js,
+// and test-helpers/common.js loads src/config.js for
+// testConfig with the names config reads saved and cleared,
 // restoring the saved environment and any prior
 // module-cache entry afterwards; neither helper loads
 // src/app.js. So no config load here stays cached or
@@ -58,6 +57,7 @@ test('server.js boots in-process: listening log, timeouts, post-listen error, un
   t.after(() => blocker.close());
   const claimedPort = blocker.address().port;
   let port = claimedPort;
+  for (const key of envKeys) delete process.env[key];
   process.env.HTTPS_PROXY = url;
   process.env.CACHE_TTL_MS = '';
   console.log = (...args) => logs.push(args.join(' '));

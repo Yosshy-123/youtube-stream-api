@@ -7,7 +7,7 @@ const https = require('node:https');
 const net = require('node:net');
 const tls = require('node:tls');
 const { abortError } = require('./errors');
-const { isWellFormedHostname, bareHost } = require('./hostname');
+const { isWellFormedProxyHostname, bareHost } = require('./hostname');
 
 // CONNECT + TLS share one hard deadline, so a stalling proxy
 // cannot hold a concurrency slot indefinitely; a shorter
@@ -49,8 +49,10 @@ const EMPTY = Buffer.alloc(0);
 // spelling). Percent-encoding in the credentials is decoded
 // below, so a password can carry special characters.
 // Path/query/hash after the authority is ignored — a proxy
-// connection uses none of it; a backslash path is refused
-// with the authority spelling checks below.
+// connection uses none of it. A backslash before the first
+// /, ? or # is part of the authority text read below and
+// is refused with it; a backslash after that delimiter is
+// in the ignored suffix and is not judged.
 function parseProxyUrl(raw) {
   const invalid = () =>
     new Error('HTTPS_PROXY is not a usable http proxy authority with an explicit port, e.g. http://127.0.0.1:8080');
@@ -61,7 +63,7 @@ function parseProxyUrl(raw) {
   } catch {
     throw invalid();
   }
-  if (!isWellFormedHostname(url.hostname, { requireDot: false, allowUnderscore: true })) throw invalid();
+  if (!isWellFormedProxyHostname(url.hostname)) throw invalid();
   const authority = raw.slice('http://'.length).split(/[/?#]/, 1)[0];
   if (/[\x00-\x1f\x7f\\]/.test(authority)) throw invalid();
   // ":pass@" and a bare "@" are malformed, not anonymous.
@@ -266,8 +268,9 @@ function connectViaProxy(proxy, options, cb) {
 
 function createAgent(proxyUrl, upstreamConcurrency, sessionPoolSize) {
   // The socket pool is sized here, from the player
-  // concurrency cap and the session pool with two spare, so
-  // admitted fetches are not queued behind each other in
+  // concurrency cap and the session pool with two spare
+  // (design choice), so admitted fetches are not queued
+  // behind each other in
   // normal operation; callers state the two caps, not the
   // pool size, so the sizing rule lives in one place. lifo
   // reuses the warmest socket. timeout is the maximum pooled

@@ -9,25 +9,25 @@ const { testConfig } = require('./common');
 // The stated URL lifetime every stub answer carries unless a
 // test states its own: an ordinary hour, nothing load-bearing
 // about the exact value. VISIONOS and IOS share video itag
-// 137, ANDROID_VR carries 248 and IOS_PRODUCER 299, so tests
+// 137, ANDROID_VR carries 248, ANDROID 300 and IOS_PRODUCER 299, so tests
 // can tell those sources apart; the audio entry is shared.
 const videoFormat = (clientName) => {
   // A typo'd client name must fail here, not silently
   // answer as VISIONOS and let a test pass against the
   // wrong source.
-  if (!['VISIONOS', 'ANDROID_VR', 'IOS', 'IOS_PRODUCER'].includes(clientName)) {
+  if (!['VISIONOS', 'ANDROID_VR', 'IOS', 'ANDROID', 'IOS_PRODUCER'].includes(clientName)) {
     throw new TypeError(`unknown test client name: ${clientName}`);
   }
-  const itag = clientName === 'ANDROID_VR' ? 248 : clientName === 'IOS_PRODUCER' ? 299 : 137;
+  const itag = clientName === 'ANDROID_VR' ? 248 : clientName === 'ANDROID' ? 300 : clientName === 'IOS_PRODUCER' ? 299 : 137;
   return {
     itag,
     mimeType: 'video/mp4; codecs="avc1.64002a"',
-    url: `https://x.example.com/${itag}`,
+    url: `https://x.googlevideo.com/${itag}`,
     width: 1920, height: 1080, qualityLabel: '1080p',
   };
 };
 const audioFormat = () => ({
-  itag: 251, mimeType: 'audio/webm; codecs="opus"', url: 'https://x.example.com/a',
+  itag: 251, mimeType: 'audio/webm; codecs="opus"', url: 'https://x.googlevideo.com/a',
   bitrate: 140_000, audioSampleRate: '48000',
   audioTrack: { id: 'en.4', displayName: 'English original', audioIsDefault: true },
 });
@@ -36,10 +36,36 @@ const okAnswer = (adaptiveFormats, expiresInSeconds = '3600') => ({
   videoDetails: { title: 'T', lengthSeconds: '60' },
   streamingData: { expiresInSeconds, adaptiveFormats },
 });
+// okData below states a usable HLS manifest only on
+// VISIONOS and IOS_PRODUCER; withHls / withoutHls state or
+// remove one explicitly where a test needs the HLS leg of
+// completeness stated otherwise. The default manifest is
+// the one okData states; a stated url names which source
+// supplied it.
+const withHls = (data, url = 'https://x.googlevideo.com/hls.m3u8') => {
+  data.streamingData.hlsManifestUrl = url;
+  return data;
+};
+const withoutHls = (data) => {
+  delete data.streamingData.hlsManifestUrl;
+  return data;
+};
 // An ordinary OK answer: both groups present, with a stated
-// lifetime when the test states one.
-const okData = (clientName, expiresInSeconds) =>
-  okAnswer([videoFormat(clientName), audioFormat()], expiresInSeconds);
+// lifetime when the test states one. VISIONOS and
+// IOS_PRODUCER state a usable HLS manifest, as in current
+// upstream responses; the other routes state none on an
+// ordinary (non-live) answer, so a round whose only ok
+// sources are ANDROID_VR/ANDROID/IOS is HLS-missing.
+const okData = (clientName, expiresInSeconds) => {
+  const data = okAnswer(
+    [videoFormat(clientName), audioFormat()],
+    expiresInSeconds
+  );
+  if (clientName === 'VISIONOS' || clientName === 'IOS_PRODUCER') {
+    withHls(data);
+  }
+  return data;
+};
 // A video-only OK answer: the merged set is missing a group
 // unless another source supplies audio.
 const videoOnlyData = (clientName) => okAnswer([videoFormat(clientName)]);
@@ -240,6 +266,8 @@ module.exports = {
   audioFormat,
   okData,
   videoOnlyData,
+  withHls,
+  withoutHls,
   refused,
   gone,
   ageRestricted,

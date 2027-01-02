@@ -29,7 +29,7 @@ HTTPS_PROXY=http://user:pass@proxy.example.com:3128 node server.js
 ### CACHE_TTL_MS
 
 - Digits only (leading zeros are allowed), 1 or more, with no upper bound. **0 or any other form causes an error at startup**, as does a value that overflows to a non-finite number.
-- Actual retention is capped by the URL validity period reported by upstream (`expiresInSeconds`) when that is shorter (see [Caching and state](api.md#caching-and-state)).
+- Actual retention is capped by the URL validity period reported by upstream, in seconds, when that is shorter (see [URL expiry and where to use URLs](api.md#url-expiry-and-where-to-use-urls) for its starting moment).
 
 ### HTTPS_PROXY
 

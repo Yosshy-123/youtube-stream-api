@@ -89,6 +89,13 @@ const fillBothDeferred = async (provider, deferreds, [id0, id1]) => {
 const fillOneDeferred = async (provider, deferreds, id) => {
   const first = provider.get();
   await flush();
+  // A second slot fill would mean the pool is not the
+  // 1-slot pool this helper states, and that fill would
+  // sit unresolved ahead of every later deferred. Fail
+  // here, where the pool size first shows, instead.
+  if (deferreds.length !== 1) {
+    throw new Error(`fillOneDeferred: expected 1 slot fill, got ${deferreds.length}`);
+  }
   deferreds[0]({ visitorId: id });
   return first;
 };
@@ -110,8 +117,22 @@ async function homepageProvider(t, respond, { keepAlive = false } = {}) {
   await listen(server);
   const agent = new https.Agent({ keepAlive });
   agent.createConnection = (options, cb) => {
-    const socket = net.connect(server.address().port, '127.0.0.1', () => cb(null, socket));
-    socket.on('error', () => {});
+    // The callback answers exactly once: a connect failure
+    // reaches it as the error instead of being swallowed
+    // into a request that waits for a socket that never
+    // lands, and an error after the connect is the
+    // socket's own, swallowed here as a stub socket's are.
+    let answered = false;
+    const socket = net.connect(server.address().port, '127.0.0.1', () => {
+      if (answered) return;
+      answered = true;
+      cb(null, socket);
+    });
+    socket.on('error', (err) => {
+      if (answered) return;
+      answered = true;
+      cb(err);
+    });
   };
   t.after(() => agent.destroy());
   return makeProvider(() => boundFetchSession(agent), { poolSize: 1 });

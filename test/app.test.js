@@ -68,7 +68,10 @@ test('service errors propagate their status; an unshaped error is a generic 500'
   const handle = throwingHandler(() => httpError(403, 'login required'));
   const res = await callHandler(handle);
   assert.equal(res.code, 403);
-  assert.equal(JSON.parse(res.body.toString()).error, 'login required');
+  // No stated machine-readable code: the body carries the
+  // upstream_error default beside the message.
+  assert.deepEqual(JSON.parse(res.body.toString()),
+    { error: 'login required', code: 'upstream_error' });
   assert.equal(res.headers['X-Cache'], 'MISS');
   assert.equal(res.headers['Retry-After'], undefined);
 
@@ -78,11 +81,21 @@ test('service errors propagate their status; an unshaped error is a generic 500'
   assert.equal(resCached.code, 404);
   assert.equal(resCached.headers['X-Cache'], 'HIT');
 
+  // A stated machine-readable code reaches the body as stated.
+  const coded = throwingHandler(
+    () => httpError(403, 'bot wall', { errorCode: 'bot_check' })
+  );
+  const resCoded = await callHandler(coded);
+  assert.equal(resCoded.code, 403);
+  assert.deepEqual(JSON.parse(resCoded.body.toString()),
+    { error: 'bot wall', code: 'bot_check' });
+
   // An error without an HTTP code never leaks its message.
   const broken = throwingHandler(() => new Error('secret internals'));
   const resBroken = await callHandler(broken);
   assert.equal(resBroken.code, 500);
-  assert.deepEqual(JSON.parse(resBroken.body.toString()), { error: 'internal error' });
+  assert.deepEqual(JSON.parse(resBroken.body.toString()),
+    { error: 'internal error', code: 'internal_error' });
 
   // A thrown non-object has no code, so it is the same generic
   // 500 JSON answer, not a destroyed connection.
@@ -536,13 +549,18 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
   // path is judged before method, method before id.
   assert.equal((await call('GET', '/api/stream/?id=ABCDEFGHIJK')).code, 404);
   assert.equal((await call('POST', '/nope')).code, 404);
-  assert.equal((await call('POST', '/api/stream')).code, 405); // method before missing id
+  const wrongMethod = await call('POST', '/api/stream'); // method before missing id
+  assert.equal(wrongMethod.code, 405);
+  assert.deepEqual(JSON.parse(wrongMethod.body.toString()),
+    { error: 'method not allowed', code: 'method_not_allowed' });
   const missing = await call('GET', '/api/stream');
   assert.equal(missing.code, 400);
-  assert.equal(JSON.parse(missing.body.toString()).error, 'usage: GET /api/stream?id=VIDEO_ID');
+  assert.deepEqual(JSON.parse(missing.body.toString()),
+    { error: 'usage: GET /api/stream?id=VIDEO_ID', code: 'invalid_video_id' });
   const malformed = await call('GET', '/api/stream?id=short');
   assert.equal(malformed.code, 400);
-  assert.equal(JSON.parse(malformed.body.toString()).error, 'invalid video id');
+  assert.deepEqual(JSON.parse(malformed.body.toString()),
+    { error: 'invalid video id', code: 'invalid_video_id' });
   assert.equal((await call('GET', '/api/stream?id=')).code, 400);
   assert.equal((await call('GET', '/api/stream?id')).code, 400); // no '=' at all
   assert.equal((await call('GET', '/api/stream?id=ABCDEFGHIJ')).code, 400); // 10 chars
@@ -583,7 +601,8 @@ test('HTTP contract: methods, paths, query handling, headers, no CORS', async ()
     assert.equal(res.headers['Content-Length'], res.body.length);
     assert.deepEqual(Object.keys(res.headers).sort(), headerKeys);
   }
-  assert.deepEqual(Object.keys(JSON.parse(err.body.toString())), ['error']);
+  assert.deepEqual(JSON.parse(err.body.toString()),
+    { error: 'not found', code: 'not_found' });
 
   // The conditional header forms stand exact the same
   // way: gzip adds Content-Encoding, a 405 adds Allow,
@@ -736,7 +755,8 @@ test('handler admission: past 128 concurrent executions, 503 closing, no service
     () => { throw new Error('turned-away answer still pending'); }
   );
   assert.equal(excess.code, 503);
-  assert.deepEqual(JSON.parse(excess.body.toString()), { error: 'server busy' });
+  assert.deepEqual(JSON.parse(excess.body.toString()),
+    { error: 'server busy', code: 'server_busy' });
   assert.equal(excess.headers.Connection, 'close');
   assert.equal(excess.headers['X-Cache'], 'MISS');
   assert.equal(excess.shouldKeepAlive, false, 'the turned-away connection closes');

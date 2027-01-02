@@ -1,10 +1,10 @@
 'use strict';
 // The refusal cooldown: after a refusal-dominated round
-// (service.js tallies fresh refusals), session-replacement
+// (service.js tallies new refusals), session-replacement
 // retries pause for a fixed window so rounds starting now do
 // not each spend a retry loop. A window is fixed once started
 // and never extended: extending it on every refusal-dominated
-// round would let steady traffic (a fresh refusal each
+// round would let steady traffic (a new refusal each
 // failure-window) postpone session replacement forever. A
 // round meeting the conditions inside a running window
 // changes nothing.
@@ -24,7 +24,7 @@
 // and a finished round never retries, so the slot naming
 // a finished round exempts nothing.
 //
-// Fresh adaptive successes are counted by recording
+// Fresh full-format-route successes are counted by recording
 // sequence: a round during which the sequence moves must
 // not arm. Clearing a running
 // window additionally requires the success to have been
@@ -92,18 +92,18 @@ function createRefusalCooldown(cooldownMs) {
       if (dominatedAt !== 0) exemptRound = null;
       else clearWindow();
     },
-    // A fresh adaptive success fetched at/after the latest
+    // A new full-format-route success fetched at/after the latest
     // refusal-dominated evidence clears the window; the
     // recording sequence moves either way.
     // service.js decides whether the round's tally lets it
     // count as recovery at all.
-    recordSuccess(freshFetchedAt) {
+    recordSuccess(newFetchedAt) {
       // The window was armed at untilAt - cooldownMs. With
       // no window standing (untilAt 0, never armed or
       // already cleared) that moment is not in the future,
       // so the comparison clears an already-clear window:
       // no window, no exemption, nothing changes.
-      if (freshFetchedAt >= Math.max(untilAt - cooldownMs, dominatedAt)) {
+      if (newFetchedAt >= Math.max(untilAt - cooldownMs, dominatedAt)) {
         clearWindow();
       }
       successSeq++;

@@ -4,11 +4,13 @@
 // A route failure travels between layers as one explicit
 // record, created whole by its owning layer and never
 // extended afterwards:
-//   { code, message, upstreamStatusCode, restricted,
-//     localResourceFailure }
-// - code / message: the outward status and text. app.js
+//   { code, message, errorCode, upstreamStatusCode,
+//     restricted, localResourceFailure }
+// - code / message / errorCode: the outward status, text
+//   and machine-readable error code. app.js
 //   answers 500 for anything without an integer code in
-//   400..599 and a string message (isHttpError).
+//   400..599, a string message and a string-or-absent
+//   errorCode (isHttpError).
 // - upstreamStatusCode (403/429 or null): player.js, marking
 //   an HTTP-level refusal whose outward answer stays 502.
 // - restricted ('age'/'region' or null): route.js
@@ -43,8 +45,15 @@
 // httpError is a real Error carrying the outward code and
 // message, plus the details its creator states at creation:
 // player.js's upstreamStatusCode / localResourceFailure /
-// sessionResolutionTimeout above. cached (all answers from
-// cache, read by app.js for X-Cache) is stated at creation
+// sessionResolutionTimeout above, the errorCode
+// app.js/service.js state for the outward body, and
+// service.js's failureRecord: the record the surfaced
+// error was built from, carried so app.js can share the
+// error body's forms by record identity across rounds
+// (a failure-cache replay surfaces a new error built
+// from the standing record). cached
+// (all answers from cache, read by app.js for X-Cache) is
+// stated at creation
 // in service.js, and assigned onto internal errors there
 // on shaping throws. No headers ride
 // on it: app.js derives Allow from the 405 itself. decode.js
@@ -54,8 +63,13 @@
 const failureRecord = (
   code,
   message,
-  { upstreamStatusCode = null, restricted = null, localResourceFailure = false } = {}
-) => ({ code, message, upstreamStatusCode, restricted, localResourceFailure });
+  {
+    errorCode = 'upstream_error',
+    upstreamStatusCode = null,
+    restricted = null,
+    localResourceFailure = false,
+  } = {}
+) => ({ code, message, errorCode, upstreamStatusCode, restricted, localResourceFailure });
 
 const httpError = (code, message, details = {}) =>
   Object.assign(new Error(message), { code, ...details });
@@ -72,21 +86,30 @@ const httpError = (code, message, details = {}) =>
 const failureRecordOf = (e) =>
   isHttpError(e) && e.sessionResolutionTimeout !== true
     ? failureRecord(e.code, e.message, {
-        upstreamStatusCode: e.upstreamStatusCode,
+        errorCode: e.errorCode,
+        // Only the two stated refusal statuses cross: any
+        // other value is not the record's field (above),
+        // and route.js logs this field as stated.
+        upstreamStatusCode:
+          e.upstreamStatusCode === 403 || e.upstreamStatusCode === 429
+            ? e.upstreamStatusCode
+            : null,
         localResourceFailure: e.localResourceFailure === true,
       })
     : null;
 
 // The outward shape app.js can answer as stated: an integer
-// code in 400..599 and a string message. Anything else -- a
-// missing or non-string message included -- is internal, so
-// it surfaces as the fixed 500 body instead of a body built
+// code in 400..599, a string message and a string-or-absent
+// errorCode. Anything else -- a missing or non-string
+// message or errorCode included -- is internal, so it
+// surfaces as the fixed 500 body instead of a body built
 // from a value JSON cannot state.
 const isHttpError = (e) =>
   Number.isInteger(e?.code) &&
   e.code >= 400 &&
   e.code <= 599 &&
-  typeof e.message === 'string';
+  typeof e.message === 'string' &&
+  (e.errorCode === undefined || typeof e.errorCode === 'string');
 
 // Disconnect aborts are identified by name alone, never by HTTP
 // code, so no layer mistakes one for an upstream answer worth

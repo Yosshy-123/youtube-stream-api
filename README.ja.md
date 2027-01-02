@@ -48,8 +48,8 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 
 ## クイックスタート
 
-前提条件はNode.js 22以降（`node --version` で確認できます。確認済みの
-バージョンは[動作環境](docs/ja/deployment.md#動作環境)を参照してください）に加え、
+前提条件はNode.js 22以降（`node --version` で確認できます。CIでテスト
+している組み合わせは[動作環境](docs/ja/deployment.md#動作環境)を参照してください）に加え、
 リポジトリのcloneに `git`、以下のリクエスト例に `curl` 7.76以降、以下のPython例を
 実行する場合はPython 3.10以降、開発時（`npm test` 等）には `npm` が必要です
 （[開発](docs/ja/development.md)参照）。
@@ -58,7 +58,7 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 デプロイ時は[アップグレード](docs/ja/deployment.md#アップグレード)の
 とおり、リリースタグでバージョンを固定してください。
 
-> **公開時の警告**：認証も呼び出し元ごとのレート制限もなく、
+> **警告 — 公開する場合**：認証も呼び出し元ごとのレート制限もなく、
 > localhostだけでなくすべてのインターフェースで待ち受けます。
 > 信頼できないネットワークでは、ファイアウォールで遮断するか
 > 起動しないでください。公開前に[公開時の注意](docs/ja/deployment.md#公開時の注意)を
@@ -83,8 +83,8 @@ curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/
 応答は1つのJSONオブジェクトです（以下は省略形です。全体の形は
 [レスポンス例](#レスポンス例)を参照してください）。
 
-```json
-{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"streams":{"video":[...],"audio":[...]}}
+```text
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 
 サーバーはCtrl+Cで停止します。ポート使用中や環境変数の不正で起動に
@@ -195,7 +195,8 @@ URLは省略して表記しています。この例では既定トラックの�
   "id": "aqz-KE-bpKQ",
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
-  "expiresInSeconds": 21600,
+  "isLive": false,
+  "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
     "video": [
       { "itag": 315, "quality": "2160p60", "container": "webm", "codecs": "vp9",
@@ -207,10 +208,12 @@ URLは省略して表記しています。この例では既定トラックの�
     ],
     "audio": [
       { "itag": 258, "container": "mp4", "codecs": "mp4a.40.2", "bitrate": 389665,
-        "sampleRate": 48000, "size": 30767611, "track": null,
+        "sampleRate": 48000, "channels": 6, "size": 30767611,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." },
       { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-        "sampleRate": 48000, "size": 10202210, "track": null,
+        "sampleRate": 48000, "channels": 2, "size": 10202210,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." }
     ]
   }
@@ -221,7 +224,7 @@ URLは省略して表記しています。この例では既定トラックの�
 
 ```json
 { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-  "sampleRate": 48000, "size": 10202210,
+  "sampleRate": 48000, "channels": 2, "size": 10202210,
   "track": { "id": "en.4", "label": "English original", "isDefault": true },
   "url": "https://...googlevideo.com/videoplayback?..." }
 ```
@@ -238,9 +241,9 @@ gzipを受け付けたうえで、レスポンス本文の受信完了までを�
 
 | 条件 | 結果 |
 |---|---|
-| コールド：未取得の動画12本を1秒間隔で連続取得 | 中央値 **221.1 ms**（範囲 206.6 ms〜263.6 ms） |
-| キャッシュ時：同じ動画を10回リクエスト | 中央値 **0.8 ms** |
-| バースト：未取得の動画10本を同時リクエスト | 全件完了 **1050.6 ms** |
+| コールド：未取得の動画12本を1秒間隔で連続取得 | 中央値 **168.3 ms**（範囲 123.0 ms〜194.0 ms） |
+| キャッシュ時：同じ動画を10回リクエスト | 中央値 **0.5 ms** |
+| バースト：未取得の動画10本を同時リクエスト | 全件完了 **602.0 ms** |
 
 これは1つの環境での実測値であり、性能の保証でも、再現可能な
 ベンチマーク一式でもありません。ハードウェア、Node.jsのパッチ
@@ -273,9 +276,7 @@ gzipを受け付けたうえで、レスポンス本文の受信完了までを�
   部分的になる場合があり、どの経路でも応答できない場合の
   エラーステータスは経路の失敗の仕方によって決まります
   （[APIリファレンス](docs/ja/api.md#エラー)）。
-- 返されるURLには有効期限があります。`expiresInSeconds` は、組み立て時点で有効な
-  各経路がそれぞれの取得時点で示した有効期間のうち最小の値であり、
-  残り時間ではありません。URLを使う直前に取得し直してください
+- 返されるURLには有効期限があります。URLを使う直前に取得し直してください
   （[URLの有効期限と使う場所](docs/ja/api.md#urlの有効期限と使う場所)）。
 - 本APIはYouTubeの公式APIではありません。利用にあたってはYouTubeの
   利用規約および各コンテンツの権利者の条件に従ってください。

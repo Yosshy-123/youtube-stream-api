@@ -53,7 +53,7 @@ is printed or read into memory without a size limit. If you
 reach the server through a reverse proxy
 or a redirect instead, drop those options.
 
-To get the ID from a YouTube URL, take the 11-character ID (the `v`
+To get the ID from a YouTube URL, take the 11-character ID (for example, the `v`
 parameter of a watch URL, or the path segment after the host, `/shorts/`,
 `/live/`, or `/embed/`) and leave out any other parameters.
 
@@ -77,7 +77,8 @@ The following is an excerpt; the formats included and their values may change be
   "id": "aqz-KE-bpKQ",
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
-  "expiresInSeconds": 21600,
+  "isLive": false,
+  "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
     "video": [
       { "itag": 315, "quality": "2160p60", "container": "webm", "codecs": "vp9",
@@ -89,10 +90,12 @@ The following is an excerpt; the formats included and their values may change be
     ],
     "audio": [
       { "itag": 258, "container": "mp4", "codecs": "mp4a.40.2", "bitrate": 389665,
-        "sampleRate": 48000, "size": 30767611, "track": null,
+        "sampleRate": 48000, "channels": 6, "size": 30767611,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." },
       { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-        "sampleRate": 48000, "size": 10202210, "track": null,
+        "sampleRate": 48000, "channels": 2, "size": 10202210,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." }
     ]
   }
@@ -106,15 +109,9 @@ The following is an excerpt; the formats included and their values may change be
 | `id` | string | Video ID |
 | `title` | string \| null | Video title, taken from the first route still valid at assembly time in [route priority order](architecture.md#terminology) that states a non-empty string, used unchanged; `""` if only an empty string is stated, `null` if none is |
 | `duration` | number \| null | Length in seconds, falling back in the same order as `title` to the first route that states a usable value; a stated 0 or negative value is returned as stated and does not fall back to a later route, and `null` if no route states a usable value |
-| `expiresInSeconds` | number | Validity period in seconds |
+| `isLive` | boolean | `true` when any route still valid at assembly time states `videoDetails.isLive` as the boolean `true`; a missing, `false`, or non-boolean value states no live broadcast, so `false` for a regular video and for a broadcast that has ended, and one route stating `true` decides it over another route stating none |
+| `hlsManifestUrl` | string \| null | HLS manifest URL stated by the first route still valid at assembly time in route priority order that states a usable one, judged by the same [format URL conditions](format-selection.md#format-url-conditions); `null` when none does. Live playback uses this manifest |
 | `streams` | object | Stream list (the two groups below) |
-
-#### expiresInSeconds
-
-- When multiple routes are merged, this is the smallest value reported by the routes still valid at assembly time. It is never `null` in a successful response.
-- The value is as reported at fetch time and elapsed time is not subtracted, cached or not, so it is not the remaining time. Fetch again shortly before using the URLs if they must still be valid then.
-- A route must state it as a positive integer string; any other form, or a non-positive value, fails that route as a 502. That is separate from excluding a route whose stated window had ended by assembly time.
-- A route whose validity window had ended by assembly time is excluded and its formats are not included; the remaining routes answer if they can (see [Excluding expired routes](architecture.md#excluding-expired-routes)).
 
 ### The two `streams` groups
 
@@ -125,7 +122,7 @@ Video and audio are returned separately; combine `video` and `audio` for playbac
 | `video` | Entries whose MIME type is `video/*` | Best quality first (height → fps → bitrate); a `null` or negative height, fps, or bitrate counts as 0, so the two tie. **The first entry is the best by this criterion** |
 | `audio` | Entries whose MIME type is `audio/*`, including language tracks and surround audio as far as they could be fetched | The **leading group** first (`isDefault: true` entries in descending bitrate order, then audio with no track information in descending bitrate order), then the non-default tracks, ordered by each track's highest bitrate (ties by the track's first appearance among the fetched formats, including a DRC copy later displaced by its plain copy), in descending bitrate order within a track; non-default entries with track information but neither a non-empty `id` nor a non-empty `label` form a single group for this ordering, while such `isDefault: true` entries sort within the leading group by bitrate alone, and a `null` or negative bitrate counts as 0, so the two tie. **If there is an `isDefault: true` entry, the first entry is the best of those**; otherwise it is the best audio with no track information, or, if the leading group is empty, the best non-default-track entry |
 
-Not all language tracks are guaranteed even on success: tracks only on a route that was not tried, failed, or was excluded as expired are missing. Surround audio has no track information in current upstream responses, so it follows the default track's audio when there is any and can head the list when there is none. See [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks).
+Not all language tracks are guaranteed even on success: tracks only on a route that was not tried, failed, or was excluded as expired are missing. Audio stating no track information (`track: null`) — the shape surround audio is expected in, though not every `track: null` entry is surround; pick surround by `channels` (for example, 6), not by the absence of track information — follows the default track's audio when there is any and can head the list when there is none. See [Deduplication and audio tracks](format-selection.md#deduplication-and-audio-tracks).
 
 ### Video fields (video)
 
@@ -151,6 +148,7 @@ Not all language tracks are guaranteed even on success: tracks only on a route t
 | `codecs` | string \| null | Codec (for example, `mp4a.40.2`, `opus`); see [Format URL conditions](format-selection.md#format-url-conditions) |
 | `bitrate` | number \| null | Bitrate (bps) |
 | `sampleRate` | number \| null | Sample rate (Hz) |
+| `channels` | number \| null | Audio channel count as stated upstream (for example, 2 for stereo, 6 for surround); `null` when upstream does not state it as a finite number |
 | `size` | number \| null | File size (bytes) |
 | `track` | object \| null | Audio track information |
 | `url` | string | Stream URL (with an expiry) |
@@ -158,12 +156,12 @@ Not all language tracks are guaranteed even on success: tracks only on a route t
 #### track
 
 - For a video with multiple tracks, this holds the track ID, display name, and whether it is the default, in the form `{ "id": "en.4", "label": "English original", "isDefault": true }`.
-- It is `null` for entries with no track information (such as a single-track video or surround audio).
+- It is `null` for entries stating no track information, whatever they carry; surround audio is told apart by `channels`, not by `track`.
 - When `track` is present, any of `id` / `label` / `isDefault` whose upstream value is missing or of the wrong type (`id` and `label` are strings, `isDefault` is a boolean) is `null`. See [Missing track information](format-selection.md#missing-track-information).
 
 ## Usage examples
 
-The shell examples in this section require bash (they use herestrings and `pipefail`), plus the tools each example names; a `curl` too old for `--fail-with-body` (before 7.76) cannot run the endpoint example above or the README example as written. Their `curl --fail` fails only on 4xx/5xx, so a 3xx answer's body is read as the response, as in the endpoint example above; the JavaScript and Python examples in the README reject a redirect instead.
+The first three shell examples in this section require bash (the first uses herestrings, the next two `pipefail`), and each example requires the tools it names; a `curl` too old for `--fail-with-body` (before 7.76) cannot run the endpoint example above or the README example as written. Their `curl --fail` fails only on 4xx/5xx, so a 3xx answer's body is read as the response, as in the endpoint example above; the JavaScript and Python examples in the README reject a redirect instead.
 
 ### Save as MP4 (no re-encoding)
 
@@ -192,12 +190,12 @@ Pick from `streams.video` the entry whose `height` is the value you want; among 
 
 ### Select a language track
 
-Select by the track ID or label you want. The same track ID can appear in both the leading group and the non-default tracks when `isDefault` differs, so pick the highest-bitrate match rather than the first. Replace `en.4` with a track ID from the response.
+Select by the track ID or label you want. The same track ID can appear in both the leading group and the non-default tracks when `isDefault` differs, so pick the highest-bitrate match rather than the first. Replace `en.4` with a track ID from the response. A `null` or negative `bitrate` counts as 0 in that comparison, and a tie keeps the earlier entry.
 
 ```bash
 ( set +x; set -o pipefail
   curl -q --noproxy '*' --max-time 90 --fail -sS "http://localhost:8080/api/stream?id=aqz-KE-bpKQ" |
-    jq -er --arg id 'en.4' '[.streams.audio[] | select(.track.id == $id)] | to_entries | max_by([.value.bitrate // 0, -.key]) | .value.url // empty' )
+    jq -er --arg id 'en.4' '[.streams.audio[] | select(.track.id == $id)] | to_entries | max_by([(if .value.bitrate > 0 then .value.bitrate else 0 end), -.key]) | .value.url // empty' )
 ```
 
 ### Download one stream with a Range GET
@@ -252,15 +250,17 @@ The main headers on responses generated by this server are listed below, includi
 
 ### Content-Encoding (gzip)
 
-- If `Accept-Encoding` accepts gzip, a body of 1,024 bytes or more is returned as `gzip`; smaller bodies and pre-routing answers are returned uncompressed.
-- At most 4 gzip compressions run at once. A caller that would start a new one with no slot free is answered uncompressed instead of waiting; a caller joining an in-flight compression waits for its result, and if compression fails the waiting callers are answered uncompressed. If the stored body is replaced while a body-cache hit caller waits for its compression, the replacement body is answered in its stored form, uncompressed when no gzip form of it is stored. If a stored body's plain and gzip forms together exceed the body-cache budget in charged size, the gzip form is not retained, but the callers who waited for that compression still receive it; later gzip-accepted hits on that body are served uncompressed without recompressing. `X-Cache` is unchanged either way.
+- If `Accept-Encoding` accepts gzip, a body of 1,024 bytes or more is returned as `gzip`, subject to the next item; smaller bodies and pre-routing answers are returned uncompressed.
+- At most 4 gzip compressions run at once. A caller that would start a new one with no slot free is answered uncompressed instead of waiting; a caller joining an in-flight compression waits for its result, and if compression fails the waiting callers are answered uncompressed. If the stored body is replaced while a body-cache hit caller waits for its compression, the replacement body is answered in its stored form, uncompressed when no gzipped form of it is stored. If a stored body's uncompressed and gzipped forms together exceed the body-cache budget in charged size, the gzipped form is not retained, but the callers who waited for that compression still receive it; later gzip-accepted hits on that body are served uncompressed without recompressing. `X-Cache` is unchanged either way.
 - `Accept-Encoding` is a list of codings with optional q weights (RFC 9110); only `gzip` and `*` are read, other codings including `identity` are ignored, and refusing `identity` is not a 406. An explicit `gzip` entry decides over `*`. A malformed entry is refused as an entry and does not accept gzip. If `gzip` or `*` appears more than once, every occurrence must accept it; a refusal or malformed occurrence is not overridden by another acceptance.
 
 ## Errors
 
-On error, `{"error": "message"}` is returned with the status code (for HEAD, the body is not sent, per the HTTP specification). **The wording of error messages is not part of the contract**; go by the status code. Only a playability error's message carries upstream playability text: the reason and subreason, or the status itself when neither is usable.
+On error, `{"error": "message", "code": "error_code"}` is returned with the status code (for HEAD, the body is not sent, per the HTTP specification — except a parser-failure answer, where the request was not interpreted and its method is not known, so the body is sent before the connection closes). **The wording of error messages is not part of the contract**; go by the status code and the machine-readable `code`. Only a playability error's message carries upstream playability text: the reason and subreason, or `playability: <status>` when neither is usable — `playability: unknown` when the status itself is missing, not a string, or blank.
 
-If anything could be fetched, even partially, the response is a 200 — unless assembling that response itself fails with an internal error, which is a 500 even though a partial fetch succeeded.
+Error codes: `invalid_video_id` (400), `bad_request` (400), `age_restricted` (403), `bot_check` (403, where no age or region restriction classification applies, an upstream `LOGIN_REQUIRED` answer whose `reason` or `subreason`, matched separately and case-insensitively, contains the exact wording `confirm you’re not a bot`, with the curly apostrophe as written; a straight apostrophe does not match), `login_required` (403), `not_found` (404), `region_restricted` (404), `video_unavailable` (404), `method_not_allowed` (405), `request_timeout` (408), `expectation_failed` (417), `headers_too_large` (431), `internal_error` (500), `upgrade_not_supported` (501), `upstream_error` (502), `server_busy` (503).
+
+If anything could be fetched, the response is a 200 — a partial result where a tried route failed or was excluded as expired — unless assembling that response itself fails with an internal error, which is a 500 even though a partial fetch succeeded.
 
 | Status | Meaning |
 |---|---|
@@ -278,15 +278,15 @@ If anything could be fetched, even partially, the response is a 200 — unless a
 
 ### When you get 502
 
-An upstream connection error or timeout, an upstream HTTP error (redirects are not followed), an unusable upstream response (not JSON, a different video, no usable formats, an unknown playability status, and the like), an upstream HTTP 403/429 refusal, or every responding route excluded as expired with no tried route failed.
+An upstream connection error or timeout, an upstream HTTP error (redirects are not followed), an unusable upstream response (not JSON, a different video, no usable formats, an unknown playability status, and the like), an upstream HTTP 403/429 refusal, a local-resource failure (the in-flight decoded-byte bound), a session-resolution timeout, or every route that answered ok excluded as expired with no tried route failed. A different video is judged before the playability status: a stated non-empty string `videoId` different from the requested ID fails that route as a 502 whatever its playability answer states, while a missing, empty, or non-string `videoId` is missing rather than a mismatch and the playability answer is judged as stated.
 
 ### Decision priority
 
 1. A pre-routing answer — CONNECT (405), an upgrade request (501), an unmet `Expect` (417), a parser failure (400, 408, 431) — takes top priority and bypasses handler admission. Admission is next: when 128 requests are already being handled, a further request is answered 503 before any input validation, whatever its path, method, or `id`. Only an admitted request reaches input validation, which runs in this order: invalid path (404) → invalid method (405) → missing or malformed `id` (400), so a POST to an invalid path gets a 404, not a 405 — unless admission was full, in which case it gets a 503.
 2. When no response valid at assembly time remains, the status is chosen in this order:
    - A restriction answer first: an age restriction before a region restriction, and within each kind the first in [route priority order](architecture.md#terminology).
-   - Next, the 403 for a `LOGIN_REQUIRED` refusal, then a 502 from an upstream HTTP 403/429 refusal.
-   - Otherwise a 502: among combinations of known statuses, a mix including a 404 is a 502, not a 404, unless every tried route returned 404 (or every failed route did, with an expired-excluded success also present); a no-record failure is an exception to this combination rule (see the next item).
+   - Next, the 403 for a `LOGIN_REQUIRED` refusal, then a 502 from an upstream HTTP 403/429 refusal, then any other 502, then a no-record failure, then a 404; within each of those ranks the first in route priority order surfaces.
+   - A non-restriction 404 beside a 502 surfaces as that 502, not as a 404; such a 404 surfaces only when every tried route returned 404 (or every failed route did, with an expired-excluded success also present). Restriction and 403 answers rank above it, and a no-record failure beside it surfaces instead (the ranks above and the next item).
    - An internal error ranks below every known status: a 500 only when no known status other than 404 is present. A session-resolution timeout ranks the same way but surfaces as its own 502.
 
 ## Concurrency and wait time
@@ -296,7 +296,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
   | Target | Limit |
   |---|---|
-  | Idle connection waiting for reuse | 75 seconds advertised; actually closed about 1 second after that, plus the detection lag above |
+  | Idle connection waiting for reuse | 75 seconds advertised; actually closed about 1 second after that, plus the detection lag above — except on Node.js releases without `server.keepAliveTimeoutBuffer` (before 22.19 on the 22 line and 24.6 on the 24 line), where it closes at the advertised timeout, plus the detection lag |
   | Header reception (both new and reused connections) | 80 seconds, plus the detection lag above |
   | Reception overall, headers and body combined | 90 seconds, plus the detection lag above |
 
@@ -304,18 +304,19 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 ## URL expiry and where to use URLs
 
-- **Expiry**: see [`expiresInSeconds`](#expiresinseconds); fetch again shortly before using the URLs, and call the API again once they have expired.
+- **Expiry**: returned URLs expire. A route must state its URL validity in seconds, as an integer string (digits, with an optional leading `-`) whose value is finite and positive, counted from the moment session resolution completes, before the upstream request is sent (queue wait and session resolution do not count against it; a fetch-result cache hit keeps the original moment); in an OK answer with usable formats, any other form, or a non-positive value, fails that route as a 502, and a route whose validity window had ended by assembly time is excluded and its formats are not included, the remaining routes answering if they can (see [Excluding expired routes](architecture.md#excluding-expired-routes)). Fetch again shortly before using the URLs, and call the API again once they have expired.
 - **Where to use them**: a URL is tied to the network used to fetch it (if fetched via a proxy, that proxy's egress IP). Fetching it from a different network can result in a 403; download from the same egress as at fetch time.
 - **Handling**: a stream URL is a working download address until it expires, so treat URLs and response bodies as secrets: do not log, share, or embed them in public pages, and delete any saved response after use. A reverse proxy in front of the API must not cache or record response bodies.
 - **How to download**: fetch stream URLs with a **Range GET**
   (for example, `Range: bytes=0-`; this includes cases where a `206` is returned at the redirect destination).
   Some URLs can be fetched with a plain GET, but that is not guaranteed.
   Use a player / downloader that supports Range (ffmpeg, mpv, aria2, etc.).
+- **Live streams**: `isLive` is `true` when any route still valid at assembly time states it as the boolean `true`, and `false` otherwise, including a broadcast that has ended and a non-boolean stated value; it does not follow from `hlsManifestUrl`, which can be `null` for a live broadcast and non-`null` for a regular video. Play a live broadcast through `hlsManifestUrl`, the HLS manifest; the adaptive formats of a live broadcast are its recording so far, and fetching them with a Range GET does not follow the live edge. `duration` and each format's `size` are upstream's stated figures for that recording. `hlsManifestUrl` is `null` when no route still valid at assembly time stated a usable manifest, in which case only the recording-so-far formats are returned.
 
 ## Quality and format availability
 
 - The available qualities vary by video; a quality the source does not have will not appear in `streams`.
-- A response may contain entries in only one group. If one group is missing, a completion send is attempted unless a restriction, a local-resource failure, a standing upstream HTTP 429, or a confirmed-gone result applies; a known completion answer is still read either way, so the missing group can still be filled from cache. An expired-route exclusion does not trigger completion, so a set completed before exclusion can still return with a group missing; if it still cannot be completed, the result is returned as-is with the missing group as an empty array.
+- A response may contain entries in only one group. Where a fallback route is a candidate — a whole group missing, no whole track source beside a whole surround source, a usable HLS manifest missing beside an ok source, or the other conditions in [Fetch routes](architecture.md#fetch-routes) — its attempt sends unless a restriction, a local-resource failure, a standing upstream HTTP 429, or a confirmed-gone result stops the send; where a gate stops it, or a fetch-result cache hit or a standing failure record answers instead, that known fallback answer is read without sending, so a missing group or manifest can still be filled from cache. IOS's known answer is also read known-only, sending nothing, in a confirmed-gone round, and where no main/ANDROID source answered ok and a restriction or HTTP 429 stands on IOS, so that known answer can fill the set from cache or surface by the usual priority. An expired-route exclusion does not trigger a fallback, so a set completed before exclusion can still return with a group missing; if it still cannot be completed, the result is returned as-is with the missing group as an empty array.
 - Only entries from upstream's adaptive-format list are returned, grouped by MIME type. Choose formats by the properties you need (`height`, `fps`, `container`, `codecs`, `track`, and so on) rather than hardcoding an `itag`, which varies by video and by fetch.
 - `size` and `bitrate` are upstream's figures for the format; the server does not measure the stream itself.
 
@@ -323,7 +324,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 - A field upstream did not provide is `null`, rather than the key being omitted. `url` is always present.
 - The string fields `title`, `quality`, `codecs`, and track `id` / `label` are returned as stated, empty and whitespace-only values included; only a non-string becomes `null`. `container` is the lowercased MIME subtype and `codecs` is extracted from the MIME type. A format whose `url` or MIME type does not meet [Format URL conditions](format-selection.md#format-url-conditions) is excluded entirely instead.
-- Numeric fields arrive in one form each. `itag`, `width`, `height`, `fps`, and `bitrate` arrive as JSON numbers, and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `expiresInSeconds`, `size`, and `sampleRate` arrive as integer strings, and only an integer string (digits, with an optional leading `-`) whose result is finite is read; a JSON number there becomes `null`, except `expiresInSeconds`, which is never `null` in a successful response and whose numeric form fails that route as a 502.
+- Numeric fields are each read in one form only. `itag`, `width`, `height`, `fps`, `bitrate`, and `channels` are read as JSON numbers, and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `size`, and `sampleRate` are read as integer strings only: an integer string (digits, with an optional leading `-`) whose result is finite is read, and a JSON number there becomes `null`.
   - In ordering, a `null` or negative height, fps, or bitrate counts as 0, so the two tie (see [The two `streams` groups](#the-two-streams-groups)).
 
 ## Compatibility and retries
@@ -336,6 +337,6 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 State placement and scaling are in [State and scaling](deployment.md#state-and-scaling), the mechanism in [Caches](architecture.md#caches). The three caches are the **fetch-result cache**, the **failure cache**, and the **body cache**; budgets are in [State and limits](state-and-limits.md).
 
-- Fetch results are kept for the shorter of `CACHE_TTL_MS` ([Configuration](configuration.md)) and the reported URL validity, unless the budget refuses or evicts them earlier. A repeat request may return a partial result as-is while a stored body or retained fetch results answer; missing or failed routes are re-fetched once their records expire and no stored body answers. In a partial set, a source that does not carry both groups is kept in the fetch-result cache only to that set's failure bound — the plain failure-cache period where the body is not cached ([Partial set](architecture.md#partial-set)).
+- Fetch results are kept for the shorter of `CACHE_TTL_MS` ([Configuration](configuration.md), in milliseconds) and the reported URL validity (in seconds, above), unless the budget refuses or evicts them earlier. A repeat request may return a partial result as-is while a stored body or retained fetch results answer. A missing or failed route is re-fetched only where a later round reaches it as a main route or a fallback candidate, no stored body answers that request, its failure record (if any) no longer stands, and no send gate stops the send — the session-replacement retry aside, which bypasses its own standing record in the round that recorded it; where it is a candidate and a gate stops the send, its known answer is read instead, and a non-candidate route is not re-fetched for that request. In a partial set, a source that does not carry both groups is capped in the fetch-result cache at that set's body-bound moment (removed at once where that moment is already past), and only where no body bound stands is it kept to the usual failure-cache period from assembly ([Partial set](architecture.md#partial-set)).
 - How long a shaped body is retained follows the **complete set** / **partial set** distinction ([Body cache retention](architecture.md#body-cache-retention)), bounded by the fetch-result expiry above and, where applicable, the failure periods below.
-- A failure is generally cached for 15 seconds; the long failure window is 60 seconds for a restriction answer and for an adaptive 404 when both main routes returned 404. Entries may be evicted early; `X-Cache: HIT` is an indication, not proof, of a cached failure.
+- A failure is generally cached for 15 seconds; the long failure window is 60 seconds for a restriction answer and for a main-route or ANDROID 404 when both main routes and ANDROID returned 404. Entries may be evicted early; `X-Cache: HIT` is an indication, not proof, of a cached failure.

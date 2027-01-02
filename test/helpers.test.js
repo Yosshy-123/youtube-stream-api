@@ -1,11 +1,13 @@
 'use strict';
 // The shared harness's own contract: waitFor's polling
 // rules, raceTimeout, its real-timer capture under mocked
-// timers, withEnv, withDateOffset and withFixedNow,
+// timers, withEnv, withConsoleError, withDateOffset and withFixedNow,
 // assertChildExits, rejectsCode, hangOnAbort's already-aborted
 // rejection, runSync's listed environment and
-// bound, testConfig's load under a hostile ambient
-// environment, sessionOf's spelling, sessionStub's
+// bound, collectTail's kept tail and chunk judgment,
+// testConfig's load under a hostile ambient
+// environment, loadConfig's environment and cache
+// restoration on success and on throw, sessionOf's spelling, sessionStub's
 // currency, and okData's client-name refusal,
 // makeService's cooldown default, countedConnection's
 // live count, queuedProvider's exhaustion sentinel and
@@ -25,20 +27,23 @@ const {
   listen,
   trackSockets,
   withEnv,
+  withConsoleError,
   withDateOffset,
   withFixedNow,
   runSync,
+  collectTail,
   assertChildExits,
   rejectsCode,
   rejectsCodeMessage,
   rejectsCodeMessageIncludes,
   testConfig,
+  loadConfig,
 } = require('../test-helpers/common');
 const {
   sessionOf, sessionStub, countedSession, okData, refused, makeService,
 } = require('../test-helpers/service');
 const { countedConnection } = require('../test-helpers/agent');
-const { serviceResult } = require('../test-helpers/app');
+const { serviceResult, stubRes } = require('../test-helpers/app');
 const { queuedProvider } = require('../test-helpers/session');
 
 test('waitFor polls until the condition holds, sync or async', async () => {
@@ -50,7 +55,30 @@ test('waitFor polls until the condition holds, sync or async', async () => {
   assert.equal(asyncPolls, 2);
 });
 
-test('serviceResult mints a fresh round sequence per call', () => {
+test('stubRes closes once, however often destroy follows', () => {
+  // A real response emits 'close' once: a second destroy,
+  // or a destroy after end(), must not emit it again, or
+  // a handler reading close as a disconnect would be
+  // judged on an order no real response produces. Every
+  // destroy call still counts.
+  const destroyed = stubRes();
+  let closes = 0;
+  destroyed.on('close', () => closes++);
+  destroyed.destroy();
+  destroyed.destroy();
+  assert.equal(closes, 1);
+  assert.equal(destroyed.destroyCalls, 2);
+  const ended = stubRes();
+  const order = [];
+  ended.on('finish', () => order.push('finish'));
+  ended.on('close', () => order.push('close'));
+  ended.end('body');
+  ended.destroy();
+  assert.deepEqual(order, ['finish', 'close']);
+  assert.equal(ended.destroyCalls, 1);
+});
+
+test('serviceResult mints a new round sequence per call', () => {
   assert.ok(serviceResult().roundSeq < serviceResult().roundSeq);
   assert.equal(serviceResult({ roundSeq: 7 }).roundSeq, 7);
 });
@@ -91,6 +119,11 @@ test('hangOnAbort rejects at once on an already-aborted signal', async () => {
 
 test('request resolves a whole response and rejects on a cut one', async (t) => {
   const server = http.createServer((req, res) => {
+    if (req.url === '/flood') {
+      res.on('error', () => {});
+      res.end(Buffer.alloc(16 * 1_024 * 1_024 + 1, 'x'));
+      return;
+    }
     if (req.url === '/cut') {
       res.writeHead(200, { 'Content-Length': '100' });
       res.write('partial');
@@ -107,6 +140,8 @@ test('request resolves a whole response and rejects on a cut one', async (t) => 
   assert.equal(ok.body, 'whole');
   // A response cut mid-body rejects with the socket reset, not the timeout.
   await rejectsCode(request(port, 'GET', '/cut'), 'ECONNRESET');
+  // Past the 16MiB body cap the request fails.
+  await assert.rejects(request(port, 'GET', '/flood'), /16MiB limit/);
 });
 
 test('raceTimeout rejects when the fallback callback throws', async () => {
@@ -252,6 +287,23 @@ test('withEnv sets, deletes and restores, even on throw', async () => {
   }
 });
 
+test('withConsoleError captures, answers, and restores even on throw', async () => {
+  const realError = console.error;
+  const logged = [];
+  const answer = await withConsoleError(logged, async () => {
+    console.error('captured');
+    return 'done';
+  });
+  assert.equal(answer, 'done');
+  assert.deepEqual(logged, ['captured']);
+  assert.equal(console.error, realError, 'the real console.error is restored');
+  await assert.rejects(
+    withConsoleError(logged, async () => { throw new Error('inside broke'); }),
+    /inside broke/
+  );
+  assert.equal(console.error, realError, 'restored even on throw');
+});
+
 test('withDateOffset offsets both clocks, answers, and restores even on throw', async () => {
   const before = Date.now();
   const realPerformanceNow = performance.now;
@@ -342,6 +394,65 @@ test('testConfig loads under a hostile ambient environment and restores it', () 
   assert.equal(loaded.httpsProxy, envOverrides.https_proxy ?? null);
 });
 
+test('loadConfig restores the environment and cache entry, throw included', () => {
+  // The shared loader clears every name config reads and
+  // applies the stated entries; whatever it cleared or
+  // stated -- a name config does not read included -- and
+  // any prior module-cache entry stand restored after,
+  // on a startup error as on success.
+  const configPath = require.resolve('../src/config');
+  const savedPort = process.env.PORT;
+  const savedExtra = process.env.HELPERS_TEST_EXTRA;
+  const savedCache = require.cache[configPath];
+  const sentinel = { exports: { sentinel: true } };
+  process.env.PORT = '18081';
+  process.env.HELPERS_TEST_EXTRA = 'before';
+  require.cache[configPath] = sentinel;
+  try {
+    assert.throws(
+      () => loadConfig({ PORT: 'bad', HELPERS_TEST_EXTRA: 'stated' }),
+      /PORT must be an integer/);
+    assert.equal(process.env.PORT, '18081', 'cleared name restored on throw');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, 'before',
+      'stated name config does not read restored on throw');
+    assert.equal(require.cache[configPath], sentinel,
+      'prior cache entry restored on throw');
+    const loaded = loadConfig({ PORT: '18082', HELPERS_TEST_EXTRA: 'stated' });
+    assert.equal(loaded.port, 18082);
+    assert.equal(process.env.PORT, '18081', 'cleared name restored on success');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, 'before',
+      'stated name config does not read restored on success');
+    assert.equal(require.cache[configPath], sentinel,
+      'prior cache entry restored on success');
+    // Absent before stays absent after, success and throw
+    // alike: the fresh cache entry is dropped, not left.
+    delete process.env.PORT;
+    delete process.env.HELPERS_TEST_EXTRA;
+    delete require.cache[configPath];
+    loadConfig({ PORT: '18083', HELPERS_TEST_EXTRA: 'stated' });
+    assert.equal(process.env.PORT, undefined, 'absent name absent after success');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, undefined,
+      'absent stated name absent after success');
+    assert.equal(require.cache[configPath], undefined,
+      'no cache entry left after success');
+    assert.throws(
+      () => loadConfig({ PORT: 'bad', HELPERS_TEST_EXTRA: 'stated' }),
+      /PORT must be an integer/);
+    assert.equal(process.env.PORT, undefined, 'absent name absent after throw');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, undefined,
+      'absent stated name absent after throw');
+    assert.equal(require.cache[configPath], undefined,
+      'no cache entry left after throw');
+  } finally {
+    if (savedPort === undefined) delete process.env.PORT;
+    else process.env.PORT = savedPort;
+    if (savedExtra === undefined) delete process.env.HELPERS_TEST_EXTRA;
+    else process.env.HELPERS_TEST_EXTRA = savedExtra;
+    if (savedCache === undefined) delete require.cache[configPath];
+    else require.cache[configPath] = savedCache;
+  }
+});
+
 test('runSync neither inherits the ambient environment nor runs unbounded', async () => {
   // A mark in the parent environment must not reach the
   // child (an inherited NODE_OPTIONS would silently move
@@ -357,6 +468,15 @@ test('runSync neither inherits the ambient environment nor runs unbounded', asyn
     timeoutMs: 50,
   });
   assert.equal(hung.error?.code, 'ETIMEDOUT');
+  // Output past spawnSync's 1MiB default bound stands: the
+  // stated bound is the harness's own, so a verbose
+  // diagnostic is read whole instead of the child being
+  // killed for printing it.
+  const verbose = runSync(process.execPath, [
+    '-e', "process.stdout.write('x'.repeat(2 * 1024 * 1024))",
+  ]);
+  assert.equal(verbose.status, 0, verbose.stderr);
+  assert.equal(verbose.stdout.length, 2 * 1024 * 1024);
 });
 
 test('sessionStub get serves the current session after a refresh', async () => {
@@ -426,4 +546,43 @@ test('queuedProvider answers a sentinel past the end, not a failure', async () =
   const { provider, queue } = queuedProvider([]);
   assert.equal((await provider.get()).visitorId, 'queue-exhausted');
   assert.equal(queue.length, 0);
+});
+
+test('collectTail keeps the last 64KiB, states the total, and judges its needle per chunk', async () => {
+  const { PassThrough } = require('node:stream');
+  const stream = new PassThrough();
+  const collected = collectTail(stream, 'failed to listen');
+  // Under the cap the text stands whole, with no total
+  // stated, and the needle has not been seen.
+  stream.write('HEADMARK');
+  assert.equal(collected.text(), 'HEADMARK');
+  assert.equal(collected.sawNeedle(), false);
+  // A needle split across chunks still counts, and a
+  // flood past the cap keeps only the tail -- the head
+  // and the needle line itself fall off -- with the full
+  // length stated after it.
+  stream.write('failed to lis');
+  stream.write('ten\n');
+  assert.equal(collected.sawNeedle(), true);
+  const flood = 'x'.repeat(70_000);
+  stream.write(flood);
+  stream.write('TAILMARK');
+  const total = 'HEADMARK'.length + 'failed to listen\n'.length +
+    flood.length + 'TAILMARK'.length;
+  assert.equal(
+    collected.text(),
+    `${'x'.repeat(65_536 - 'TAILMARK'.length)}TAILMARK [${total} chars total]`
+  );
+  assert.ok(!collected.text().includes('HEADMARK'));
+  // A cut splitting a surrogate pair drops the orphaned half.
+  const pair = new PassThrough();
+  const pairTail = collectTail(pair);
+  pair.write('\u{1f600}' + 'x'.repeat(65_535));
+  assert.equal(pairTail.text(), `${'x'.repeat(65_535)} [65537 chars total]`);
+  pair.end();
+  // stop() detaches the drain: later text is not kept.
+  collected.stop();
+  stream.write('AFTERSTOP');
+  assert.ok(!collected.text().includes('AFTERSTOP'));
+  stream.end();
 });

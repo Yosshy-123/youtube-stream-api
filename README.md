@@ -50,7 +50,7 @@ or jump straight to the [API reference](docs/api.md).
 
 Prerequisites: Node.js 22 or later (`node --version`; see
 [Runtime environment](docs/deployment.md#runtime-environment) for the
-versions verified), plus `git` to clone
+combinations tested in CI), plus `git` to clone
 the repository, `curl` 7.76 or later for the request example below,
 Python 3.10 or later if you run the Python example below, and `npm` for
 development (`npm test` and the like; see
@@ -96,8 +96,8 @@ If you reach the server through a reverse proxy or a redirect instead,
 drop those options. The response is a single JSON object (shown here abbreviated; see
 [Response example](#response-example) for the full shape):
 
-```json
-{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"streams":{"video":[...],"audio":[...]}}
+```text
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 
 Stop the server with Ctrl+C. If startup fails because the port is in use or
@@ -208,7 +208,8 @@ audio entry; its first audio entry is audio with no track information.
   "id": "aqz-KE-bpKQ",
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
-  "expiresInSeconds": 21600,
+  "isLive": false,
+  "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
     "video": [
       { "itag": 315, "quality": "2160p60", "container": "webm", "codecs": "vp9",
@@ -220,10 +221,12 @@ audio entry; its first audio entry is audio with no track information.
     ],
     "audio": [
       { "itag": 258, "container": "mp4", "codecs": "mp4a.40.2", "bitrate": 389665,
-        "sampleRate": 48000, "size": 30767611, "track": null,
+        "sampleRate": 48000, "channels": 6, "size": 30767611,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." },
       { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-        "sampleRate": 48000, "size": 10202210, "track": null,
+        "sampleRate": 48000, "channels": 2, "size": 10202210,
+        "track": null,
         "url": "https://...googlevideo.com/videoplayback?..." }
     ]
   }
@@ -234,7 +237,7 @@ An audio entry with track information looks like this:
 
 ```json
 { "itag": 251, "container": "webm", "codecs": "opus", "bitrate": 143452,
-  "sampleRate": 48000, "size": 10202210,
+  "sampleRate": 48000, "channels": 2, "size": 10202210,
   "track": { "id": "en.4", "label": "English original", "isDefault": true },
   "url": "https://...googlevideo.com/videoplayback?..." }
 ```
@@ -252,9 +255,9 @@ for the server-wide player-fetch concurrency limit.
 
 | Scenario | Result |
 |---|---|
-| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **221.1 ms** (range 206.6 ms–263.6 ms) |
-| Cached: the same video requested 10 times | median **0.8 ms** |
-| Burst: 10 previously unfetched videos requested simultaneously | all complete in **1050.6 ms** |
+| Cold: 12 previously unfetched videos, fetched sequentially at 1-second intervals | median **168.3 ms** (range 123.0 ms–194.0 ms) |
+| Cached: the same video requested 10 times | median **0.5 ms** |
+| Burst: 10 previously unfetched videos requested simultaneously | all complete in **602.0 ms** |
 
 These are measurements from one environment, not a guarantee and not a
 reproducible benchmark suite: the hardware, Node.js patch version, network
@@ -284,10 +287,7 @@ To contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
   track display names come from that locale. Results can be partial, and
   when no route can answer, the error status depends on how the routes
   failed ([API reference](docs/api.md#errors)).
-- Returned URLs expire. `expiresInSeconds` is the smallest validity period
-  reported by the routes still valid at assembly time, each at its own fetch
-  time, so it does not tell you how much of it remains; fetch again shortly
-  before use
+- Returned URLs expire; fetch again shortly before use
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).
 - This is not an official YouTube API. Use it in accordance with
   YouTube's terms of service and any terms set by the relevant rights
