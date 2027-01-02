@@ -218,18 +218,28 @@ const withEnv = async (overrides, fn) => {
   }
 };
 
+// Production logs are not test output: every test file
+// that loads this harness discards console.error by
+// default, uniformly -- upstream-failure lines and
+// internal-error records alike, whatever their size.
+// A test that judges log content captures explicitly
+// with withConsoleError below; the rest neither state a
+// capture nor carry the lines in the test output.
+console.error = () => {};
+
 // Run fn with console.error captured into logged (each
-// call's first argument, as stated), restoring the real
-// one afterwards even when fn throws. Answers fn's answer,
-// so a test judges the captured lines inside the run or
-// after it, through the array it stated.
+// call's first argument, as stated), restoring the
+// standing one afterwards even when fn throws. Answers
+// fn's answer, so a test judges the captured lines
+// inside the run or after it, through the array it
+// stated.
 const withConsoleError = async (logged, fn) => {
-  const realError = console.error;
+  const standingError = console.error;
   console.error = (e) => logged.push(e);
   try {
     return await fn();
   } finally {
-    console.error = realError;
+    console.error = standingError;
   }
 };
 
