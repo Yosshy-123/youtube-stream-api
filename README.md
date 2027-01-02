@@ -243,9 +243,9 @@ An audio entry with track information looks like this:
 
 ## Benchmarks
 
-Measured on 2027-01-02 against v2.0.0 running locally (`127.0.0.1`,
-Node.js v24.22.1), timed on the client until the full response body had
-been received, with gzip accepted. The visitor session was warmed with one
+Measured against a locally running server (`127.0.0.1`), timed on the
+client until the full response body had been received, with gzip
+accepted. The visitor session was warmed with one
 fetch before measuring. "Cold" means the video had not been fetched
 before; it does not mean a freshly started process or a cold visitor
 session. A median over an even number of samples is the mean of the two
@@ -259,8 +259,8 @@ for the server-wide player-fetch concurrency limit.
 | Burst: 10 previously unfetched videos requested simultaneously | all complete in **602.0 ms** |
 
 These are measurements from one environment, not a guarantee and not a
-reproducible benchmark suite: the hardware, network and proxy egress,
-and exact videos are not pinned down here. Cold latency
+reproducible benchmark suite: the hardware, Node.js patch version, network
+and proxy egress, and exact videos are not pinned down here. Cold latency
 is dominated by the upstream fetch and varies with the upstream, the
 network, any proxy in between, and session state. Measure in your own
 environment before relying on specific numbers. Server-side processing
