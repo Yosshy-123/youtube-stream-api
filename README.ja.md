@@ -48,8 +48,8 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 
 ## クイックスタート
 
-前提条件はNode.js 22以降（`node --version` で確認できます。確認済みの
-バージョンは[動作環境](docs/ja/deployment.md#動作環境)を参照してください）に加え、
+前提条件はNode.js 22以降（`node --version` で確認できます。CIでテスト
+している組み合わせは[動作環境](docs/ja/deployment.md#動作環境)を参照してください）に加え、
 リポジトリのcloneに `git`、以下のリクエスト例に `curl` 7.76以降、以下のPython例を
 実行する場合はPython 3.10以降、開発時（`npm test` 等）には `npm` が必要です
 （[開発](docs/ja/development.md)参照）。
@@ -58,7 +58,7 @@ YouTubeの動画IDを渡すと、その動画で取得できた適応ストリ�
 デプロイ時は[アップグレード](docs/ja/deployment.md#アップグレード)の
 とおり、リリースタグでバージョンを固定してください。
 
-> **公開時の警告**：認証も呼び出し元ごとのレート制限もなく、
+> **警告 — 公開する場合**：認証も呼び出し元ごとのレート制限もなく、
 > localhostだけでなくすべてのインターフェースで待ち受けます。
 > 信頼できないネットワークでは、ファイアウォールで遮断するか
 > 起動しないでください。公開前に[公開時の注意](docs/ja/deployment.md#公開時の注意)を
@@ -83,7 +83,7 @@ curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/
 応答は1つのJSONオブジェクトです（以下は省略形です。全体の形は
 [レスポンス例](#レスポンス例)を参照してください）。
 
-```json
+```text
 {"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 

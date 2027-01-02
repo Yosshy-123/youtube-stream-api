@@ -88,23 +88,29 @@ const BOT_REASON_RE = /confirm you’re not a bot/i;
 
 // One server-log line per fresh upstream failure answer of
 // the two kinds below: the route, the playability status
-// and reason as stated, or the HTTP status of a 403/429
-// answer. The outward answer does not carry this; it is the
-// observation record classification wording is judged from.
-// Status and reason are quoted as stated, so a stated
-// newline cannot forge a second log line, but each quote
-// is capped: a stated value can run to the upstream
+// and reason (quoted and capped below), or the HTTP
+// status of a 403/429 answer. The outward answer does
+// not carry this; it is the observation record
+// classification wording is judged from.
+// Status and reason are quoted, so a stated newline
+// cannot forge a second log line, but each quote carries
+// at most the first LOG_QUOTE_CAP UTF-16 code units of
+// the stated value (design choice), capped before
+// escaping: a stated value can run to the upstream
 // response byte cap, and one multi-megabyte log line
 // stalls log ingestion. Measured statuses and reasons are
 // under 100 characters, so the cap leaves every measured
-// value whole; a longer value is quoted to the cap and
-// its full length follows the quote, so the truncation is
-// stated, never silent. JSON.stringify alone leaves DEL,
-// the C1 controls, the line/paragraph separators and
-// format characters (bidi controls included) raw, so those
+// value whole; a longer value is quoted only to the cap
+// and its full stated length follows the quote, so the
+// truncation is stated, never silent, and the escaped
+// quote itself can run past the cap. JSON.stringify
+// alone leaves DEL, the C1 controls, the line/paragraph
+// separators and format characters (bidi controls
+// included) raw, so those
 // are escaped too, as in scripts/check-version-bump.js's
 // log sanitizer: the quoted text stays on one line, with
-// no terminal control or visual reordering in it.
+// no terminal control or format-character reordering in
+// it.
 const LOG_QUOTE_CAP = 256;
 const quoteForLog = (value) =>
   JSON.stringify(value.slice(0, LOG_QUOTE_CAP)).replace(

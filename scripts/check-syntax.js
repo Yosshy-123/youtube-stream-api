@@ -39,7 +39,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { sanitizeForLog } = require('./check-version-bump');
+const { boundedDetail } = require('./check-version-bump');
 
 // The one admitted test-file form, on the repository-
 // relative path; exported for the guard tests.
@@ -184,10 +184,31 @@ if (require.main === module) {
     console.log(`${jsFiles.length} JavaScript files OK`);
   } catch (err) {
     // The diagnostic (a syntax error's compiler report,
-    // stack included) with each line sanitized and
-    // indented.
-    for (const line of String(err.message).split('\n')) {
-      console.error(line === '' ? '' : `  ${sanitizeForLog(line)}`);
+    // stack included) line by line through boundedDetail
+    // keeping each line's head: a diagnostic line names
+    // itself at its head -- the file and its line number,
+    // the SyntaxError -- where a subprocess's verdict sits
+    // at its tail, and the compiler report quotes the
+    // offending source line whole, so one huge line in a
+    // checked file would otherwise put a multi-megabyte
+    // line in the log. The cost is the position block's
+    // caret: it sits at the error column, so on a source
+    // line past the cap the caret line's kept head is
+    // spaces alone and the caret itself falls off; the
+    // file, its line number and the SyntaxError stand.
+    // Lines are indented so unverified text never starts
+    // a log line. The cap is the CLI's: the thrown error
+    // checkFiles and scanTree raise keeps the whole
+    // report for a caller that reads it. Lines are walked
+    // in place, not split into an array: one huge source
+    // line is scanned by boundedDetail as it stands.
+    const message = String(err.message);
+    for (let start = 0; ; ) {
+      const end = message.indexOf('\n', start);
+      const line = end === -1 ? message.slice(start) : message.slice(start, end);
+      console.error(line === '' ? '' : `  ${boundedDetail(line, 'head')}`);
+      if (end === -1) break;
+      start = end + 1;
     }
     process.exit(1);
   }

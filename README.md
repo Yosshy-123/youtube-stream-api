@@ -50,7 +50,7 @@ or jump straight to the [API reference](docs/api.md).
 
 Prerequisites: Node.js 22 or later (`node --version`; see
 [Runtime environment](docs/deployment.md#runtime-environment) for the
-versions verified), plus `git` to clone
+combinations tested in CI), plus `git` to clone
 the repository, `curl` 7.76 or later for the request example below,
 Python 3.10 or later if you run the Python example below, and `npm` for
 development (`npm test` and the like; see
@@ -96,7 +96,7 @@ If you reach the server through a reverse proxy or a redirect instead,
 drop those options. The response is a single JSON object (shown here abbreviated; see
 [Response example](#response-example) for the full shape):
 
-```json
+```text
 {"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 

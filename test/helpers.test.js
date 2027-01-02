@@ -4,7 +4,8 @@
 // timers, withEnv, withConsoleError, withDateOffset and withFixedNow,
 // assertChildExits, rejectsCode, hangOnAbort's already-aborted
 // rejection, runSync's listed environment and
-// bound, testConfig's load under a hostile ambient
+// bound, collectTail's kept tail and chunk judgment,
+// testConfig's load under a hostile ambient
 // environment, sessionOf's spelling, sessionStub's
 // currency, and okData's client-name refusal,
 // makeService's cooldown default, countedConnection's
@@ -29,6 +30,7 @@ const {
   withDateOffset,
   withFixedNow,
   runSync,
+  collectTail,
   assertChildExits,
   rejectsCode,
   rejectsCodeMessage,
@@ -39,7 +41,7 @@ const {
   sessionOf, sessionStub, countedSession, okData, refused, makeService,
 } = require('../test-helpers/service');
 const { countedConnection } = require('../test-helpers/agent');
-const { serviceResult } = require('../test-helpers/app');
+const { serviceResult, stubRes } = require('../test-helpers/app');
 const { queuedProvider } = require('../test-helpers/session');
 
 test('waitFor polls until the condition holds, sync or async', async () => {
@@ -49,6 +51,29 @@ test('waitFor polls until the condition holds, sync or async', async () => {
   let asyncPolls = 0;
   await waitFor(async () => ++asyncPolls >= 2, 'the second async poll');
   assert.equal(asyncPolls, 2);
+});
+
+test('stubRes closes once, however often destroy follows', () => {
+  // A real response emits 'close' once: a second destroy,
+  // or a destroy after end(), must not emit it again, or
+  // a handler reading close as a disconnect would be
+  // judged on an order no real response produces. Every
+  // destroy call still counts.
+  const destroyed = stubRes();
+  let closes = 0;
+  destroyed.on('close', () => closes++);
+  destroyed.destroy();
+  destroyed.destroy();
+  assert.equal(closes, 1);
+  assert.equal(destroyed.destroyCalls, 2);
+  const ended = stubRes();
+  const order = [];
+  ended.on('finish', () => order.push('finish'));
+  ended.on('close', () => order.push('close'));
+  ended.end('body');
+  ended.destroy();
+  assert.deepEqual(order, ['finish', 'close']);
+  assert.equal(ended.destroyCalls, 1);
 });
 
 test('serviceResult mints a fresh round sequence per call', () => {
@@ -92,6 +117,11 @@ test('hangOnAbort rejects at once on an already-aborted signal', async () => {
 
 test('request resolves a whole response and rejects on a cut one', async (t) => {
   const server = http.createServer((req, res) => {
+    if (req.url === '/flood') {
+      res.on('error', () => {});
+      res.end(Buffer.alloc(16 * 1_024 * 1_024 + 1, 'x'));
+      return;
+    }
     if (req.url === '/cut') {
       res.writeHead(200, { 'Content-Length': '100' });
       res.write('partial');
@@ -108,6 +138,8 @@ test('request resolves a whole response and rejects on a cut one', async (t) => 
   assert.equal(ok.body, 'whole');
   // A response cut mid-body rejects with the socket reset, not the timeout.
   await rejectsCode(request(port, 'GET', '/cut'), 'ECONNRESET');
+  // Past the 16MiB body cap the request fails.
+  await assert.rejects(request(port, 'GET', '/flood'), /16MiB limit/);
 });
 
 test('raceTimeout rejects when the fallback callback throws', async () => {
@@ -375,6 +407,15 @@ test('runSync neither inherits the ambient environment nor runs unbounded', asyn
     timeoutMs: 50,
   });
   assert.equal(hung.error?.code, 'ETIMEDOUT');
+  // Output past spawnSync's 1MiB default bound stands: the
+  // stated bound is the harness's own, so a verbose
+  // diagnostic is read whole instead of the child being
+  // killed for printing it.
+  const verbose = runSync(process.execPath, [
+    '-e', "process.stdout.write('x'.repeat(2 * 1024 * 1024))",
+  ]);
+  assert.equal(verbose.status, 0, verbose.stderr);
+  assert.equal(verbose.stdout.length, 2 * 1024 * 1024);
 });
 
 test('sessionStub get serves the current session after a refresh', async () => {
@@ -444,4 +485,43 @@ test('queuedProvider answers a sentinel past the end, not a failure', async () =
   const { provider, queue } = queuedProvider([]);
   assert.equal((await provider.get()).visitorId, 'queue-exhausted');
   assert.equal(queue.length, 0);
+});
+
+test('collectTail keeps the last 64KiB, states the total, and judges its needle per chunk', async () => {
+  const { PassThrough } = require('node:stream');
+  const stream = new PassThrough();
+  const collected = collectTail(stream, 'failed to listen');
+  // Under the cap the text stands whole, with no total
+  // stated, and the needle has not been seen.
+  stream.write('HEADMARK');
+  assert.equal(collected.text(), 'HEADMARK');
+  assert.equal(collected.sawNeedle(), false);
+  // A needle split across chunks still counts, and a
+  // flood past the cap keeps only the tail -- the head
+  // and the needle line itself fall off -- with the full
+  // length stated after it.
+  stream.write('failed to lis');
+  stream.write('ten\n');
+  assert.equal(collected.sawNeedle(), true);
+  const flood = 'x'.repeat(70_000);
+  stream.write(flood);
+  stream.write('TAILMARK');
+  const total = 'HEADMARK'.length + 'failed to listen\n'.length +
+    flood.length + 'TAILMARK'.length;
+  assert.equal(
+    collected.text(),
+    `${'x'.repeat(65_536 - 'TAILMARK'.length)}TAILMARK [${total} chars total]`
+  );
+  assert.ok(!collected.text().includes('HEADMARK'));
+  // A cut splitting a surrogate pair drops the orphaned half.
+  const pair = new PassThrough();
+  const pairTail = collectTail(pair);
+  pair.write('\u{1f600}' + 'x'.repeat(65_535));
+  assert.equal(pairTail.text(), `${'x'.repeat(65_535)} [65537 chars total]`);
+  pair.end();
+  // stop() detaches the drain: later text is not kept.
+  collected.stop();
+  stream.write('AFTERSTOP');
+  assert.ok(!collected.text().includes('AFTERSTOP'));
+  stream.end();
 });

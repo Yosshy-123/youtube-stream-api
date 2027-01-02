@@ -49,8 +49,10 @@ const MIME_CODECS_RE = /; codecs="([^"]*)"/;
 const HTTPS_AUTHORITY_RE = /^https:\/\/([^/?#\\]+)/i;
 // A plain authority: lowercase dotted DNS labels of 1-63
 // chars, alphanumeric with interior hyphens only, no port,
-// userinfo, percent-encoding, non-ASCII or trailing dot
-// (isUsableUrl's fast path).
+// userinfo, percent-encoding, non-ASCII or trailing dot.
+// isUsableUrl judges this spelling by the allowlist alone
+// only within 167 bytes; a longer plain authority takes
+// the full judgments below and fails the byte bound there.
 const PLAIN_AUTHORITY_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 // Host allowlist: isUsableUrl accepts only a subdomain of
@@ -62,12 +64,9 @@ const PLAIN_AUTHORITY_RE =
 // format-count cap either: the response byte cap (player.js)
 // bounds what one source can state, and a cap would drop
 // formats upstream stated. The cost is synchronous shaping
-// time growing with the stated count: a response near the
-// byte cap stating on the order of two hundred thousand
-// minimal formats takes on the order of a second of
-// synchronous time in total across classification, copying,
-// shaping and serialization (the exact time depends on the
-// machine), delaying every other request meanwhile.
+// time growing with the stated count, across
+// classification, copying, shaping and serialization,
+// delaying every other request meanwhile.
 // Null when the kind/subtype head is absent. The container
 // is lower-cased. codecs is the measured spelling's value
 // as stated, or null when that spelling is absent.

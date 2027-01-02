@@ -11,6 +11,7 @@ const {
   compareSemver,
   checkVersionBump,
   sanitizeForLog,
+  boundedDetail,
 } = require('../scripts/check-version-bump');
 
 const script = path.join(__dirname, '..', 'scripts', 'check-version-bump.js');
@@ -86,6 +87,8 @@ test('numeric components past the safe integer range are refused', () => {
   // different version, so they are not valid versions here.
   // The boundary itself is valid and still orders.
   assert.equal(parseSemver('9007199254740992.0.0'), null);
+  assert.equal(parseSemver('1.9007199254740992.0'), null);
+  assert.equal(parseSemver('1.0.9007199254740992'), null);
   assert.equal(parseSemver('1.0.0-9007199254740992'), null);
   assert.ok(parseSemver('9007199254740991.0.0'));
   assert.ok(parseSemver('1.0.0-9007199254740991'));
@@ -202,10 +205,11 @@ test('unverified strings cannot inject a workflow command into the log', (t) => 
     sanitizeForLog('a\u0085b\u009fc\u2028d\u2029e\u202ef\u2066g\u200eh'),
     'a\\u0085b\\u009fc\\u2028d\\u2029e\\u202ef\\u2066g\\u200eh'
   );
-  // Invisible format characters are escaped too: the
-  // Arabic letter mark, zero-width space, word joiner, BOM,
-  // soft hyphen, combining grapheme joiner and tag
-  // characters cannot silently alter what a reader sees.
+  // Format characters (category Cf) and the combining
+  // grapheme joiner are escaped too: the Arabic letter
+  // mark, zero-width space, word joiner, BOM, soft hyphen,
+  // combining grapheme joiner and tag characters are
+  // named in the log instead of acting invisibly.
   assert.equal(
     sanitizeForLog('a\u061cb\u200bc\u2060d\ufeffe\u00adf\u034fg\u{e0041}h\u{e0001}i'),
     'a\\u061cb\\u200bc\\u2060d\\ufeffe\\u00adf\\u034fg\\u{e0041}h\\u{e0001}i'
@@ -229,6 +233,25 @@ test('unverified strings cannot inject a workflow command into the log', (t) => 
   assert.ok(!/^::/m.test(failed.stdout + failed.stderr), failed.stdout + failed.stderr);
   assert.ok(!(failed.stdout + failed.stderr).includes('\u001b'), failed.stdout + failed.stderr);
   assert.equal((failed.stdout + failed.stderr).trim().split('\n').length, 1);
+});
+
+test('boundedDetail caps the sanitized text and states its full length', () => {
+  // The cap and stated total count the escaped text.
+  const controls = '\u0000'.repeat(100);
+  assert.equal(boundedDetail(controls, 'head'),
+    `${'\\u0000'.repeat(42)}\\u00 [600 chars total]`);
+  assert.equal(boundedDetail(controls),
+    `${sanitizeForLog(controls).slice(-256)} [600 chars total]`);
+  // An astral format character escapes to nine code units.
+  assert.ok(boundedDetail('\u{e0041}'.repeat(40)).endsWith(' [360 chars total]'));
+  // A cut splitting a surrogate pair drops the orphan.
+  assert.equal(boundedDetail(`${'x'.repeat(255)}\u{1f600}`, 'head'),
+    `${'x'.repeat(255)} [257 chars total]`);
+  assert.equal(boundedDetail(`\u{1f600}${'x'.repeat(255)}`),
+    `${'x'.repeat(255)} [257 chars total]`);
+  assert.equal(boundedDetail('plain'), 'plain');
+  // A misspelled keep fails instead of silently keeping the tail.
+  assert.throws(() => boundedDetail('plain', 'heda'), TypeError);
 });
 
 test('the CLI fails closed with a readable message on malformed input', (t) => {
@@ -340,6 +363,29 @@ test('the checker runs alone, as the version job extracts it', (t) => {
   assert.equal(usage.status, 1);
   assert.match(usage.stderr, usagePattern);
   assert.doesNotMatch(usage.stderr, /MODULE_NOT_FOUND|at Object|node:internal/);
+
+  // A file argument of argv length: the failure
+  // diagnostic quotes it twice (the read failure and the
+  // underlying error), so the CLI caps the diagnostic at
+  // its head -- the failure prefix stands, the tail falls
+  // off, and the full sanitized length is stated -- on
+  // one bounded line, alone as in the tree.
+  const hugePath = `HEADMARK${'x'.repeat(5000)}TAILMARK.json`;
+  const huge = runAlone([hugePath, raised, 'someone']);
+  assert.equal(huge.status, 1, huge.stdout);
+  assert.ok(
+    huge.stderr.startsWith(
+      'version check failed: cannot read version from HEADMARK'
+    ),
+    huge.stderr
+  );
+  assert.ok(!huge.stderr.includes('TAILMARK'), huge.stderr);
+  assert.match(huge.stderr, / \[\d+ chars total\]\n$/);
+  assert.equal(huge.stderr.trim().split('\n').length, 1);
+  assert.ok(
+    huge.stderr.length <= 256 + ' [00000 chars total]\n'.length,
+    huge.stderr
+  );
 
   // The remaining verdict branches, alone as well: an
   // invalid version on either side, the exemption

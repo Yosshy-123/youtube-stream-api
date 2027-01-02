@@ -28,8 +28,8 @@ function videoIdOf(query) {
 const GZIP_MIN_BYTES = 1_024;
 const GZIP_LEVEL = 1;
 // Admission for compression work: at most this many zlib jobs
-// run at once, matching Node's default libuv threadpool size;
-// past it, zlib work would only queue while retaining its
+// are submitted at once (design choice); past it, further
+// work would only queue behind them while retaining its
 // input and output. A caller that finds no slot is answered
 // with the plain body at once instead of queueing (design
 // choice: plain is a legal answer to a gzip-accepting
@@ -134,19 +134,15 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
   // payload carries (serializePayload below), so the coalesced
   // callers sharing that payload share the form and the
   // in-flight promise, retained only while the payload lives.
-  // An error body shares its forms by error identity instead
+  // An error body shares its forms by identity instead
   // (the catch below): coalesced callers hold the one error
-  // object. A failure-cache replay passes no such identity --
-  // each replay surfaces a distinct error -- so it serializes
-  // and compresses afresh.
+  // object, and a surfaced failure record's identity is
+  // carried on each round's fresh error, so a failure-cache
+  // replay shares the forms made for that record.
   // The deadline and round sequence are service.js's, stored
-  // exactly as given; serialization and gzip time count
-  // against the deadline. A hit that waited for the gzipped
-  // form re-checks what stands then: a live different body
-  // answers it, and only a passed deadline with no such body
-  // standing falls through to the service.
-  // The body store is cache.js's one cache: the deadline is
-  // the entry expiry and the round sequence its order, so only
+  // exactly as given in cache.js's one cache: the deadline
+  // is the entry expiry -- serialization and gzip time count
+  // against it -- and the round sequence its order, so only
   // a strictly newer round replaces a stored body. It is
   // charged over the retained forms as one array value
   // (cache.js); that charge is counted size, not a heap
@@ -309,16 +305,23 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
   // an admission slot, a caller admission turns away
   // answers plain, and a failed compression is recorded
   // nowhere and retried by a later caller. The forms ride
-  // in a WeakMap keyed by the error itself, so they live
-  // exactly as long as the error does and retain nothing
-  // past it; distinct errors never share a form -- a
-  // failure-cache replay surfaces a distinct error each
-  // round, so each replay serializes and compresses
-  // afresh. An error that is not an object has no identity
-  // to key on: its entry is one-off, and its body is the
-  // fixed internal-error text, below the gzip threshold
-  // either way. X-Cache is read from the error on every
-  // answer, outside the shared forms.
+  // in a WeakMap keyed by identity: the failure record
+  // service.js states on a surfaced failure's error, else
+  // the error itself. A record's forms live as long as the
+  // record does, so a failure-cache replay -- a fresh
+  // error over the standing record -- answers from the
+  // forms made when an answer first surfaced that record;
+  // distinct records and distinct recordless errors never
+  // share a form. The retained forms stand outside the
+  // failure cache's counted-size charge
+  // (docs/architecture.md, Failure cache budget). A form
+  // key that is not a non-null object -- a non-object
+  // error, say -- is not stored in the WeakMap (the catch
+  // below): its entry is one-off, rebuilt on every answer
+  // and, for a 500, logged on every answer too. X-Cache is
+  // read from the error on every answer, outside the
+  // shared forms, as a replay's cached judgment is its
+  // own round's.
   const errorBodies = new WeakMap();
   let activeHandlers = 0;
 
@@ -434,23 +437,22 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
         await service.getStreams(id, { signal: controller.signal });
       const forms = serializePayload(payload);
       const plain = forms.plain;
-      // Stored before the gzip wait; the wait does not extend
-      // the deadline. A null deadline stores nothing. A
-      // caller whose plain body already stands stored --
-      // a coalesced caller of the round that stored it, or
-      // a later round that shaped the identical body --
-      // skips the store attempt and serves from the
-      // standing entry: an identical body does not extend
-      // the standing entry's deadline to this round's, so
-      // the next request past that deadline re-asks. At
-      // the same round sequence it cannot replace that
-      // entry either, and the
-      // attempt would only sweep expired entries again --
-      // they are swept at the next actual insertion, or at
-      // a recharge that passes the standing-value and
-      // whole-budget checks; a turned-away recharge sweeps
-      // nothing. The peek refreshes no recency,
-      // as the turned-away attempt did not either.
+      // Stored before the gzip wait, which does not extend
+      // the deadline; a null deadline stores nothing. A
+      // caller whose plain body already stands stored -- a
+      // coalesced caller of the round that stored it,
+      // sharing its plain Buffer by identity -- skips the
+      // store attempt and serves from the standing entry,
+      // without extending its deadline to this round's, so
+      // the next request past that deadline re-asks. At the
+      // same round sequence it cannot replace that entry
+      // either, and the attempt would only sweep expired
+      // entries again -- they are swept at the next actual
+      // insertion, or at a recharge that passes the
+      // standing-value and whole-budget checks; a
+      // turned-away recharge sweeps nothing. The peek
+      // refreshes no recency, as the turned-away attempt
+      // did not either.
       let standing = null;
       if (bodyCacheUntilAt !== null) {
         const peeked = bodies.peekEntry(id)?.value;
@@ -487,17 +489,22 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
     } catch (e) {
       if (controller.signal.aborted) return;
       const code = isHttpError(e) ? e.code : 500;
+      // The identity the shared forms key on (above): the
+      // stated failure record, else the error itself.
+      const formKey = e?.failureRecord ?? e;
       // The fixed 500 answer names no cause, so record the
       // error; the shared entry below suppresses coalesced repeats.
-      if (code === 500 && !errorBodies.has(e)) console.error(e);
+      if (code === 500 && !errorBodies.has(formKey)) console.error(e);
       try {
-        let entry = errorBodies.get(e);
+        let entry = errorBodies.get(formKey);
         if (!entry) {
           entry = formEntry(Buffer.from(JSON.stringify({
             error: code === 500 ? 'internal error' : e.message,
             code: code === 500 ? 'internal_error' : e.errorCode ?? 'upstream_error',
           })));
-          if (e !== null && typeof e === 'object') errorBodies.set(e, entry);
+          if (formKey !== null && typeof formKey === 'object') {
+            errorBodies.set(formKey, entry);
+          }
         }
         const form = gzippedIfWanted(entry, gzipAccepted);
         const gzipped = await awaitGzipForm(form);

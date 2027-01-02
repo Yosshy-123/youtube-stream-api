@@ -40,12 +40,13 @@ if (!httpsProxy && process.env.https_proxy) {
 }
 
 module.exports = {
-  // One header-size bound for every header-parsing site,
-  // injected by server.js into the inbound server and the
-  // upstream requests (player.js/session.js), so an
-  // operator's NODE_OPTIONS cannot silently move it. The
-  // proxy CONNECT head is parsed by hand in agent.js under
-  // its own cap, not this one.
+  // One header-size bound for every header-parsing site
+  // (design choice), injected by server.js into the
+  // inbound server and the upstream requests
+  // (player.js/session.js), so an operator's NODE_OPTIONS
+  // cannot silently move it. The proxy CONNECT head is
+  // parsed by hand in agent.js under its own cap, not
+  // this one.
   maxHeaderSizeBytes: 16_384,
   port: parseDigitsEnv(
     process.env.PORT,
@@ -63,10 +64,10 @@ module.exports = {
     (v) => Number.isFinite(v) && v >= 1,
     'CACHE_TTL_MS must be a positive integer number of milliseconds'
   ),
+  // Entry-count caps and counted-size budgets for the
+  // three caches below (design choices): a budget bounds
+  // counted size (cache.js), not a measured heap.
   cacheMaxEntries: 1_000,
-  // Counted-size budgets beside the entry-count caps bound
-  // each cache's counted size (cache.js), not a measured
-  // heap. Entry caps and budgets are design choices.
   cacheMaxCharge: 192 * 1_024 * 1_024,
   bodyCacheMaxEntries: 1_000,
   bodyCacheMaxCharge: 64 * 1_024 * 1_024,
@@ -101,10 +102,12 @@ module.exports = {
   // visitor id; a flag on that id then poisons both.
   sessionPoolSize: 2,
   // Slot ages are staggered from this span (session.js) so the
-  // pool does not expire at once. An expired session keeps being
-  // served during background re-mint, and if that fails.
+  // pool does not expire at once (design choice). An expired
+  // session keeps being served during background re-mint, and
+  // if that fails.
   sessionMaxAgeMs: 6 * 3_600_000,
-  // Backoff between session-replacement retries. Design choice.
+  // Backoff before each session-replacement retry attempt,
+  // the first included. Design choice.
   retryDelaysMs: [250, 750],
   // Refusal cooldown (service.js): pauses session-replacement retry
   // amplification after a refusal-dominated round. Design choice.

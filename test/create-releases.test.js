@@ -7,14 +7,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { runSync, tempDir, withEnv, realSleep, waitFor, raceTimeout } = require('../test-helpers/common');
 const {
-  CHILD_ENV_KEYS,
-  childEnv,
+  runSync, tempDir, withEnv, realSleep, waitFor, raceTimeout,
+  collectTail,
+} = require('../test-helpers/common');
+const {
   collectVersions,
   createReleases,
   defaultRun,
 } = require('../scripts/create-releases');
+const { CHILD_ENV_KEYS, childEnv } = require('../scripts/child-env');
 const {
   parseSemver,
   compareSemver,
@@ -505,6 +507,20 @@ test('a release listing failure stops the run instead of reading as absence', as
     await assert.rejects(createReleases({ run, ...quiet }), /could not list releases/, listError);
     assert.equal(creates(calls).length, 0, listError);
   }
+  // A huge stderr detail is quoted by its tail alone,
+  // with its full length stated, so the failure cannot
+  // put a multi-megabyte line in the log; the head of
+  // the detail does not survive.
+  const huge = fakeRun({
+    history: [['c1', '1.0.0']],
+    listError: `HEADMARK${'x'.repeat(1000)}TAILMARK`,
+  });
+  await assert.rejects(createReleases({ run: huge.run, ...quiet }), (err) => {
+    assert.ok(err.message.endsWith('TAILMARK [1016 chars total]'), err.message);
+    assert.ok(!err.message.includes('HEADMARK'), err.message);
+    assert.ok(err.message.length < 320, err.message);
+    return true;
+  });
   // The tag listing failing likewise stops a run that would
   // create, before anything is created.
   const tagged = fakeRun({
@@ -513,6 +529,167 @@ test('a release listing failure stops the run instead of reading as absence', as
   });
   await assert.rejects(createReleases({ run: tagged.run, ...quiet }), /could not list tags/);
   assert.equal(creates(tagged.calls).length, 0);
+});
+
+test('every external string quoted in an error, log or warning is capped by its tail', async () => {
+  // The cap is not the stderr detail's alone: a tag name
+  // from the release listing, an unreadable listing entry
+  // line, the stderr a failed SHA read quotes, a history
+  // commit line, a tag's target and a version's tag (a
+  // prerelease identifier has no length bound) are each
+  // quoted only by their last 256 code units, with the
+  // full length stated, wherever they are quoted. The
+  // values used as
+  // identity stay exact, as the created release's own tag
+  // below shows.
+  const bounded = (value) =>
+    `${value.slice(-256)} [${value.length} chars total]`;
+  const version = `1.0.0-${'a'.repeat(1000)}`;
+  const tag = `v${version}`;
+  const shownTag = bounded(tag);
+  const history = [['c1', version]];
+
+  // The wedge errors quoting the tag.
+  const wedges = [
+    [{ releases: { [tag]: 'draft' } },
+      `release ${shownTag} exists as a draft; publish or delete it manually`],
+    [{ releases: { [tag]: { isDraft: false, isPrerelease: false } } },
+      `release ${shownTag} exists with isPrerelease=false, expected true; fix or delete it manually`],
+    [{ tags: [tag] },
+      `tag ${shownTag} already exists without a release; refusing to reuse it`],
+    [{ releases: { [tag]: 'exists' }, tagTargets: { [tag]: null } },
+      `release ${shownTag} exists but its tag is missing; restore it manually`],
+    [{ releases: { [tag]: 'exists' }, tagTargets: { [tag]: 'c9' } },
+      `tag ${shownTag} points at ${shaOf(9)}, not the first commit stating ` +
+        `${bounded(version)} (${shaOf(1)}); fix or delete it manually`],
+  ];
+  for (const [options, message] of wedges) {
+    const { run } = fakeRun({ history, ...options });
+    await assert.rejects(createReleases({ run, ...quiet }), (err) => {
+      assert.equal(err.message, message);
+      return true;
+    });
+  }
+
+  // The log lines and the create failure quoting the tag;
+  // the release itself is still created under the exact
+  // tag.
+  const logs = [];
+  const existing = fakeRun({ history, releases: { [tag]: 'exists' } });
+  await createReleases({ run: existing.run, ...quiet, log: (m) => logs.push(m) });
+  assert.deepEqual(logs, [`release ${shownTag} already exists`]);
+  const created = fakeRun({ history });
+  await createReleases({ run: created.run, ...quiet, log: (m) => logs.push(m) });
+  assert.deepEqual(logs.slice(1), [`created release ${shownTag}`]);
+  assert.deepEqual(creates(created.calls).map((c) => c[3]), [tag]);
+  const failing = fakeRun({ history, createFails: true });
+  await assert.rejects(createReleases({ run: failing.run, ...quiet }), (err) => {
+    assert.equal(err.message, `could not create release ${shownTag}: HTTP 422`);
+    return true;
+  });
+
+  // A duplicate tag name from the listing, at the cap
+  // boundary and past it: exactly 256 code units stand
+  // whole, 257 keep only the tail, and a surrogate pair
+  // the cut would split drops its orphaned half rather
+  // than quoting a lone surrogate.
+  const duplicate = async (tagName) => {
+    const line = JSON.stringify(
+      { tagName, isDraft: false, isPrerelease: false });
+    const { run } = fakeRun({
+      history: [['c1', '1.0.0']],
+      listStdout: `${line}\n${line}\n`,
+    });
+    try {
+      await createReleases({ run, ...quiet });
+    } catch (err) {
+      return err.message;
+    }
+    throw new Error('duplicate tag name was not refused');
+  };
+  const atCap = `HEADMARK${'x'.repeat(248)}`;
+  assert.equal(atCap.length, 256);
+  assert.equal(await duplicate(atCap), `duplicate release for tag ${atCap}`);
+  const pastCap = `HEADMARK${'x'.repeat(241)}TAILMARK`;
+  assert.equal(pastCap.length, 257);
+  assert.equal(
+    await duplicate(pastCap),
+    `duplicate release for tag ${pastCap.slice(-256)} [257 chars total]`
+  );
+  const splitPair = `\u{1F600}${'b'.repeat(255)}`;
+  assert.equal(splitPair.length, 257);
+  assert.equal(
+    await duplicate(splitPair),
+    `duplicate release for tag ${'b'.repeat(255)} [257 chars total]`
+  );
+
+  // The warning quoting a history commit line, and the
+  // tag-target error quoting its target and the first
+  // commit, each from an unvalidated external line.
+  const hugeCommit = `HEADMARK${'x'.repeat(1000)}TAILMARK`;
+  const warnings = [];
+  const skipped = fakeRun({
+    history: [[hugeCommit, null], ['c2', '1.0.0']],
+  });
+  await createReleases({ run: skipped.run, ...quiet, warn: (m) => warnings.push(m) });
+  assert.deepEqual(warnings, [
+    `skipping ${bounded(hugeCommit)}: no valid semver version in package.json`,
+  ]);
+  const hugeTarget = `HEADMARK${'y'.repeat(1000)}TAILMARK`;
+  const moved = fakeRun({
+    history: [['c1', '1.0.0']],
+    releases: { 'v1.0.0': 'exists' },
+    tagTargets: { 'v1.0.0': hugeTarget },
+  });
+  await assert.rejects(createReleases({ run: moved.run, ...quiet }), (err) => {
+    assert.equal(
+      err.message,
+      `tag v1.0.0 points at ${bounded(hugeTarget)}, not the first commit ` +
+        `stating 1.0.0 (${shaOf(1)}); fix or delete it manually`
+    );
+    return true;
+  });
+  const hugeFirst = fakeRun({
+    history: [[hugeCommit, '1.0.0'], ['c2', '1.0.0']],
+    releases: { 'v1.0.0': 'exists' },
+    tagTargets: { 'v1.0.0': 'c9' },
+  });
+  await assert.rejects(createReleases({ run: hugeFirst.run, ...quiet }), (err) => {
+    assert.equal(
+      err.message,
+      `tag v1.0.0 points at ${shaOf(9)}, not the first commit stating ` +
+        `1.0.0 (${bounded(hugeCommit)}); fix or delete it manually`
+    );
+    return true;
+  });
+
+  // The unreadable listing entry line and the stderr
+  // readSha quotes when a SHA read fails, each huge: the
+  // same tail cap, with the full length stated, exact.
+  const hugeEntry = `HEADMARK${'x'.repeat(1000)}TAILMARK`;
+  const unreadable = fakeRun({
+    history: [['c1', '1.0.0']],
+    listStdout: `${hugeEntry}\n`,
+  });
+  await assert.rejects(createReleases({ run: unreadable.run, ...quiet }), (err) => {
+    assert.equal(
+      err.message,
+      `could not list releases: unexpected entry ${bounded(hugeEntry)}`
+    );
+    return true;
+  });
+  const hugeStderr = `HEADMARK${'y'.repeat(1000)}TAILMARK`;
+  const shaFailed = fakeRun({
+    history: [['c1', '1.0.0']],
+    headError: hugeStderr,
+  });
+  await assert.rejects(createReleases({ run: shaFailed.run, ...quiet }), (err) => {
+    assert.equal(
+      err.message,
+      `could not check HEAD against the tip of main: ${bounded(hugeStderr)}`
+    );
+    return true;
+  });
 });
 
 test('invalid historical versions are skipped, an invalid HEAD version fails', async () => {
@@ -982,60 +1159,82 @@ test('the default runner timeout SIGTERMs the whole group and leaves a grace to 
   assert.equal(grandchildAlive, false, 'the grandchild must not survive the timeout');
 });
 
-test('a signal to the runner stops its detached child instead of orphaning it', { skip: noTrapGroup }, async (t) => {
-  // The child runs in its own process group, so a Ctrl+C
-  // aimed at the runner does not reach it by itself: the
-  // runner must forward the signal, bound a trapping
-  // child with the same grace-then-SIGKILL stop as the
-  // timeout, and then die by that signal rather than
-  // resolve into the next release. The child traps both
-  // signals, so only the SIGKILL after the grace can end
-  // it; its death and the runner's own signal death are
-  // both judged.
-  const dir = tempDir(t, 'create-releases-signal-');
-  const childScript =
-    'process.on("SIGINT", () => {}); process.on("SIGTERM", () => {});' +
-    'require("node:fs").writeFileSync(' +
-    'require("node:path").join(process.argv[1], "child.pid"),' +
-    'String(process.pid));' +
-    'setTimeout(() => {}, 30000);';
-  const parentScript =
-    'const { defaultRun } = require(process.argv[1]);' +
-    'defaultRun(process.execPath, ["-e", ' + JSON.stringify(childScript) +
-    ', process.argv[2]], { NODE_V8_COVERAGE: "" });';
-  const parent = spawn(process.execPath,
-    ['-e', parentScript, script, dir],
-    { stdio: 'ignore', env: childEnv({ NODE_V8_COVERAGE: '' }) });
-  const exited = new Promise((resolve) => {
-    parent.on('exit', (code, signal) => resolve({ code, signal }));
+for (const received of ['SIGINT', 'SIGTERM']) {
+  test(`a ${received} to the runner stops its detached child instead of orphaning it`, { skip: noTrapGroup }, async (t) => {
+    // The child runs in its own process group, so a signal
+    // aimed at the runner does not reach it by itself: the
+    // runner must forward the signal, bound a trapping
+    // child with the same grace-then-SIGKILL stop as the
+    // timeout, and then die by that signal rather than
+    // resolve into the next release. The child traps both
+    // signals, so only the SIGKILL after the grace can end
+    // it; its death and the runner's own signal death are
+    // both judged.
+    const dir = tempDir(t, 'create-releases-signal-');
+    const childScript =
+      'process.on("SIGINT", () => {}); process.on("SIGTERM", () => {});' +
+      'require("node:fs").writeFileSync(' +
+      'require("node:path").join(process.argv[1], "child.pid"),' +
+      'String(process.pid));' +
+      'setTimeout(() => {}, 30000);';
+    const parentScript =
+      'const { defaultRun } = require(process.argv[1]);' +
+      'defaultRun(process.execPath, ["-e", ' + JSON.stringify(childScript) +
+      ', process.argv[2]], { NODE_V8_COVERAGE: "" });';
+    const parent = spawn(process.execPath,
+      ['-e', parentScript, script, dir],
+      { stdio: ['ignore', 'ignore', 'pipe'], env: childEnv({ NODE_V8_COVERAGE: '' }) });
+    // Drained through collectTail, as server.test.js
+    // drains its child's streams: only the last 64KiB is
+    // kept for the failure messages below, with the full
+    // length stated, however much the parent writes.
+    const parentStderr = collectTail(parent.stderr);
+    const exited = new Promise((resolve) => {
+      parent.on('exit', (code, signal) =>
+        resolve({ code, signal, at: Date.now() }));
+    });
+    let childPid;
+    t.after(() => {
+      try { parent.kill('SIGKILL'); } catch { /* already gone */ }
+      if (childPid === undefined) {
+        try {
+          childPid = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
+        } catch { /* the child never started */ }
+      }
+      if (childPid !== undefined) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    });
+    await waitFor(
+      () => fs.existsSync(path.join(dir, 'child.pid')),
+      'the detached child to start'
+    );
+    childPid = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
+    const signalledAt = Date.now();
+    parent.kill(received);
+    // Bounded as server.test.js bounds a child's exit: a
+    // runner that never dies answers as a timeout instead
+    // of hanging the test, and the elapsed bound sits far
+    // past the 1s grace the stop allows the trapping
+    // child, so load alone cannot fail it, while a grace
+    // stretched to tens of seconds still does.
+    const { signal, at } = await raceTimeout(
+      exited, 8_000,
+      () => ({ code: null, signal: 'timeout', at: Date.now() })
+    );
+    assert.equal(signal, received,
+      `the runner dies by the signal it received; parent stderr: ${parentStderr.text()}`);
+    assert.ok(at - signalledAt < 5_000,
+      `the runner dies shortly after the grace, took ${at - signalledAt}ms; ` +
+        `parent stderr: ${parentStderr.text()}`);
+    assert.throws(
+      () => process.kill(childPid, 0),
+      { code: 'ESRCH' },
+      'the trapping child must not survive as an orphan'
+    );
+    childPid = undefined;
   });
-  let childPid;
-  t.after(() => {
-    try { parent.kill('SIGKILL'); } catch { /* already gone */ }
-    if (childPid === undefined) {
-      try {
-        childPid = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
-      } catch { /* the child never started */ }
-    }
-    if (childPid !== undefined) {
-      try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
-    }
-  });
-  await waitFor(
-    () => fs.existsSync(path.join(dir, 'child.pid')),
-    'the detached child to start'
-  );
-  childPid = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
-  parent.kill('SIGINT');
-  const { signal } = await exited;
-  assert.equal(signal, 'SIGINT', 'the runner dies by the signal it received');
-  assert.throws(
-    () => process.kill(childPid, 0),
-    { code: 'ESRCH' },
-    'the trapping child must not survive as an orphan'
-  );
-  childPid = undefined;
-});
+}
 
 test('an empty Latest lookup goes to repair; a failed repair fails the run', async () => {
   // A lookup naming no tag is simply not the highest stable
@@ -1283,6 +1482,21 @@ test('a missing or malformed GITHUB_REPOSITORY stops the run before any subproce
     );
     assert.deepEqual(fake.calls, [], JSON.stringify(env));
   }
+  // The characters GitHub names use -- hyphen, underscore
+  // and dot included -- are a valid identity and reach
+  // the tag check's URL and gh's GH_REPO as stated.
+  const fake = fakeRun({
+    history: [['c1', '1.0.0']],
+    releases: { 'v1.0.0': 'exists' },
+  });
+  await createReleases({
+    run: fake.run,
+    ...quiet,
+    env: { GITHUB_REPOSITORY: 'own-er/repo_name.js' },
+  });
+  assert.ok(fake.calls.some((call) =>
+    call.includes('https://github.com/own-er/repo_name.js.git')));
+  assert.ok(fake.envs.some((env) => env.GH_REPO === 'own-er/repo_name.js'));
 });
 
 test('the default runner starts from an allowlisted environment', async () => {
@@ -1886,7 +2100,11 @@ for (const [title, handler, timeoutMs, message] of [
 // process to the child's close, so neither process's
 // startup time enters the bound. The settled line carries
 // the run's code and stderr as one JSON line, so a caller
-// can judge the verdict the run named as well.
+// can judge the verdict the run named as well. That line
+// sits at stdout's head, so only its first 64KiB is kept
+// (collectTail's bound, a design choice), the rest drained
+// and dropped; stderr drains through collectTail. Neither
+// stream can grow this process without bound.
 const runRunnerChild = (t, child, options) => new Promise((resolve, reject) => {
   const parent = [
     `const { defaultRun } = require(${JSON.stringify(script)});`,
@@ -1901,11 +2119,13 @@ const runRunnerChild = (t, child, options) => new Promise((resolve, reject) => {
   });
   t.after(() => { proc.kill('SIGKILL'); });
   let stdout = '';
-  let stderr = '';
   let settledAt = null;
+  proc.stdout.setEncoding('utf8');
   proc.stdout.on('data', (chunk) => {
-    stdout += chunk;
-    if (settledAt === null && stdout.includes('\n')) {
+    if (stdout.length < 65_536) {
+      stdout += chunk.slice(0, 65_536 - stdout.length);
+    }
+    if (settledAt === null && chunk.includes('\n')) {
       // Monotonic, not the wall clock: a wall-clock step
       // between the settled line and the close would move
       // the measured hold without the runner holding
@@ -1913,11 +2133,11 @@ const runRunnerChild = (t, child, options) => new Promise((resolve, reject) => {
       settledAt = performance.now();
     }
   });
-  proc.stderr.on('data', (chunk) => { stderr += chunk; });
+  const stderr = collectTail(proc.stderr);
   proc.on('error', reject);
   proc.on('close', (status) => {
     resolve({
-      result: { status, stdout, stderr },
+      result: { status, stdout, stderr: stderr.text() },
       hold: settledAt === null ? null : performance.now() - settledAt,
     });
   });

@@ -12,7 +12,7 @@ const http = require('node:http');
 const zlib = require('node:zlib');
 const { httpError } = require('../src/errors');
 const { nowMs } = require('../src/clock');
-const { flush, raceTimeout, listen, request, waitFor, withFixedNow, trackSockets } = require('../test-helpers/common');
+const { flush, raceTimeout, listen, request, waitFor, withFixedNow, trackSockets, withConsoleError } = require('../test-helpers/common');
 const {
   withGzip,
   withHeldGzip,
@@ -496,11 +496,12 @@ test('coalesced callers share one error body: serialized and gzipped once', asyn
 });
 
 test('distinct errors never share a body form', async () => {
-  // Sharing is by error identity alone: a different message
+  // Sharing is by identity alone: a different message
   // answers its own body, and the same message on a distinct
-  // error object -- as a failure-cache replay surfaces, a
-  // fresh error per round -- is serialized and gzipped for
-  // itself, never answered from the first error's forms.
+  // recordless error object is serialized and gzipped for
+  // itself, never answered from the first error's forms. A
+  // failure-cache replay instead carries its standing
+  // record's identity (the integration test below).
   const messages = ['a'.repeat(5_000), 'b'.repeat(5_000), 'a'.repeat(5_000)];
   let next = 0;
   const handle = throwingHandler(() => httpError(502, messages[next++]));
@@ -516,6 +517,42 @@ test('distinct errors never share a body form', async () => {
     }
     assert.notEqual(ress[0].body, ress[2].body, 'same text, distinct error: no shared form');
     assert.equal(gzip.calls, 3, 'each distinct error compresses for itself');
+  });
+});
+
+test('integration: a failure-cache replay shares the fresh failure body forms', async () => {
+  // Both main routes answer an age restriction with a long
+  // reason: the surfaced record stands in the failure
+  // cache, and the repeat round replays it, surfacing a
+  // fresh error over the same record. Its body forms are
+  // the ones the fresh failure made -- serialized and
+  // gzipped once -- while X-Cache is each round's own
+  // judgment (MISS, then HIT).
+  const message = 'x'.repeat(5_000);
+  const { svc: service, called: fetches } = recordingService(
+    async () => ({ playabilityStatus: { status: 'AGE_VERIFICATION_REQUIRED', reason: message } })
+  );
+  const handle = makeHandler(service);
+  await withConsoleError([], async () => {
+    await withHeldGzip(0, async (gzip) => {
+      const first = await callHandler(handle, { headers: { 'accept-encoding': 'gzip' } });
+      assert.equal(first.code, 403);
+      assert.equal(first.headers['X-Cache'], 'MISS');
+      assert.equal(first.headers['Content-Encoding'], 'gzip');
+      assert.equal(JSON.parse(zlib.gunzipSync(first.body).toString()).error, message);
+      const fetchesAfterFirst = fetches.length;
+      const replay = await callHandler(handle, { headers: { 'accept-encoding': 'gzip' } });
+      assert.equal(replay.code, 403);
+      assert.equal(replay.headers['X-Cache'], 'HIT', 'the replay round is all cache');
+      assert.equal(fetches.length, fetchesAfterFirst, 'the repeat replayed, not fetched');
+      assert.equal(replay.body, first.body, 'the one gzipped form serves the replay');
+      const plain = await callHandler(handle);
+      assert.equal(plain.headers['Content-Encoding'], undefined);
+      assert.equal(JSON.parse(plain.body.toString()).error, message);
+      const plainReplay = await callHandler(handle);
+      assert.equal(plainReplay.body, plain.body, 'the one plain form serves every replay');
+      assert.equal(gzip.calls, 1, 'the error body is gzipped once across rounds');
+    });
   });
 });
 
@@ -547,25 +584,19 @@ test('a GET carrying an unread body closes the connection after the response', a
   // therefore carries Connection: close and the socket is not
   // kept alive — on the success path and on errors alike. A
   // body is declared by any Transfer-Encoding header at all,
-  // or by a Content-Length that is not absent or all zeros
-  // (an empty one included). No spelling is read as a number.
+  // or by a Content-Length that is not absent or all zeros.
+  // Only the forms the HTTP parser passes to the handler
+  // stand here: a signed, fractional, empty or otherwise
+  // malformed Content-Length is a parser failure (400)
+  // before the handler runs, and surrounding whitespace is
+  // trimmed by the parser, so those spellings never arrive.
+  // No spelling is read as a number.
   // [headers, closes the connection]
   for (const [headers, closes] of [
     [{ 'content-length': '5' }, true],
     [{ 'content-length': '005' }, true],
-    [{ 'content-length': ' 5' }, true],
-    [{ 'content-length': '5 ' }, true],
-    [{ 'content-length': '+5' }, true],
-    [{ 'content-length': '5.0' }, true],
-    [{ 'content-length': '0x5' }, true],
-    [{ 'content-length': ['5'] }, true],
-    [{ 'content-length': '9'.repeat(30) }, true],
-    [{ 'content-length': '-5' }, true],
-    [{ 'content-length': 'abc' }, true],
-    [{ 'content-length': '' }, true],
     [{ 'transfer-encoding': 'chunked' }, true],
     [{ 'transfer-encoding': 'identity' }, true],
-    [{ 'transfer-encoding': '' }, true],
     [{}, false],
     [{ 'content-length': '0' }, false],
     [{ 'content-length': '00' }, false],

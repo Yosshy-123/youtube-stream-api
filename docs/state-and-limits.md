@@ -9,7 +9,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | State | Limit | Eviction / lifetime |
 |---|---|---|
 | Fetch-result cache | 1,000 entries, 192 MiB of counted size ([Fetch-result cache budget](architecture.md#fetch-result-cache-budget)) | LRU; expiry per the table below |
-| Failure cache | 1,000 entries, 8 MiB of counted size ([Failure cache budget](architecture.md#failure-cache-budget)) | LRU; expiry per the table below |
+| Failure cache | 1,000 entries, 8 MiB of counted size ([Failure cache budget](architecture.md#failure-cache-budget), including the uncharged error-body forms retained beside the charge, within a constant multiple of the charged strings) | LRU; expiry per the table below |
 | Body cache | 1,000 entries, 64 MiB of counted size ([Body cache budget](architecture.md#body-cache-budget)) | LRU; expiry per the table below |
 | In-progress rounds | At most 128 handler executions server-wide (one coalescing entry per video among them) | Deleted on completion, or when all joining requests disconnect; a request past the execution cap is answered 503 and its connection closes |
 | Post-disconnection wait records | 1,000 entries | Evicted oldest first; deleted after the grace period below |
@@ -17,9 +17,9 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Cooldown window | 1 | Expiry and clearing per the table below |
 | Session pool | 2 slots | Selected in rotation; expiry per the table below |
 | Replacement history | 16 entries | Least recently used evicted first |
-| Fetch wait queue (priority and normal lanes) | No separate queue cap; bounded indirectly by the handler-execution cap above — each of at most 128 rounds can submit its 2 main-route jobs at once while 12 jobs run, so up to about 244 live jobs can wait (128 × 2 − 12) | FIFO within each lane; after 4 consecutive priority runs while a normal job waits, the next job is a normal job |
+| Fetch wait queue (priority and normal lanes) | No separate queue cap; bounded indirectly by the handler-execution cap above — at most 128 rounds run at once, a round never has more than 2 live player jobs (the main pair, a retry pair, or one fallback at a time after the main pair settles), and 12 jobs run, so at most 244 live jobs can wait (128 × 2 − 12) | FIFO within each lane; after 4 consecutive priority runs while a normal job waits, the next job is a normal job |
 | Upstream socket pool | 16 | Idle retention is at most 120 seconds, and one second less than a leading `timeout=` Keep-Alive advertisement (none at 1 second or below). TCP keep-alive probing starts after 30 seconds of retention, so a socket whose retention is shortened to 30 seconds or less closes before probing |
-| Proxy pending-connection queue (only when `HTTPS_PROXY` is set) | No limit on the queue length; pending CONNECT/TLS attempts and established sockets together at most 16 | FIFO |
+| Proxy pending-connection queue (only when `HTTPS_PROXY` is set) | No separate limit on the queue length; entries arise only from player and session fetches, themselves bounded by the handler, concurrency and session-pool limits above, and pending CONNECT/TLS attempts and established sockets together at most 16 | FIFO |
 | Records of received connections and in-progress responses | 512 connections | One record per socket, removed when the socket closes; excess connections are destroyed unanswered |
 | Requests on one received connection | 128 | Further pipelined requests are discarded unanswered; when the cap is reached, the connection closes after the last handled response |
 | Decoded-byte reservations during fetching (player fetches only) | 32 MiB of actual bytes in total | Released when the fetch unwinds, which can be after the caller has settled |
@@ -35,7 +35,7 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Inbound connections at once | 512; excess connections are destroyed unanswered |
 | Response settle (queue wait and flush included) | 90 seconds from arrival, then the connection is destroyed |
 | Cooldown window length | 20 seconds |
-| Background session replacement throttle | 60 seconds per slot, from the standing start-or-join stamp of a background attempt -- a joined fill landing nothing refunds the stamp, a started fill's stamp stands even where it fails (see [Throttling and completion](architecture.md#throttling-and-completion)) |
+| Background session replacement throttle | 60 seconds per slot, from the standing start-or-join stamp of a background attempt — stamped at join or start on every matching slot with no stamp still pending; a joined fill completing with no different generation standing in its slot refunds the stamp, while a landing or a started fill's failure leaves it standing (see [Throttling and completion](architecture.md#throttling-and-completion)) |
 | Session expiry | 6 hours for one slot and 4.5 hours for the other |
 | Overall deadline for one session fetch / socket inactivity | 15 seconds / 10 seconds |
 | No re-fetch after a session fetch failure, or after storing a session that inherited an expired age | 30 seconds per slot for a re-fetch that slot itself starts |
@@ -45,14 +45,14 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 | Counted size of a received request's URL and headers | The same header-size bound as the upstream row above, counted over the URL instead of a reason phrase; see [Errors](api.md#errors) for the number and the counted-size definition (reaching the bound gives 431) |
 | CONNECT response headers | Cumulative 128 KiB including interim responses |
 | CONNECT + TLS handshake | 10 seconds (or a shorter request deadline if there is one) |
-| Formats per route | No limit (bounded by the player response body limit). The cost is synchronous shaping time that grows with the stated count: a response near the byte cap can state about 195,000 minimal formats, and that one response takes on the order of a second of synchronous time in total across classification, copying, shaping and serialization (the exact time depends on the machine), delaying other requests meanwhile. A count cap would instead drop formats upstream stated |
+| Formats per route | No limit (bounded by the player response body limit). The cost is synchronous shaping time that grows with the stated count, across classification, copying, shaping and serialization, delaying other requests meanwhile. A count cap would instead drop formats upstream stated |
 | Draining of non-200 response bodies | Up to 64 KiB / 100 ms |
 
 ## How cache expiries are decided
 
 | Target | Expiry |
 |---|---|
-| Fetch-result cache | Fetch time plus the shorter of `CACHE_TTL_MS` and `expiresInSeconds`; a hit does not extend it |
+| Fetch-result cache | Fetch time plus the shorter of `CACHE_TTL_MS` and `expiresInSeconds`; a hit does not extend it. Exception: in a partial set, a source that does not carry both groups is capped at that set's body-bound moment, or kept to the usual failure-cache period from assembly where no body bound stands ([Partial set](architecture.md#partial-set)) |
 | Failure cache | From the time of failure, for the period in [Caching and state](api.md#caching-and-state) |
 | Body cache (complete set) | The earliest surviving route's fetch-result expiry, bounded as in [Body cache retention](architecture.md#body-cache-retention) |
 | Body cache (partial set) | The same bounds, including no storage on a no-record failure or beside a fresh refusal whose background replacement may delete its failure entry and the usual failure-cache period from the failure moment on a local-resource failure; with nothing failed or excluded, the usual failure-cache period from assembly, capped by fetch-result expiry |

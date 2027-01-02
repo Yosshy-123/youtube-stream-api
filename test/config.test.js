@@ -1,5 +1,5 @@
 'use strict';
-// Config env parsing and production-constant relations: a set but
+// Config env parsing: a set but
 // invalid PORT, CACHE_TTL_MS or proxy is a startup error; unset
 // or empty values take the default.
 
@@ -114,38 +114,15 @@ test('HTTPS_PROXY is read from the uppercase variable only', async () => {
   );
 });
 
-test('documented production constants are pinned exactly', async () => {
-  // The values themselves are design choices stated in the
-  // documentation; the exact pins below keep a casual edit
-  // from silently disabling a cache or a limit, or drifting
-  // from the stated values.
+test('no proxy by default, and the public client key stands exact', async () => {
+  // The documented production values are pinned once, in
+  // the documentation guard (test/repo-config.test.js),
+  // which derives each stated figure from the loaded
+  // config: changing a value without its docs fails
+  // there. What the docs do not state stands here: no
+  // proxy by default, and the public client key's exact
+  // identity, which a silent edit would break upstream.
   const c = await loadConfig();
-  // The documented defaults are pinned: the configuration docs
-  // and the README's examples state 8080 and 7200000, so a
-  // changed default must change them in the same change.
-  assert.equal(c.port, 8080, 'default port');
-  assert.equal(c.cacheTtlMs, 7_200_000, 'default CACHE_TTL_MS');
-  // The other documented values are pinned exactly too
-  // (docs/api.md, docs/state-and-limits.md), on the same
-  // reasoning: a changed value must change the docs in the
-  // same change, not drift from them silently. Values the
-  // docs do not state are not pinned here.
-  const documented = {
-    upstreamConcurrency: 12, upstreamTimeoutMs: 3_000,
-    failureCacheMs: 15_000, longFailureCacheMs: 60_000,
-    refusalCooldownMs: 20_000, sessionMaxAgeMs: 6 * 3_600_000,
-    maxHeaderSizeBytes: 16_384, cacheMaxEntries: 1_000,
-    bodyCacheMaxEntries: 1_000, failureCacheMaxEntries: 1_000,
-    sessionPoolSize: 2,
-    cacheMaxCharge: 192 * 1_024 * 1_024,
-    bodyCacheMaxCharge: 64 * 1_024 * 1_024,
-    failureCacheMaxCharge: 8 * 1_024 * 1_024,
-    maxInFlightDecodedBytes: 32 * 1_024 * 1_024,
-  };
-  for (const [name, value] of Object.entries(documented)) {
-    assert.equal(c[name], value, name);
-  }
-  assert.deepEqual(c.retryDelaysMs, [250, 750], 'retryDelaysMs');
   assert.equal(c.httpsProxy, null, 'no proxy by default');
   assert.equal(c.apiKey, 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', 'the public client key, exact');
 });

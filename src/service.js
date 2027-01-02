@@ -148,6 +148,11 @@ const { nowMs } = require('./clock');
 // new main routes; that lane is not the route priority
 // order.
 const MAIN_CLIENTS = ['visionos', 'android_vr'];
+// Main routes first, ANDROID appended: the order they are
+// judged in, not merge/surfacing priority (that is
+// ROUTE_PRIORITY_ORDER below, where ANDROID stands in
+// VISIONOS's replacement slot).
+const MAIN_AND_ANDROID_CLIENTS = [...MAIN_CLIENTS, 'android'];
 const FULL_CLIENTS = ['visionos', 'android', 'android_vr', 'ios'];
 const NON_FINAL_CLIENTS = FULL_CLIENTS;
 const ROUTE_PRIORITY_ORDER = [...FULL_CLIENTS, 'ios_producer'];
@@ -237,7 +242,7 @@ const androidCandidate = (byClientKey) =>
 // with the manifest, and a live set has no 250 to pick
 // up).
 const iosCandidate = (byClientKey) => {
-  const clientKeys = [...MAIN_CLIENTS, 'android'];
+  const clientKeys = MAIN_AND_ANDROID_CLIENTS;
   return (
     (anyAnsweredOk(byClientKey, clientKeys) &&
       !anyUsableHls(byClientKey, clientKeys)) ||
@@ -350,7 +355,7 @@ function failureBoundUntilAt(
       bound,
       r.failedAt + failureWindowMs(
         r.record,
-        gone && [...MAIN_CLIENTS, 'android'].includes(clientKey),
+        gone && MAIN_AND_ANDROID_CLIENTS.includes(clientKey),
         failureCacheMs,
         longFailureCacheMs
       )
@@ -669,7 +674,7 @@ function createStreamService({
     // entry already past the long window is not stored.
     const recordGoneWindow = () => {
       if (!goneConfirmed()) return;
-      for (const clientKey of [...MAIN_CLIENTS, 'android']) {
+      for (const clientKey of MAIN_AND_ANDROID_CLIENTS) {
         const r = byClientKey[clientKey];
         if (!rejected404(r)) continue;
         route.insertFailure(clientKey, id, r, r.failedAt + failureWindowMs(r.record, true, failureCacheMs, longFailureCacheMs));
@@ -764,12 +769,8 @@ function createStreamService({
       // outcomes are 404s, is untouched by that peek.
       const standingRecord = (clientKey) =>
         route.peekFailureRecord(clientKey, id);
-      // A standing restriction or 429 on a fallback route
-      // stops the other fallback sends (header); its own
-      // attempt is not stopped by it: while the entry stands
-      // the attempt replays it (or serves the success cache
-      // beside it) and sends nothing, and once it lapses the
-      // send is outside the window either way.
+      // Standing restriction/429: stops the other sends,
+      // not its own route's attempt (header).
       const standingBlocksSend = (standing) =>
         Boolean(standing?.restricted) ||
         standing?.upstreamStatusCode === 429;
@@ -804,17 +805,14 @@ function createStreamService({
               );
             })
           : fallbackSendAllowed(MAIN_CLIENTS, ['ios', 'ios_producer']);
-      // The IOS send, judged after ANDROID: the main routes
-      // and ANDROID outcomes, and a restriction or 429
-      // standing on ANDROID or the producer, stop it.
+      // The IOS send, judged after ANDROID.
       const iosSendAllowed = () =>
-        fallbackSendAllowed([...MAIN_CLIENTS, 'android'], [
+        fallbackSendAllowed(MAIN_AND_ANDROID_CLIENTS, [
           'android',
           'ios_producer',
         ]);
-      // The producer send, judged after IOS: gone confirmed
-      // stops it, as do the non-final outcomes and a
-      // restriction or 429 standing on ANDROID or IOS.
+      // The producer send, judged after IOS; gone
+      // confirmed stops it as well.
       const producerSendAllowed = () =>
         !goneConfirmed() &&
         fallbackSendAllowed(NON_FINAL_CLIENTS, ['android', 'ios']);
@@ -974,7 +972,7 @@ function createStreamService({
       }
       if (
         goneConfirmed() ||
-        (!anyAnsweredOk(byClientKey, [...MAIN_CLIENTS, 'android']) &&
+        (!anyAnsweredOk(byClientKey, MAIN_AND_ANDROID_CLIENTS) &&
           standingBlocksSend(standingRecord('ios')))
       ) {
         iosAttempted = true;
@@ -1027,10 +1025,16 @@ function createStreamService({
           });
         }
         const surfaced = surfacedFailure(attempted);
+        // The record rides on the error (errors.js) so
+        // app.js shares this body's forms by record
+        // identity: a replay of the standing record in a
+        // later round surfaces a fresh error -- its cached
+        // judgment is that round's -- over the same forms.
         throw surfaced.record
           ? httpError(surfaced.record.code, surfaced.record.message, {
               cached: allCached,
               errorCode: surfaced.record.errorCode,
+              failureRecord: surfaced.record,
             })
           : surfaced.error;
       }
@@ -1059,26 +1063,25 @@ function createStreamService({
       );
       // A partial set's non-whole sources are kept in the
       // fetch-result cache only to this round's failure
-      // bound: kept to the fetch TTL, a fetch-cache hit
-      // would reproduce the same partial set at every body
-      // bound, with no re-fetch of the side missing a
+      // bound: kept to the fetch TTL, a fetch-result cache
+      // hit would reproduce the same partial set at every
+      // body bound, with no re-fetch of the side missing a
       // group; dropped at assembly, every re-ask the body
       // cache does not absorb -- an evicted or unstored
       // body, a no-deadline partial beside a fresh refusal
       // or a no-record failure -- would re-fetch that side
       // upstream at once, however often it is asked. Capped
-      // at the bound, re-asks inside it hit the fetch cache
-      // (the refused or failed side still re-asks on its
-      // own terms) and only past it does the non-whole
+      // at the bound, re-asks inside it hit the fetch-result
+      // cache (the refused or failed side still re-asks on
+      // its own terms) and only past it does the non-whole
       // route fetch again. Where no bound stands (the
       // no-deadline cases above), the plain failure window
       // from now is the cap, the span a partial body with
       // nothing failed would carry. Whole sources stay, and
-      // a complete set caps nothing, so complete answers
-      // never re-fetch; a source capped in an earlier
-      // partial round keeps that earlier expiry even if a
-      // later round completes beside it, and re-fetches
-      // once when it lapses.
+      // a complete set caps nothing in this round; a source
+      // capped in an earlier partial round keeps that
+      // earlier expiry even if a later round completes
+      // beside it, and re-fetches once when it lapses.
       if (!isCompleteSet(liveByClientKey)) {
         const capUntilAt = failureBound ?? now + failureCacheMs;
         for (const [clientKey, r] of liveByClientKey) {

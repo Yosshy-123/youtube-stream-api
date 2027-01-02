@@ -43,9 +43,9 @@ const KEEP_ALIVE_TIMEOUT_MS = 75_000;
 // pipelined requests one connection can turn into retained
 // handler, coalescing and limiter state. Node's own cap
 // counts HTTP/1.1 only, so handleRequest counts every
-// request it handles toward the same cap; it is a design
-// choice, not a bound on inbound connections or on the
-// server-wide wait queue.
+// request it handles toward the same cap. The buffer span
+// and the cap are design choices; the cap is not a bound
+// on inbound connections or on the server-wide wait queue.
 const KEEP_ALIVE_TIMEOUT_BUFFER_MS = 1_000;
 const MAX_REQUESTS_PER_SOCKET = 128;
 const HEADERS_TIMEOUT_MS = 80_000;
@@ -66,6 +66,10 @@ const MAX_CONNECTIONS = 512;
 // through the response close. Design choice, stated at the
 // receiving bound's span.
 const RESPONSE_SETTLE_TIMEOUT_MS = 90_000;
+// Receiving deadlines are checked at this interval, so a
+// disconnection can lag by it; the shutdown grace bounds
+// how long in-flight responses may finish after a signal.
+// Design choices.
 const CONNECTIONS_CHECKING_INTERVAL_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 10_000;
 
@@ -113,17 +117,25 @@ const handler = createHandler(service, {
   bodyCacheMaxCharge: config.bodyCacheMaxCharge,
 });
 
-// Connected sockets mapped to their in-flight count, the
-// count of requests handled on the socket (handled, for
-// the per-socket request cap), the raw socket answer
+// Connected sockets mapped to their in-flight response
+// count (count), the count of requests passed to the
+// handler on the socket (handled, for the per-socket
+// request cap), the send closure of a raw socket answer
 // deferred behind earlier responses on the same socket
-// (rawJsonAnswer), and whether a response that closes the
-// connection is already queued on it (closeQueued), for
-// shutdown and for pipelining order.
-// Pipelined requests that are handled count individually,
-// a deferred raw answer counts from its arrival; a socket
-// is idle only at zero. The entry is removed when the
-// socket closes, discarding an answer still deferred; a
+// (deferredRawAnswer, null while none waits: an answer
+// sent at once, already sent, or discarded leaves it
+// null; rawJsonAnswer), and whether a response that
+// closes the connection is already queued on it
+// (closeQueued), for shutdown and for pipelining order.
+// handled rises only where handleRequest passes a
+// request to the handler, after the Expect judgment: a
+// 417 answer, a request discarded behind a closing
+// response, and a raw socket answer do not raise it.
+// count is separate: each in-flight response counts
+// individually, a deferred raw answer from its arrival;
+// a socket is idle only at zero. The entry is removed
+// when the socket closes, discarding an answer still
+// deferred; a
 // raw answer destroys its socket once flushed
 // (rawJsonAnswer), so that removal does not wait on a
 // client FIN that sits unread behind the pause.
@@ -135,8 +147,8 @@ const handler = createHandler(service, {
 // clears. A foreign-Expect follower Node routes to
 // checkExpectation is discarded uncounted the same way
 // (expectationFailed). The closing response's own count
-// holds shutdown
-// open until that response settles (trackInFlight), which
+// holds shutdown open until that response settles
+// (trackInFlight), which
 // is not the socket closing itself.
 const sockets = new Map();
 let shuttingDown = false;
@@ -578,8 +590,7 @@ server.listen(config.port, () => {
 // waits through the response close and discarding a
 // deferred raw answer -- and the process exits non-zero:
 // work was cut off, and a clean exit code would report a
-// shutdown that did not finish. The grace period is a
-// design choice.
+// shutdown that did not finish.
 let forcedShutdown = false;
 function forceShutdown() {
   if (forcedShutdown) process.exit(1);

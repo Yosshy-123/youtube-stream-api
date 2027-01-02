@@ -2703,6 +2703,19 @@ test('playability failures carry their machine-readable code and log one line ea
       { session: throttledBackgroundSession() }
     );
     await runScenario(hugeSvc, 502, 'upstream_error', 4, 'huge status and reason');
+    // At the cap boundary itself: a status of exactly 256
+    // stands whole with no length stated, a reason of 257
+    // is quoted to 256 with its full length after it.
+    const boundarySvc = makeService(
+      async () => ({
+        playabilityStatus: {
+          status: 'S'.repeat(256),
+          reason: 'x'.repeat(257),
+        },
+      }),
+      { session: throttledBackgroundSession() }
+    );
+    await runScenario(boundarySvc, 502, 'upstream_error', 4, 'cap-boundary status and reason');
   });
   assert.ok(
     logged.includes(
@@ -2747,6 +2760,14 @@ test('playability failures carry their machine-readable code and log one line ea
       `reason="${'x'.repeat(256)}" reasonChars=10000`
     ),
     'a stated value past the cap is quoted to the cap with its full length'
+  );
+  assert.ok(
+    logged.includes(
+      'upstream failure route=visionos ' +
+      `status="${'S'.repeat(256)}" ` +
+      `reason="${'x'.repeat(256)}" reasonChars=257`
+    ),
+    'a value at the cap stands whole; one past it states its length'
   );
 });
 

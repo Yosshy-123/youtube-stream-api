@@ -300,6 +300,86 @@ countedTest('the CLI refuses an empty tree and extra arguments, and defaults to 
   assert.match(result.stdout, /1 JavaScript files OK/);
 });
 
+countedTest('the CLI caps each diagnostic line by its head, stating the full length', (t) => {
+  // The compiler report quotes the offending source line
+  // whole; the CLI keeps only its first 256 code units,
+  // so a huge line cannot put a multi-megabyte line in
+  // the log, while the file, its line number and the
+  // SyntaxError -- each at its own line's head -- stand.
+  const dir = tempDir(t, 'check-syntax-diagnostic-');
+  const source = `const HEADMARK = "${'y'.repeat(5000)}TAILMARK"; const = ;`;
+  write(dir, 'a.js', `${source}\n`);
+  const result = runCli(dir);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /a\.js:1\n/);
+  assert.ok(result.stderr.includes('HEADMARK'), result.stderr);
+  assert.ok(!result.stderr.includes('TAILMARK'), result.stderr);
+  assert.ok(
+    result.stderr.includes(`[${source.length} chars total]`),
+    result.stderr
+  );
+  assert.match(result.stderr, /SyntaxError: Unexpected token '='/);
+  for (const line of result.stderr.split('\n')) {
+    assert.ok(line.length <= 2 + 256 + ' [0000 chars total]'.length, line);
+  }
+  // The position block's caret sits at the error column,
+  // past the cap on this line, so it falls off with the
+  // tail: no caret reaches the log, while the file, its
+  // line number and the SyntaxError above stand.
+  assert.ok(!result.stderr.includes('^'), result.stderr);
+  // A huge line of control characters: each is escaped
+  // before the cap, so the cap and the stated total count
+  // the sanitized text -- six code units per control --
+  // and no raw control reaches the log.
+  const controlSource =
+    `const HEADMARK = "${'\u0001'.repeat(100)}TAILMARK"; const = ;`;
+  const controlSanitized =
+    `const HEADMARK = "${'\\u0001'.repeat(100)}TAILMARK"; const = ;`;
+  write(dir, 'a.js', `${controlSource}\n`);
+  const control = runCli(dir);
+  assert.equal(control.status, 1, control.stdout);
+  assert.ok(!control.stderr.includes('\u0001'), control.stderr);
+  assert.ok(!control.stderr.includes('TAILMARK'), control.stderr);
+  assert.ok(
+    control.stderr.includes(`[${controlSanitized.length} chars total]`),
+    control.stderr
+  );
+  for (const line of control.stderr.split('\n')) {
+    assert.ok(line.length <= 2 + 256 + ' [0000 chars total]'.length, line);
+  }
+  // At the boundary: a source line of exactly 256 code
+  // units stands whole with no length stated, and one of
+  // 257 keeps its head alone. The identifier pads the
+  // line to the stated length; the error is the same.
+  const lineOf = (length) => {
+    const line = `const ${'a'.repeat(length - 'const  = ;'.length)} = ;`;
+    assert.equal(line.length, length);
+    return line;
+  };
+  write(dir, 'a.js', `${lineOf(256)}\n`);
+  const atCap = runCli(dir);
+  assert.equal(atCap.status, 1, atCap.stdout);
+  assert.ok(atCap.stderr.includes(`  ${lineOf(256)}\n`), atCap.stderr);
+  assert.ok(!atCap.stderr.includes('chars total'), atCap.stderr);
+  write(dir, 'a.js', `${lineOf(257)}\n`);
+  const pastCap = runCli(dir);
+  assert.equal(pastCap.status, 1, pastCap.stdout);
+  assert.ok(
+    pastCap.stderr.includes(`  ${lineOf(257).slice(0, 256)} [257 chars total]\n`),
+    pastCap.stderr
+  );
+  assert.ok(!pastCap.stderr.includes(lineOf(257)), pastCap.stderr);
+  // A surrogate pair the cut would split drops its
+  // orphaned half instead of quoting a lone surrogate.
+  write(dir, 'a.js', `${'x'.repeat(255)}\u{1F600}\n`);
+  const splitPair = runCli(dir);
+  assert.equal(splitPair.status, 1, splitPair.stdout);
+  assert.ok(
+    splitPair.stderr.includes(`  ${'x'.repeat(255)} [257 chars total]\n`),
+    splitPair.stderr
+  );
+});
+
 countedTest('the file-type inventory admits only the stated types and placements', (t) => {
   const dir = tempDir(t, 'check-syntax-inventory-');
   for (const rel of [

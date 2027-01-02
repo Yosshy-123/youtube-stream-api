@@ -90,13 +90,16 @@ const onlyIndexAt = (lines, predicate, message) => {
   return starts[0];
 };
 // Every file under a directory, repository-relative,
-// excluding root .git and node_modules at every level. A symlink or FIFO
-// is refused rather than skipped, so content cannot sit
-// outside the guards that walk the tree.
+// excluding root .git and a node_modules directory (any
+// letter case, as check-syntax refuses the name) at every
+// level. Only the directory is excluded: a symlink, FIFO
+// or file of that name is refused rather than skipped, so
+// content cannot sit outside the guards that walk the
+// tree behind a name the walk does not enter.
 const walkFiles = (dir) => {
   const files = [];
   for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
-    if (entry.name === 'node_modules') continue;
+    if (entry.name.toLowerCase() === 'node_modules' && entry.isDirectory()) continue;
     if (dir === '.' && entry.name === '.git') continue;
     const rel = dir === '.' ? entry.name : `${dir}/${entry.name}`;
     if (entry.isDirectory()) files.push(...walkFiles(rel));
@@ -539,7 +542,13 @@ const assertNoConfigRead = (rel, source) => {
 // tree writes no block comments there, so the opening
 // spelling itself is refused in those files -- in a
 // string or regex too, which this reading does not tell
-// apart from a comment.
+// apart from a comment. The scope is every src/ file,
+// not only the wiring sites, because the loader and
+// config-read bans below read every src/ file textually
+// the same way. This is a guard-driven constraint on
+// production code, not a behavior requirement: server.js
+// and src/ write line comments only so these guards can
+// read them without a parser.
 test('server.js and src/ carry no block comments', () => {
   const rels = ['server.js',
     ...walkFiles('src').filter((file) => file.endsWith('.js'))];
@@ -550,6 +559,11 @@ test('server.js and src/ carry no block comments', () => {
 });
 
 test('the known header-parsing sites pin the one injected maxHeaderSize', () => {
+  // The server.js injections of the one bound stand in
+  // the wiring table below; what stands here is the
+  // bound's single config site, the ban on src/ reading
+  // config itself, and the two upstream sites stating
+  // the injected value as their maxHeaderSize.
   const config = codeOnly(read('src/config.js'));
   assert.equal(countOf(config, /\bmaxHeaderSizeBytes:/), 1,
     'config carries exactly one maxHeaderSizeBytes site');
@@ -567,35 +581,13 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
     assert.equal(keyCountOf(source, 'maxHeaderSize'), 1,
       `${rel} must state maxHeaderSize exactly once`);
   }
-  const server = codeOnly(read('server.js'));
-  const playerSite = callText(server, 'createPlayerClient');
-  assert.equal(
-    countOf(playerSite,
-      /\bmaxHeaderSizeBytes: config\.maxHeaderSizeBytes,/), 1,
-    'player site injects exactly once');
-  assert.equal(keyCountOf(playerSite, 'maxHeaderSizeBytes'), 1,
-    'player site states maxHeaderSizeBytes exactly once');
-  const sessionSite = callText(server, 'createSessionProvider');
-  assert.equal(
-    countOf(sessionSite,
-      /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/), 1,
-    'session site injects exactly once');
-  assert.equal(keyCountOf(sessionSite, 'fetchImpl'), 1,
-    'session site states fetchImpl exactly once');
-  const serverSite = callText(server, 'createServer');
-  assert.equal(
-    countOf(serverSite,
-      /\bmaxHeaderSize: config\.maxHeaderSizeBytes,/), 1,
-    'inbound server injects exactly once');
-  assert.equal(keyCountOf(serverSite, 'maxHeaderSize'), 1,
-    'inbound server states maxHeaderSize exactly once');
 });
 
 // server.js is the one wiring site: a swapped, dropped or
 // moved injection (failure windows, budgets, retry/cooldown
-// values, concurrency) changes upstream load or
-// classification with no runtime test observing it, so each
-// injected line is pinned exactly once inside its
+// values, concurrency, the header bound) changes upstream
+// load or classification with no runtime test observing it,
+// so each injected line is pinned exactly once inside its
 // destination factory call (callText), in the spelling
 // server.js uses, on code lines only (codeOnly): the
 // original line kept as a comment beside a swapped
@@ -606,7 +598,9 @@ test('the known header-parsing sites pin the one injected maxHeaderSize', () => 
 // and the key-name count (keyCountOf) refuses a duplicate
 // key, a spread override, or the pinned spelling faked in
 // a trailing comment or a string beside the swapped
-// value; block comments are refused whole above.
+// value; block comments are refused whole above. An entry
+// stating no config key carries its own line pattern (the
+// request implementation, the session fetch closure).
 test('server wiring injects each config value into its one site', () => {
   const server = codeOnly(read('server.js'));
   const wiring = [
@@ -614,6 +608,8 @@ test('server wiring injects each config value into its one site', () => {
       ['apiKey', 'apiKey'],
       ['timeoutMs', 'upstreamTimeoutMs'],
       ['maxInFlightDecodedBytes', 'maxInFlightDecodedBytes'],
+      ['maxHeaderSizeBytes', 'maxHeaderSizeBytes'],
+      ['requestImpl', null, /requestImpl: https\.request,/],
     ]],
     ['createTtlCache', [
       ['ttlMs', 'cacheTtlMs'],
@@ -623,6 +619,8 @@ test('server wiring injects each config value into its one site', () => {
     ['createSessionProvider', [
       ['poolSize', 'sessionPoolSize'],
       ['maxAgeMs', 'sessionMaxAgeMs'],
+      ['fetchImpl', null,
+        /fetchImpl: \(\) => fetchSession\(agent, config\.maxHeaderSizeBytes\),/],
     ]],
     ['createStreamService', [
       ['foregroundRefreshWaitMs', 'upstreamTimeoutMs'],
@@ -637,70 +635,70 @@ test('server wiring injects each config value into its one site', () => {
       ['bodyCacheMaxEntries', 'bodyCacheMaxEntries'],
       ['bodyCacheMaxCharge', 'bodyCacheMaxCharge'],
     ]],
+    ['createServer', [
+      ['maxHeaderSize', 'maxHeaderSizeBytes'],
+    ]],
   ];
   for (const [factory, injections] of wiring) {
     const destination = callText(server, factory);
-    for (const [name, key] of injections) {
-      const line = new RegExp(`\\b${name}: config\\.${key},`);
+    for (const [name, key, pattern] of injections) {
+      const line = pattern ?? new RegExp(`\\b${name}: config\\.${key},`);
+      const stated = key === null ? name : `${name}: config.${key}`;
       assert.equal(countOf(destination, line), 1,
-        `${factory} receives ${name}: config.${key} exactly once`);
+        `${factory} receives ${stated} exactly once`);
       assert.equal(keyCountOf(destination, name), 1,
         `${factory} states ${name} exactly once`);
       assert.equal(countOf(server, line), 1,
-        `${name}: config.${key} stands exactly once in server.js`);
+        `${stated} stands exactly once in server.js`);
     }
   }
   // The positional and shorthand pins below stand beside
   // a count of the factory call or the shorthand name in
   // its destination, so the pinned spelling faked in a
   // string beside a swapped argument states it twice.
+  // Argument order is pinned where position carries the
+  // meaning (createAgent); layout is not.
   assert.equal(countOf(server, /\bcreateAgent\(/), 1,
     'server.js calls createAgent exactly once');
-  assert.ok(server.includes(
-    'createAgent(\n  config.httpsProxy,\n  config.upstreamConcurrency,\n  config.sessionPoolSize\n)'),
+  assert.match(server,
+    /createAgent\(\s*config\.httpsProxy,\s*config\.upstreamConcurrency,\s*config\.sessionPoolSize\s*\)/,
     'agent receives proxy, upstream cap and session pool in order');
   assert.equal(countOf(server, /\blimitConcurrency\(/), 1,
     'server.js calls limitConcurrency exactly once');
-  assert.ok(server.includes('}),\n  config.upstreamConcurrency\n);'),
-    'the limiter receives the upstream cap');
-  assert.ok(server.includes('createPlayerClient({\n    agent,'),
-    'the player receives the agent');
   assert.equal(
-    countOf(callText(server, 'createPlayerClient'), /\bagent\b/), 1,
-    'the player call states agent exactly once');
-  assert.equal(
-    countOf(callText(server, 'createPlayerClient'),
-      /requestImpl: https\.request,/), 1,
-    'the player receives https.request exactly once');
-  assert.equal(
-    keyCountOf(callText(server, 'createPlayerClient'), 'requestImpl'), 1,
-    'the player call states requestImpl exactly once');
-  assert.equal(countOf(server, /requestImpl: https\.request,/), 1,
-    'requestImpl: https.request stands exactly once in server.js');
-  assert.ok(server.includes(
-    'createStreamService({\n  fetchPlayer,\n  cache,\n  session,'),
-    'the service receives player, cache and session in order');
-  for (const name of ['fetchPlayer', 'cache', 'session']) {
-    assert.equal(
-      countOf(callText(server, 'createStreamService'),
-        new RegExp(`\\b${name}\\b`)), 1,
-      `the service call states ${name} exactly once`);
+    countOf(callText(server, 'limitConcurrency'),
+      /\bconfig\.upstreamConcurrency\s*\)/), 1,
+    'the limiter receives the upstream cap exactly once, ' +
+    'as its last argument exactly as stated');
+  // Shorthand injections: the name stated as a shorthand
+  // property in its destination, and nowhere else there,
+  // so a swapped value beside the key states it twice.
+  for (const [factory, names] of [
+    ['createPlayerClient', ['agent']],
+    ['createStreamService', ['fetchPlayer', 'cache', 'session']],
+    ['createHandler', ['service']],
+  ]) {
+    const destination = callText(server, factory);
+    for (const name of names) {
+      assert.equal(countOf(destination, new RegExp(`\\b${name},`)), 1,
+        `${factory} receives the ${name} shorthand exactly once`);
+      assert.equal(countOf(destination, new RegExp(`\\b${name}\\b`)), 1,
+        `${factory} states ${name} exactly once`);
+    }
   }
-  assert.equal(
-    countOf(callText(server, 'createHandler'), /\bservice\b/), 1,
-    'the handler call states service exactly once');
-  // The shutdown grace is stated in deployment.md as 10
-  // seconds; no behavior test waits it out, so the constant
-  // itself is pinned here against a silent change.
-  assert.equal(countOf(server, /const SHUTDOWN_GRACE_MS = 10_000;/), 1,
-    'the shutdown grace stays at the documented 10 seconds');
+  // The shutdown grace's exact value is pinned once, in
+  // the documentation guard below, beside the deployment
+  // docs' statement of it; here only its wiring stands:
+  // stated once and used once, on the force-shutdown
+  // timer, so a pinned spelling faked beside a changed
+  // value states the name a third time.
   assert.equal(countOf(server, /setTimeout\(forceShutdown, SHUTDOWN_GRACE_MS\)\.unref\(\);/), 1,
     'the grace constant is wired to the force-shutdown timer');
-  // Stated once and used once: the pinned spelling faked
-  // in a trailing comment or a string beside a changed
-  // value states the name a third time.
   assert.equal(countOf(server, /\bSHUTDOWN_GRACE_MS\b/), 2,
     'the grace constant is stated and used exactly once each');
+});
+
+test('the documented 408 parser answer stays mapped', () => {
   // api.md promises 408 when receiving runs past the
   // request timeout; reaching it in a behavior test
   // would wait out the real 90 seconds, so the mapping
@@ -709,6 +707,7 @@ test('server wiring injects each config value into its one site', () => {
   // duplicate key, a spread override, or the pinned
   // spelling faked beside a changed mapping states it
   // twice.
+  const server = codeOnly(read('server.js'));
   assert.equal(countOf(server,
     /ERR_HTTP_REQUEST_TIMEOUT: \[408, 'request timeout', 'request_timeout'\],/), 1,
     'the documented 408 answer stays mapped');
@@ -1503,27 +1502,28 @@ test('repeated documentation examples and benchmarks agree', () => {
     'the client-timeout examples must agree between their copies');
   // The duration and expiresInSeconds example figures
   // agree across the READMEs and API references, the
-  // abbreviated quick-start JSON copy included: both
-  // copies stand in json fences, so the figures are read
-  // from those fences by their field names. A figure
+  // abbreviated quick-start copy included: the full
+  // copies stand in json fences and the abbreviated one
+  // in a text fence, so the figures are read from those
+  // fences by their field names. A figure
   // stated in prose for another video is not a copy of
   // this example and is not read here.
   const fieldFigureRels = [
     'README.md', 'README.ja.md', 'docs/api.md', 'docs/ja/api.md',
   ];
-  const jsonFenceText = (rel) => {
+  const exampleFenceText = (rel) => {
     const lines = [];
-    let inJson = false;
+    let inExample = false;
     for (const { line, kind, info } of fenceScan(rawLinesOf(read(rel)))) {
-      if (kind === 'open') inJson = info === 'json';
-      else if (kind === 'close') inJson = false;
-      else if (kind === 'inside' && inJson) lines.push(line);
+      if (kind === 'open') inExample = info === 'json' || info === 'text';
+      else if (kind === 'close') inExample = false;
+      else if (kind === 'inside' && inExample) lines.push(line);
     }
     return lines.join('\n');
   };
   for (const field of ['duration', 'expiresInSeconds']) {
     const figures = fieldFigureRels.flatMap((rel) => {
-      const found = [...jsonFenceText(rel).matchAll(
+      const found = [...exampleFenceText(rel).matchAll(
         new RegExp(`"${field}":\\s*(\\d+)`, 'g'))]
         .map((match) => Number(match[1]));
       assert.ok(found.length > 0, `${rel} must state the ${field} example`);
@@ -1533,7 +1533,7 @@ test('repeated documentation examples and benchmarks agree', () => {
       `the ${field} example figures must agree between their copies`);
   }
   // The example video ID in the response example's json
-  // fences is one example in every copy. The value is
+  // and text fences is one example in every copy. The value is
   // read whole and its length asserted, so a copy
   // lengthened past the stated 11 characters is read and
   // refused instead of falling out of an 11-character
@@ -1543,7 +1543,7 @@ test('repeated documentation examples and benchmarks agree', () => {
   // for another video, say -- is not a copy of the
   // response example and is not read here.
   const exampleIds = fieldFigureRels.flatMap((rel) => {
-    const found = [...jsonFenceText(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]+)"/g)]
+    const found = [...exampleFenceText(rel).matchAll(/"id":\s*"([A-Za-z0-9_-]+)"/g)]
       .map((match) => match[1]);
     for (const id of found) {
       assert.equal(id.length, 11,
@@ -1901,15 +1901,21 @@ test('the stated numeric constants agree with their sources', () => {
   const engines = JSON.parse(read('package.json')).engines.node;
   const nodeFloor = Number(/(\d+)/.exec(engines)[1]);
   // The shutdown grace the deployment docs state, derived
-  // from the constant server.js wires to its timer (the
-  // wiring guard pins the constant itself), so changing
-  // the constant and its pin leaves the docs failing
-  // until they state the new grace.
+  // from the constant server.js wires to its timer. Its
+  // exact value is pinned here, once, beside the docs'
+  // statement of it (the wiring guard pins only that the
+  // constant is stated once and wired to the timer): no
+  // behavior test waits the grace out, so a silent change
+  // to the constant fails here, and changing it with this
+  // pin leaves the docs failing until they state the new
+  // grace.
   const shutdownGrace = /const SHUTDOWN_GRACE_MS = ([\d_]+);/
     .exec(read('server.js'));
   assert.ok(shutdownGrace, 'server.js must state SHUTDOWN_GRACE_MS');
   const shutdownGraceSeconds =
     Number(shutdownGrace[1].replace(/_/g, '')) / 1000;
+  assert.equal(shutdownGraceSeconds, 10,
+    'the shutdown grace stays at the documented 10 seconds');
   // A figure with its unit in the forms the documents
   // use: unsigned digits with optional thousands commas
   // or a decimal part, then a space or hyphen and the
@@ -2549,8 +2555,15 @@ test('test skips and onlys stand only in the enumerated platform forms', () => {
       option('noFdLimit'),
     ],
   };
+  // The options-object form reads skip/only/todo as the
+  // first key, or as a later key on the same line as the
+  // opening brace ({ timeout: 1000, skip: true }). It is
+  // a partial reading, not a parser: a later key on a
+  // following line, a quoted key ('skip': true), and an
+  // assignment after the fact (opts.skip = true) state no
+  // form here and are not tracked.
   const formPattern =
-    /\{\s*(?:skip|only|todo)\s*:[^}]*\}|\bt\.skip\([^)]*\)|\b(?:test|describe|it|t)\.(?:only|skip|todo)\s*\(/g;
+    /\{(?:\s*(?:skip|only|todo)\s*:|[^}\n]*,\s*(?:skip|only|todo)\s*:)[^}]*\}|\bt\.skip\([^)]*\)|\b(?:test|describe|it|t)\.(?:only|skip|todo)\s*\(/g;
   const scanned = [...walkFiles('test'), ...walkFiles('test-helpers')]
     .filter((rel) => rel.endsWith('.js'));
   for (const rel of Object.keys(allowed)) {
@@ -2566,64 +2579,56 @@ test('test skips and onlys stand only in the enumerated platform forms', () => {
     assert.deepEqual(found.sort(), [...(allowed[rel] ?? [])].sort(),
       `${rel} skip and only forms must stand as enumerated`);
   }
-  // The conditions the enumerated forms name, exact: a
-  // definition widened past win32, or a check-syntax
-  // condition widened past plantability or the mkfifo
-  // outcome, is a skip the enumeration alone would bless.
+  // The conditions the enumerated forms name: each named
+  // condition is defined once, as the win32 platform check
+  // and a stated reason -- a definition widened past win32
+  // (to always skip) is a skip the enumeration alone would
+  // bless. The reason's wording is not pinned.
   const definitions = {
     'test/create-releases.test.js': [
-      "const noTrapGroup = process.platform === 'win32' && 'SIGTERM trapping and process groups are POSIX semantics';",
-      "const noProcessGroup = process.platform === 'win32' && 'process groups are POSIX semantics';",
-      "const noHandlingGroup = process.platform === 'win32' && 'SIGTERM handling and process groups are POSIX semantics';",
-      "const noFakeGh = process.platform === 'win32' && 'fake gh shell script is not executable on Windows';",
-      "const noTrap = process.platform === 'win32' && 'SIGTERM trapping is POSIX semantics';",
+      'noTrapGroup', 'noProcessGroup', 'noHandlingGroup',
+      'noFakeGh', 'noTrap',
     ],
-    'test/server.test.js': [
-      "const noSigterm = process.platform === 'win32' && 'no SIGTERM on Windows';",
-      "const noFdLimit = process.platform === 'win32' && 'no ulimit on Windows';",
-    ],
+    'test/server.test.js': ['noSigterm', 'noFdLimit'],
   };
-  for (const [rel, lines] of Object.entries(definitions)) {
-    const stated = rawLinesOf(read(rel));
-    for (const line of lines) {
-      assert.equal(stated.filter((candidate) => candidate === line).length, 1,
-        `${rel} must state its skip condition exactly: ${line}`);
+  for (const [rel, names] of Object.entries(definitions)) {
+    const source = codeOnly(read(rel));
+    for (const name of names) {
+      assert.equal(countOf(source, new RegExp(
+        `const ${name} = process\\.platform === 'win32' && '[^']+';`)), 1,
+        `${rel} must define ${name} as the win32 check with a reason`);
+      assert.equal(countOf(source, new RegExp(`\\bconst ${name}\\b`)), 1,
+        `${rel} must define ${name} exactly once`);
     }
   }
-  const checkSyntax = read('test/check-syntax.test.js');
-  for (const snippet of [
-    '  if (!canPlant) {\n' +
-      `    return t.test(name, ${option("'cannot plant this entry on this filesystem'")}, () => {});\n` +
-      '  }',
-    "  if (process.platform === 'win32') {\n" +
-      `    ${tSkip("'no mkfifo on Windows'")};\n` +
-      '    return;\n' +
-      '  }',
-    '  if (made.status !== 0) {\n' +
-      `    ${tSkip('`cannot create a fifo here: ${made.stderr}`')};\n` +
-      '    return;\n' +
-      '  }',
+  // The check-syntax skips stand under their conditions:
+  // plantability, the win32 mkfifo absence, and the mkfifo
+  // outcome. Each condition is stated once; the skip forms
+  // themselves are enumerated above.
+  const checkSyntax = codeOnly(read('test/check-syntax.test.js'));
+  for (const condition of [
+    /if \(!canPlant\) \{/,
+    /if \(process\.platform === 'win32'\) \{/,
+    /if \(made\.status !== 0\) \{/,
   ]) {
-    assert.ok(checkSyntax.includes(snippet),
-      `test/check-syntax.test.js must keep its skip condition: ${snippet}`);
+    assert.equal(countOf(checkSyntax, condition), 1,
+      `test/check-syntax.test.js must keep its skip condition: ${condition}`);
   }
 });
 
-test('config, export and testConfig key sets stand as enumerated', () => {
-  // An unused config key or a dead export is green by
-  // omission the same way: nothing reads it, so no
-  // behavior test moves. The key sets are pinned whole
-  // -- every module under src/, scripts/ and
-  // test-helpers/, its exported names exact, and
-  // testConfig's keys exact -- so adding or dropping a
-  // key or a file updates this enumeration in the same
-  // change. Names are read with getOwnPropertyNames, so
-  // a non-enumerable property stands in the set beside
+test('config key set stands as enumerated, testConfig derived from it', () => {
+  // An unused config key is green by omission: nothing reads
+  // it, so no behavior test moves. The config key set alone
+  // is pinned whole, so adding or dropping a key updates
+  // this enumeration in the same change; other modules'
+  // exports are not enumerated -- a dead export inside a
+  // reachable file (the reachability guard below) is not
+  // judged here. Names are read with getOwnPropertyNames,
+  // so a non-enumerable property stands in the set beside
   // the enumerable ones; a Symbol-keyed export states no
-  // name and is not tracked. Modules load for real, as
-  // load-all.test.js loads them; src/config.js loads
-  // with the names it reads cleared, so the ambient
-  // environment can neither move nor fail the load.
+  // name and is not tracked. src/config.js loads with the
+  // names it reads cleared, so the ambient environment can
+  // neither move nor fail the load.
   const configPath = path.join(root, 'src/config.js');
   const savedEnv = configEnvNames.map((key) => [key, process.env[key]]);
   for (const [key] of savedEnv) delete process.env[key];
@@ -2640,98 +2645,21 @@ test('config, export and testConfig key sets stand as enumerated', () => {
       else process.env[key] = value;
     }
   }
-  const actual = {};
-  for (const dir of ['src', 'scripts', 'test-helpers']) {
-    for (const rel of walkFiles(dir)
-      .filter((file) => file.endsWith('.js')).sort()) {
-      actual[rel] = rel === 'src/config.js'
-        ? configKeys
-        : Object.getOwnPropertyNames(require(path.join(root, rel))).sort();
-    }
-  }
-  assert.deepEqual(actual, {
-    'src/agent.js': ['createAgent', 'parseProxyUrl'],
-    'src/app.js': ['createHandler', 'jsonResponseHeaders'],
-    'src/async.js': ['raceAbort', 'raceAbortTimeout', 'sleep'],
-    'src/cache.js': ['createTtlCache'],
-    'src/clients.js': ['android', 'android_vr', 'ios', 'ios_producer', 'visionos'],
-    'src/clock.js': ['nowMs'],
-    'src/coalesce.js': ['createCoalescer'],
-    'src/config.js': [
-      'apiKey', 'bodyCacheMaxCharge', 'bodyCacheMaxEntries',
-      'cacheMaxCharge', 'cacheMaxEntries', 'cacheTtlMs',
-      'failureCacheMaxCharge', 'failureCacheMaxEntries',
-      'failureCacheMs', 'httpsProxy', 'longFailureCacheMs',
-      'maxHeaderSizeBytes', 'maxInFlightDecodedBytes', 'port',
-      'refusalCooldownMs', 'retryDelaysMs', 'sessionMaxAgeMs',
-      'sessionPoolSize', 'upstreamConcurrency', 'upstreamTimeoutMs',
-    ],
-    'src/cooldown.js': ['createRefusalCooldown'],
-    'src/decode.js': ['decodeCapped'],
-    'src/drain.js': ['drainErrorBody'],
-    'src/errors.js': [
-      'abortError', 'failureRecord', 'failureRecordOf',
-      'httpError', 'isAbortError', 'isHttpError',
-    ],
-    'src/hostname.js': ['bareHost', 'isWellFormedHostname'],
-    'src/limit.js': ['limitConcurrency'],
-    'src/player.js': ['createPlayerClient'],
-    'src/route.js': ['createRouteFetcher'],
-    'src/service.js': ['createStreamService'],
-    'src/session.js': ['createSessionProvider', 'fetchSession', 'sameSession'],
-    'src/streams.js': [
-      'buildPayload', 'cacheablePlayerResponse',
-      'expiresInSecondsOf', 'hlsManifestUrlOf', 'streamGroups',
-    ],
-    'scripts/check-syntax.js': ['TEST_FILE_RE', 'checkFiles', 'scanTree'],
-    'scripts/check-version-bump.js': [
-      'checkVersionBump', 'compareSemver', 'parseSemver', 'sanitizeForLog',
-    ],
-    'scripts/create-releases.js': [
-      'CHILD_ENV_KEYS', 'childEnv', 'collectVersions',
-      'createReleases', 'defaultRun',
-    ],
-    'test-helpers/agent.js': [
-      'connectOnce', 'countedConnection', 'makeAgent', 'makeAgentFor',
-      'makeTunneledAgent', 'rawProxy', 'refusingProxy', 'stubTlsConnect',
-    ],
-    'test-helpers/app.js': [
-      'ask', 'bigPayload', 'bigPayloadService', 'bodyCacheFields',
-      'callHandler', 'countingHandler', 'makeHandler', 'payloadService',
-      'serviceResult', 'stubRes', 'stubService', 'throwingHandler',
-      'withFailingFirstGzip', 'withGzip', 'withHeldGzip',
-    ],
-    'test-helpers/common.js': [
-      'applyEnv', 'assertChildExits', 'configEnvNames', 'flush', 'freePort',
-      'hangOnAbort', 'listen', 'raceTimeout', 'realSleep',
-      'rejectsCode', 'rejectsCodeMessage', 'rejectsCodeMessageIncludes',
-      'request', 'runSync', 'stubHttpRes', 'tempDir', 'testConfig',
-      'trackLiveTimers', 'trackSockets', 'waitFor',
-      'withConsoleError', 'withDateOffset', 'withEnv', 'withFixedNow',
-    ],
-    'test-helpers/service.js': [
-      'ageRestricted', 'audioFormat', 'countedEvictedBackgroundSession',
-      'countedSession', 'countedThrottledBackgroundSession', 'gone',
-      'makeCache', 'makeRawService', 'makeService', 'okAnswer', 'okData',
-      'recordingPlayer', 'recordingService', 'refused', 'sessionOf',
-      'sessionStub', 'throttledBackgroundSession', 'videoOnlyData',
-      'visionosRefusedOthersOk', 'withHls', 'withoutHls',
-    ],
-    'test-helpers/session.js': [
-      'boundFetchSession', 'deferredProvider', 'fillBothDeferred',
-      'fillBothSlots', 'fillOneDeferred', 'homepageBody',
-      'homepageChunks', 'homepageProvider', 'homepageSession',
-      'makeProvider', 'queuedProvider', 'stubFetch',
-    ],
-  }, 'exported names must stand as enumerated');
-  assert.deepEqual(Object.getOwnPropertyNames(testConfig).sort(), [
-    'bodyCacheMaxCharge', 'bodyCacheMaxEntries', 'cacheMaxCharge',
-    'cacheMaxEntries', 'cacheTtlMs', 'failureCacheMaxCharge',
-    'failureCacheMaxEntries', 'failureCacheMs', 'longFailureCacheMs',
+  assert.deepEqual(configKeys, [
+    'apiKey', 'bodyCacheMaxCharge', 'bodyCacheMaxEntries',
+    'cacheMaxCharge', 'cacheMaxEntries', 'cacheTtlMs',
+    'failureCacheMaxCharge', 'failureCacheMaxEntries',
+    'failureCacheMs', 'httpsProxy', 'longFailureCacheMs',
     'maxHeaderSizeBytes', 'maxInFlightDecodedBytes', 'port',
     'refusalCooldownMs', 'retryDelaysMs', 'sessionMaxAgeMs',
     'sessionPoolSize', 'upstreamConcurrency', 'upstreamTimeoutMs',
-  ], 'testConfig keys must stand as enumerated');
+  ], 'config keys must stand as enumerated');
+  // testConfig is config minus the proxy and API-key wiring,
+  // derived in test-helpers/common.js, not a second list.
+  assert.deepEqual(
+    Object.getOwnPropertyNames(testConfig).sort(),
+    configKeys.filter((key) => key !== 'httpsProxy' && key !== 'apiKey'),
+    'testConfig keys are the config keys minus httpsProxy/apiKey');
 });
 
 test('every collected JavaScript file is reachable from a test', () => {

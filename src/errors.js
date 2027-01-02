@@ -45,8 +45,13 @@
 // httpError is a real Error carrying the outward code and
 // message, plus the details its creator states at creation:
 // player.js's upstreamStatusCode / localResourceFailure /
-// sessionResolutionTimeout above, and the errorCode
-// app.js/service.js state for the outward body. cached
+// sessionResolutionTimeout above, the errorCode
+// app.js/service.js state for the outward body, and
+// service.js's failureRecord: the record the surfaced
+// error was built from, carried so app.js can share the
+// error body's forms by record identity across rounds
+// (a failure-cache replay surfaces a fresh error built
+// from the standing record). cached
 // (all answers from cache, read by app.js for X-Cache) is
 // stated at creation
 // in service.js, and assigned onto internal errors there
