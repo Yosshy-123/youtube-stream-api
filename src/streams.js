@@ -98,7 +98,7 @@ const trackOf = (f) => recordOf(f.audioTrack);
 // shapeVideo/shapeAudio and in buildPayload are the ones
 // VIDEO_FIELDS/AUDIO_FIELDS/TRACK_FIELDS and
 // cacheablePlayerResponse below retain: a field read on a
-// fresh answer but not retained there would silently read
+// new answer but not retained there would silently read
 // as missing on a cached answer, so the two lists change
 // together.
 function videoEntry({ f, mime, itag, height, fps, bitrate }) {
@@ -434,9 +434,6 @@ function buildPayload(id, adaptiveSources) {
       adaptiveSources
         .map((d) => numText(d.videoDetails?.lengthSeconds))
         .find((v) => v !== null) ?? null,
-    // Shortest-lived source bounds the merged set. Every source
-    // here stated a usable lifetime (service.js filtered).
-    expiresInSeconds: Math.min(...adaptiveSources.map(expiresInSecondsOf)),
     // Upstream states videoDetails.isLive: true only while
     // the broadcast is live; a regular video and an ended
     // broadcast state no isLive at all. Any source stating

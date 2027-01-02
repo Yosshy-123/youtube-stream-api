@@ -97,7 +97,7 @@ drop those options. The response is a single JSON object (shown here abbreviated
 [Response example](#response-example) for the full shape):
 
 ```text
-{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 
 Stop the server with Ctrl+C. If startup fails because the port is in use or
@@ -208,7 +208,6 @@ audio entry; its first audio entry is audio with no track information.
   "id": "aqz-KE-bpKQ",
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
-  "expiresInSeconds": 21600,
   "isLive": false,
   "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
@@ -286,10 +285,7 @@ To contribute, start with [CONTRIBUTING.md](CONTRIBUTING.md).
   track display names come from that locale. Results can be partial, and
   when no route can answer, the error status depends on how the routes
   failed ([API reference](docs/api.md#errors)).
-- Returned URLs expire. `expiresInSeconds` is the smallest validity period
-  reported by the routes still valid at assembly time, each at its own fetch
-  time, so it does not tell you how much of it remains; fetch again shortly
-  before use
+- Returned URLs expire; fetch again shortly before use
   ([URL expiry and where to use URLs](docs/api.md#url-expiry-and-where-to-use-urls)).
 - This is not an official YouTube API. Use it in accordance with
   YouTube's terms of service and any terms set by the relevant rights

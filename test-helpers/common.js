@@ -36,6 +36,15 @@ const realSleep = (ms) => new Promise((r) => realSetTimeout(r, ms));
 // cannot stall the flush it waits on.
 const flush = () => new Promise((r) => realSetImmediate(r));
 
+// The code lines of a source, full-line comments removed:
+// a mention in one is not a read or wiring. Other comment
+// and spelling forms are not tracked; the guards using
+// this state that limit where they stand.
+const codeOnly = (source) =>
+  source.split('\n')
+    .filter((line) => !line.trimStart().startsWith('//'))
+    .join('\n');
+
 // Apply [key, value] entries to process.env, deleting a
 // key whose value is undefined.
 const applyEnv = (entries) => {
@@ -58,11 +67,8 @@ const applyEnv = (entries) => {
 // first, as repo-config's codeOnly does, so a mention in
 // one does not trip it.
 const configEnvNames = (() => {
-  const source = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'config.js'), 'utf8')
-    .split('\n')
-    .filter((line) => !line.trimStart().startsWith('//'))
-    .join('\n');
+  const source = codeOnly(fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'config.js'), 'utf8'));
   const names = [];
   for (const match of source.matchAll(/\bprocess\.env\.([A-Za-z_]\w*)/g)) {
     names.push(match[1]);
@@ -80,32 +86,42 @@ const configEnvNames = (() => {
   ];
 })();
 
-// The production wiring values the harness needs, taken
-// from src/config itself so no copy can drift. Config
-// reads its environment at load, so it is loaded here
-// with those variables cleared -- the ambient environment
-// can neither move nor fail a test that only needs a
-// bound -- and the saved environment and any prior
-// module-cache entry are restored afterwards.
-const testConfig = (() => {
+// Load src/config fresh under exactly the stated
+// environment: every name config reads is cleared first
+// (configEnvNames, https_proxy first for case-folding
+// environments), then the stated entries are applied.
+// Every name cleared or stated, and any prior
+// module-cache entry, is restored afterwards, and the
+// fresh entry dropped, so no later load inherits a
+// test's environment.
+const loadConfig = (env = {}) => {
   const configPath = require.resolve('../src/config');
-  const savedEnv = configEnvNames
+  const savedEnv = [...new Set([...configEnvNames, ...Object.keys(env)])]
     .map((key) => [key, process.env[key]]);
   for (const [key] of savedEnv) delete process.env[key];
+  applyEnv(Object.entries(env));
   const cachedModule = require.cache[configPath];
   delete require.cache[configPath];
   try {
-    const config = require(configPath);
-    // Every config key except the proxy and API-key wiring:
-    // derived from config's own keys, so a new wiring value
-    // stands here without a second hand-written list.
-    const { httpsProxy, apiKey, ...values } = config;
-    return values;
+    return require(configPath);
   } finally {
     delete require.cache[configPath];
     if (cachedModule) require.cache[configPath] = cachedModule;
     applyEnv(savedEnv);
   }
+};
+
+// The production wiring values the harness needs, taken
+// from src/config itself so no copy can drift, loaded
+// with the ambient environment cleared so it can neither
+// move nor fail a test that only needs a bound.
+const testConfig = (() => {
+  const config = loadConfig();
+  // Every config key except the proxy and API-key wiring:
+  // derived from config's own keys, so a new wiring value
+  // stands here without a second hand-written list.
+  const { httpsProxy, apiKey, ...values } = config;
+  return values;
 })();
 
 // Poll until the condition holds, instead of sleeping a fixed
@@ -496,7 +512,9 @@ const stubHttpRes = (statusCode, body, headers = {}) => {
 };
 
 module.exports = {
+  codeOnly,
   configEnvNames,
+  loadConfig,
   testConfig,
   realSleep,
   flush,

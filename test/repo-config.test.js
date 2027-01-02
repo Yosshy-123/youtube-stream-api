@@ -42,7 +42,8 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { parseSemver } = require('../scripts/check-version-bump');
 const { TEST_FILE_RE, scanTree } = require('../scripts/check-syntax');
-const { testConfig, configEnvNames } = require('../test-helpers/common');
+const { codeOnly, testConfig, configEnvNames, loadConfig } =
+  require('../test-helpers/common');
 
 const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -487,8 +488,6 @@ const keyCountOf = (text, name) =>
 // swap. Inline trailing comments are not stripped; the
 // key-name counts above are what refuse a pinned spelling
 // faked in one, or in a string.
-const codeOnly = (source) =>
-  source.split('\n').filter((line) => !line.trimStart().startsWith('//')).join('\n');
 // The text of the one call to a factory in a source, from
 // its name through the closing parenthesis balancing the
 // opening one, so an injection is counted inside its
@@ -1363,6 +1362,24 @@ test('english and japanese documentation stay in step', () => {
     ['例とベンチマーク', ['../../README.ja.md']],
   ], 'docs/ja/README.md source-of-truth registry is pinned');
 });
+// The response field tables (top level, video, audio):
+// the one enumeration both the contract-table pin and
+// the response-example key check derive from.
+const fieldTables = [
+  [['id', 'string'], ['title', 'string | null'],
+    ['duration', 'number | null'],
+    ['isLive', 'boolean'], ['hlsManifestUrl', 'string | null'],
+    ['streams', 'object']],
+  [['itag', 'number | null'], ['quality', 'string | null'],
+    ['container', 'string'], ['codecs', 'string | null'],
+    ['width', 'number | null'], ['height', 'number | null'],
+    ['fps', 'number | null'], ['bitrate', 'number | null'],
+    ['size', 'number | null'], ['url', 'string']],
+  [['itag', 'number | null'], ['container', 'string'],
+    ['codecs', 'string | null'], ['bitrate', 'number | null'],
+    ['sampleRate', 'number | null'], ['size', 'number | null'],
+    ['track', 'object | null'], ['url', 'string']],
+];
 test('repeated documentation examples and benchmarks agree', () => {
   // The response example is repeated in both READMEs and
   // both API references, and the benchmark numbers in both
@@ -1412,6 +1429,63 @@ test('repeated documentation examples and benchmarks agree', () => {
   assert.deepEqual(apiJa, apiEn,
     'API reference response-section JSON blocks must agree in order');
   assert.equal(apiEn[0], readmeEn[0]);
+  // The example's key sets are the contract tables' field
+  // names in order, so a key added to or dropped from
+  // every copy at once still fails against the tables.
+  assert.ok(readmeEn.length >= 2,
+    'the README response section must keep its track example block');
+  const example = JSON.parse(readmeEn[0]);
+  const tableKeys = fieldTables.map((rows) => rows.map(([field]) => field));
+  // Each stated value's type is one the table states for
+  // that field (null only where the table allows it).
+  const assertExampleTypes = (entry, rows, what) => {
+    for (const [field, type] of rows) {
+      const value = entry[field];
+      const stated = type.split(' | ');
+      assert.ok(
+        value === null ? stated.includes('null') : stated.includes(typeof value),
+        `${what} ${field} must stand as ${type}, not ${typeof value}`);
+    }
+  };
+  assertExampleTypes(example, fieldTables[0], 'the response example');
+  assert.deepEqual(Object.keys(example), tableKeys[0],
+    'the response example top-level keys must match the field table');
+  assert.deepEqual(Object.keys(example.streams), ['video', 'audio'],
+    'the response example streams keys must stand as stated');
+  assert.ok(example.streams.video.length > 0,
+    'the response example must keep a video entry');
+  assert.ok(example.streams.audio.length > 0,
+    'the response example must keep an audio entry');
+  for (const entry of example.streams.video) {
+    assert.deepEqual(Object.keys(entry), tableKeys[1],
+      'every response example video entry keys must match the field table');
+    assertExampleTypes(entry, fieldTables[1], 'a response example video entry');
+  }
+  const trackFields = [['id', 'string | null'],
+    ['label', 'string | null'], ['isDefault', 'boolean | null']];
+  const assertTrack = (entry, what) => {
+    if (entry.track === null) return;
+    assert.deepEqual(Object.keys(entry.track),
+      trackFields.map(([field]) => field),
+      `${what} track keys must stand as stated`);
+    assertExampleTypes(entry.track, trackFields, `${what} track`);
+  };
+  for (const entry of example.streams.audio) {
+    assert.deepEqual(Object.keys(entry), tableKeys[2],
+      'every response example audio entry keys must match the field table');
+    assertExampleTypes(entry, fieldTables[2], 'a response example audio entry');
+    assertTrack(entry, 'a response example audio entry');
+  }
+  // The second README block is one audio entry with track
+  // information: its keys are the audio table's, and the
+  // track object's keys stand in their stated order.
+  const trackEntry = JSON.parse(readmeEn[1]);
+  assert.deepEqual(Object.keys(trackEntry), tableKeys[2],
+    'the track example entry keys must match the audio field table');
+  assertExampleTypes(trackEntry, fieldTables[2], 'the track example entry');
+  assert.ok(trackEntry.track !== null,
+    'the track example must keep its track object');
+  assertTrack(trackEntry, 'the track example entry');
   const benchmarkFigure =
     /(?<![0-9A-Za-z._-])(\d+(?:,\d{3})*(?:\.\d+)?)\s*ms(?![A-Za-z0-9_])/g;
   const conditionFigure =
@@ -1500,7 +1574,7 @@ test('repeated documentation examples and benchmarks agree', () => {
   });
   assert.deepEqual([...new Set(clientTimeouts)], [clientTimeouts[0]],
     'the client-timeout examples must agree between their copies');
-  // The duration and expiresInSeconds example figures
+  // The duration example figures
   // agree across the READMEs and API references, the
   // abbreviated quick-start copy included: the full
   // copies stand in json fences and the abbreviated one
@@ -1521,17 +1595,15 @@ test('repeated documentation examples and benchmarks agree', () => {
     }
     return lines.join('\n');
   };
-  for (const field of ['duration', 'expiresInSeconds']) {
-    const figures = fieldFigureRels.flatMap((rel) => {
-      const found = [...exampleFenceText(rel).matchAll(
-        new RegExp(`"${field}":\\s*(\\d+)`, 'g'))]
-        .map((match) => Number(match[1]));
-      assert.ok(found.length > 0, `${rel} must state the ${field} example`);
-      return found;
-    });
-    assert.deepEqual([...new Set(figures)], [figures[0]],
-      `the ${field} example figures must agree between their copies`);
-  }
+  const durationFigures = fieldFigureRels.flatMap((rel) => {
+    const found = [...exampleFenceText(rel).matchAll(
+      /"duration":\s*(\d+)/g)]
+      .map((match) => Number(match[1]));
+    assert.ok(found.length > 0, `${rel} must state the duration example`);
+    return found;
+  });
+  assert.deepEqual([...new Set(durationFigures)], [durationFigures[0]],
+    'the duration example figures must agree between their copies');
   // The example video ID in the response example's json
   // and text fences is one example in every copy. The value is
   // read whole and its length asserted, so a copy
@@ -1619,21 +1691,6 @@ test('the contract tables state their structured cells', () => {
     'Content-Type', 'Content-Length', 'Cache-Control', 'X-Cache',
     'X-Response-Time', 'Date', 'Connection', 'Content-Encoding',
     'Vary', 'X-Content-Type-Options', 'Allow',
-  ];
-  const fieldTables = [
-    [['id', 'string'], ['title', 'string | null'],
-      ['duration', 'number | null'], ['expiresInSeconds', 'number'],
-      ['isLive', 'boolean'], ['hlsManifestUrl', 'string | null'],
-      ['streams', 'object']],
-    [['itag', 'number | null'], ['quality', 'string | null'],
-      ['container', 'string'], ['codecs', 'string | null'],
-      ['width', 'number | null'], ['height', 'number | null'],
-      ['fps', 'number | null'], ['bitrate', 'number | null'],
-      ['size', 'number | null'], ['url', 'string']],
-    [['itag', 'number | null'], ['container', 'string'],
-      ['codecs', 'string | null'], ['bitrate', 'number | null'],
-      ['sampleRate', 'number | null'], ['size', 'number | null'],
-      ['track', 'object | null'], ['url', 'string']],
   ];
   for (const [
     rel, headings, required, lengthPattern, trackTypes, connectionValues,
@@ -2233,8 +2290,9 @@ test('the stated numeric constants agree with their sources', () => {
       `${rel} retry count must agree with the code`);
     assertFigures(limitCell(labels.retry), unit.ms, retryDelays,
       `${rel} retry backoff must agree with the code`);
-    assertFigures(limitCell(labels.foregroundWait), unit.seconds, 3,
-      `${rel} foreground replacement wait must stand as stated`);
+    assertFigures(limitCell(labels.foregroundWait), unit.seconds,
+      upstreamTimeoutMs / 1000,
+      `${rel} foreground replacement wait must agree with the code`);
     assertFigures(
       limitCell(labels.handlerExecutions), labels.leadingCount, 128,
       `${rel} handler execution cap must stand as stated`);
@@ -2249,8 +2307,9 @@ test('the stated numeric constants agree with their sources', () => {
     assertFigures(limitCell(labels.backgroundInterval), unit.seconds, 60,
       `${rel} background replacement interval must stand as stated`);
     assertFigures(limitCell(labels.sessionExpiry), unit.hours,
-      [sessionMaxAgeHours, 4.5],
-      `${rel} session expiries must stand as stated`);
+      Array.from({ length: sessionPoolSize }, (_, i) =>
+        sessionMaxAgeHours * (1 - i / (sessionPoolSize * 2))),
+      `${rel} session expiries must agree with the code`);
     assertFigures(limitCell(labels.sessionFetch), unit.seconds, [15, 10],
       `${rel} session fetch deadlines must stand as stated`);
     assertFigures(limitCell(labels.noRefetch), unit.seconds, 30,
@@ -2629,22 +2688,7 @@ test('config key set stands as enumerated, testConfig derived from it', () => {
   // name and is not tracked. src/config.js loads with the
   // names it reads cleared, so the ambient environment can
   // neither move nor fail the load.
-  const configPath = path.join(root, 'src/config.js');
-  const savedEnv = configEnvNames.map((key) => [key, process.env[key]]);
-  for (const [key] of savedEnv) delete process.env[key];
-  const cachedModule = require.cache[configPath];
-  delete require.cache[configPath];
-  let configKeys;
-  try {
-    configKeys = Object.getOwnPropertyNames(require(configPath)).sort();
-  } finally {
-    delete require.cache[configPath];
-    if (cachedModule) require.cache[configPath] = cachedModule;
-    for (const [key, value] of savedEnv) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
+  const configKeys = Object.getOwnPropertyNames(loadConfig()).sort();
   assert.deepEqual(configKeys, [
     'apiKey', 'bodyCacheMaxCharge', 'bodyCacheMaxEntries',
     'cacheMaxCharge', 'cacheMaxEntries', 'cacheTtlMs',

@@ -5,8 +5,8 @@
 // failure cooldown and background throttle, refusal
 // cooldown and its evidence order, tombstone grace -- is
 // a duration or an ordering inside this process, never a
-// time stated outside it (the payload's expiresInSeconds
-// is upstream's stated duration, returned as stated), so
+// time stated outside it (upstream's stated URL lifetime
+// is a duration judged against these stamps), so
 // none of them reads the wall clock: a wall-clock rollback
 // or forward jump neither stretches nor shortens a
 // window, an age or a wait, and evidence order is the

@@ -224,7 +224,6 @@ test('a source expired by payload time is dropped from the merge, with no replac
     [248],
     'only the live ANDROID_VR source is merged'
   );
-  assert.equal(result.payload.expiresInSeconds, 3_600, 'expiry judged on live sources');
   assert.ok(
     result.bodyCacheUntilAt > nowMs() &&
       result.bodyCacheUntilAt <= nowMs() + testConfig.failureCacheMs,
@@ -363,7 +362,7 @@ test('an expired IOS source is dropped without firing IOS_PRODUCER', async () =>
   const { svc, called } = recordingService(visionosRefusedOthersOk, { cache, session: sessionStub({ refreshVisitorId: () => null }) });
   const first = await svc.getStreams('ABCDEFGHIJK');
   assert.deepEqual(called.sort(), ['ANDROID', 'ANDROID_VR', 'VISIONOS'],
-    'ANDROID answered fresh, IOS from cache, then expired out');
+    'ANDROID answered new, IOS from cache, then expired out');
   assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [300, 248],
     'ANDROID and ANDROID_VR remain; the drop retriggers no producer');
 });
@@ -378,7 +377,7 @@ test('an expired IOS_PRODUCER source beside refusals surfaces the refusal', asyn
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   assert.ok(!called.includes('IOS_PRODUCER'), 'IOS_PRODUCER answered from cache, then expired out');
   // The repeat request reaches the IOS_PRODUCER again and its
-  // fresh answer is served.
+  // new answer is served.
   const second = await svc.getStreams('ABCDEFGHIJK');
   assert.ok(called.includes('IOS_PRODUCER'), 'IOS_PRODUCER re-fetched on the repeat request');
   assert.deepEqual(second.payload.streams.video.map((v) => v.itag), [299]);
@@ -453,7 +452,7 @@ test('an IOS_PRODUCER-only payload does not clear the cooldown: the next video s
   );
 });
 
-test('two refusals among four fresh attempts arm the cooldown', async () => {
+test('two refusals among four new attempts arm the cooldown', async () => {
   const { refreshes, session } = countedSession(() => null);
   const svc = makeService(async (id, name) => {
     if (id === 'ABCDEFGHIJK' && (name === 'VISIONOS' || name === 'ANDROID')) {
@@ -465,7 +464,7 @@ test('two refusals among four fresh attempts arm the cooldown', async () => {
   // VISIONOS and ANDROID refuse; ANDROID_VR and the producer
   // 404 (IOS is not a candidate, no source having answered
   // ok). Only one main route refused, so no provisional
-  // window: the final tally of two fresh full-format
+  // window: the final tally of two new full-format
   // refusals is what arms.
   await rejectsCode(() => svc.getStreams('ABCDEFGHIJK'), 403);
   const refreshesAfterFirst = refreshes.foreground;

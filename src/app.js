@@ -126,9 +126,9 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
   // the first gzip caller for a stored body may still wait for
   // that one compression, unless admission turns it away or
   // the form was already dropped as over the whole budget, in
-  // which case the plain body serves. A fresh body is stored
+  // which case the plain body serves. A new body is stored
   // before its gzip wait and compresses through the same
-  // gzippedForm, so fresh and hit callers share one retained
+  // gzippedForm, so new and hit callers share one retained
   // form. A body that is not stored (no deadline, over the
   // whole budget, or superseded) compresses on the entry its
   // payload carries (serializePayload below), so the coalesced
@@ -137,7 +137,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
   // An error body shares its forms by identity instead
   // (the catch below): coalesced callers hold the one error
   // object, and a surfaced failure record's identity is
-  // carried on each round's fresh error, so a failure-cache
+  // carried on each round's new error, so a failure-cache
   // replay shares the forms made for that record.
   // The deadline and round sequence are service.js's, stored
   // exactly as given in cache.js's one cache: the deadline
@@ -288,7 +288,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
   // callers share that form exactly as an error's callers
   // share theirs, and the WeakMap retains both forms only
   // while the payload lives -- a later round builds a
-  // fresh payload, so nothing is retained across rounds.
+  // new payload, so nothing is retained across rounds.
   const serialized = new WeakMap();
   function serializePayload(payload) {
     const forms = serialized.get(payload);
@@ -308,7 +308,7 @@ function createHandler(service, { bodyCacheMaxEntries: maxEntries, bodyCacheMaxC
   // in a WeakMap keyed by identity: the failure record
   // service.js states on a surfaced failure's error, else
   // the error itself. A record's forms live as long as the
-  // record does, so a failure-cache replay -- a fresh
+  // record does, so a failure-cache replay -- a new
   // error over the standing record -- answers from the
   // forms made when an answer first surfaced that record;
   // distinct records and distinct recordless errors never

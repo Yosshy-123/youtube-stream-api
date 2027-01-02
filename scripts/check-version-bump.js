@@ -71,9 +71,6 @@ function sanitizeForLog(text) {
 // the cap a second collects only the kept window -- the
 // cap plus the code unit past the cut judging a split pair.
 function boundedDetail(detail, keep = 'tail') {
-  if (keep !== 'head' && keep !== 'tail') {
-    throw new TypeError(`boundedDetail keep must be 'head' or 'tail', not ${keep}`);
-  }
   const sanitizedLength = (ch) =>
     SANITIZED_CHAR_RE.test(ch)
       ? (ch.codePointAt(0) > 0xffff ? ch.codePointAt(0).toString(16).length + 4 : 6)

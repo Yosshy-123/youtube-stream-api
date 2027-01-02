@@ -80,7 +80,7 @@ test('body-cache deadline is the service absolute moment: gzip time does not ext
       const first = await callHandler(handle, { headers: { 'accept-encoding': 'gzip' } });
       assert.equal(first.code, 200);
       // The deadline bounds retention for later hits, not
-      // this round's own answer: the fresh body is sent as
+      // this round's own answer: the new body is sent as
       // a MISS even though the gzip wait crossed it. (A hit
       // waiter crossing its deadline falls through instead;
       // the tests below pin that side.)
@@ -131,7 +131,7 @@ test('a gzip landing after its body expired does not evict a live body', async (
 
 test('a hit whose body is replaced during its gzip wait answers from the standing newer body', async () => {
   // The waited-on body is evicted while its lazy gzip is
-  // held, a fresh round then stores a newer body for the
+  // held, a new round then stores a newer body for the
   // same id, and the waited-on body's own deadline passes
   // before the held compression lands. The waiter must
   // still answer from that standing newer body as a HIT --
@@ -233,7 +233,7 @@ test('a hit whose deadline passes during its gzip wait falls through to the serv
   // compression is held, with no newer body standing.
   // When it lands, the waiter must not answer with the
   // expired body (plain or gzipped): it falls through to
-  // the service and answers the fresh round as a MISS. A
+  // the service and answers the new round as a MISS. A
   // fixed clock the test moves past the deadline pins the
   // overlap without a sleep, as in the newer-body test
   // above: load cannot move the deadline before the
@@ -259,11 +259,11 @@ test('a hit whose deadline passes during its gzip wait falls through to the serv
       const waited = await waiter;
       assert.equal(waited.code, 200);
       assert.equal(waited.headers['X-Cache'], 'MISS',
-        'the expired body does not answer; the fresh round does');
+        'the expired body does not answer; the new round does');
       assert.equal(counter.calls, 2, 'the waiter fell through to the service');
       assert.equal(waited.headers['Content-Encoding'], 'gzip');
       assert.equal(JSON.parse(zlib.gunzipSync(waited.body).toString()).data[0], '2',
-        'the fresh body answers, not the expired one');
+        'the new body answers, not the expired one');
       const again = await callHandler(handle);
       assert.equal(again.headers['X-Cache'], 'HIT');
       assert.equal(JSON.parse(again.body.toString()).data[0], '2');
@@ -301,12 +301,12 @@ test('a hit at exactly its deadline after its gzip wait falls through to the ser
       const waited = await waiter;
       assert.equal(waited.code, 200);
       assert.equal(waited.headers['X-Cache'], 'MISS',
-        'at the deadline the stored body does not answer; the fresh round does');
+        'at the deadline the stored body does not answer; the new round does');
       assert.equal(counter.calls, 2, 'the waiter fell through to the service');
       assert.equal(
         JSON.parse(zlib.gunzipSync(waited.body).toString()).data[0],
         '2',
-        'the fresh body answers, not the expired one'
+        'the new body answers, not the expired one'
       );
     });
   });
@@ -520,12 +520,12 @@ test('distinct errors never share a body form', async () => {
   });
 });
 
-test('integration: a failure-cache replay shares the fresh failure body forms', async () => {
+test('integration: a failure-cache replay shares the new failure body forms', async () => {
   // Both main routes answer an age restriction with a long
   // reason: the surfaced record stands in the failure
   // cache, and the repeat round replays it, surfacing a
-  // fresh error over the same record. Its body forms are
-  // the ones the fresh failure made -- serialized and
+  // new error over the same record. Its body forms are
+  // the ones the new failure made -- serialized and
   // gzipped once -- while X-Cache is each round's own
   // judgment (MISS, then HIT).
   const message = 'x'.repeat(5_000);

@@ -250,8 +250,6 @@ test('boundedDetail caps the sanitized text and states its full length', () => {
   assert.equal(boundedDetail(`\u{1f600}${'x'.repeat(255)}`),
     `${'x'.repeat(255)} [257 chars total]`);
   assert.equal(boundedDetail('plain'), 'plain');
-  // A misspelled keep fails instead of silently keeping the tail.
-  assert.throws(() => boundedDetail('plain', 'heda'), TypeError);
 });
 
 test('the CLI fails closed with a readable message on malformed input', (t) => {

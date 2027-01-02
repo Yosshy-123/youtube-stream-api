@@ -50,7 +50,7 @@
 // service.js's failureRecord: the record the surfaced
 // error was built from, carried so app.js can share the
 // error body's forms by record identity across rounds
-// (a failure-cache replay surfaces a fresh error built
+// (a failure-cache replay surfaces a new error built
 // from the standing record). cached
 // (all answers from cache, read by app.js for X-Cache) is
 // stated at creation

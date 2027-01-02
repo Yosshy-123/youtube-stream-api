@@ -71,15 +71,15 @@
 //   ANDROID, IOS or the producer is the same restriction:
 //   its long window outlasts a plain failure, and in the
 //   offset round it stops the other routes' sends and the
-//   retry alike. A fresh refusal beside a restriction
+//   retry alike. A new refusal beside a restriction
 //   still earns background replacement, on success, total
 //   failure and abort alike. Unknown status is a plain
 //   502 failure, never gone and never a refusal.
 // - Retry only with both main routes failed and not both
-//   404, on fresh refusal other than HTTP 429 (rate
+//   404, on new refusal other than HTTP 429 (rate
 //   limiting: no short-interval retry; the failure cache
 //   and cooldown receive it, and Retry-After is not read).
-//   A standing HTTP 429 on any route, fresh or replayed,
+//   A standing HTTP 429 on any route, new or replayed,
 //   stops the immediate additional sends -- ANDROID, IOS
 //   and the producer -- for that round: rate limiting is
 //   answered with fewer sends, not different-client ones
@@ -89,7 +89,7 @@
 //   slot, so a session-flagged 429 is not a dead end. A
 //   local-resource failure stops every additional
 //   foreground send (retry and fallbacks alike), known
-//   answers still read; background replacement for a fresh
+//   answers still read; background replacement for a new
 //   refusal beside it still runs: spending more local
 //   resource in the foreground is the failure itself.
 // - Gone is confirmed only when both main routes and
@@ -116,7 +116,7 @@
 //   beside such an entry does not read IOS twice.
 // - Cooldown evidence is the four full-format routes
 //   (VISIONOS, ANDROID_VR, ANDROID, IOS) either way:
-//   fresh refusals tally and a fresh success clears,
+//   new refusals tally and a new success clears,
 //   unless the round is refusal-dominated. The producer
 //   alone is not evidence either way. Background session
 //   replacement is per session, so a producer refusal
@@ -168,15 +168,15 @@ const MIN_REFUSALS_TO_ARM_COOLDOWN = 2;
 // Reached upstream this round, not a failure-cache replay.
 const isHttpLevelRefusal = (r) =>
   r.record?.upstreamStatusCode === 403 || r.record?.upstreamStatusCode === 429;
-const isFreshRefusal = (r) =>
+const isNewRefusal = (r) =>
   r !== null &&
   !r.fromFailureCache &&
   !r.ok &&
   r.record !== null &&
   !r.record.restricted &&
   (r.record.code === 403 || isHttpLevelRefusal(r));
-const isFreshRetryableRefusal = (r) =>
-  isFreshRefusal(r) && r.record.upstreamStatusCode !== 429;
+const isNewRetryableRefusal = (r) =>
+  isNewRefusal(r) && r.record.upstreamStatusCode !== 429;
 const rejected404 = (r) => r !== null && !r.ok && r.record?.code === 404;
 const isRestricted = (r) =>
   r !== null && !r.ok && r.record?.restricted;
@@ -361,7 +361,7 @@ function failureBoundUntilAt(
       )
     );
   }
-  // A partial set beside a fresh refusal whose background
+  // A partial set beside a new refusal whose background
   // session replacement may delete its failure entry is not
   // body-cached at all: holding it would answer the partial
   // set past the landing that makes the refused route
@@ -372,7 +372,7 @@ function failureBoundUntilAt(
   // landing, so it does not trigger this.
   const backgroundMayImprove = entries.some(
     ([, r]) =>
-      isFreshRefusal(r) && r.sessionUsed &&
+      isNewRefusal(r) && r.sessionUsed &&
       r.record.upstreamStatusCode !== 429
   );
   if (backgroundMayImprove && !isCompleteSet(liveByClientKey)) return null;
@@ -435,7 +435,7 @@ function createStreamService({
   // failure caches' late-landing guards).
   let nextRoundSeq = 0;
 
-  // Refusal: replace freshly refused sessions in the
+  // Refusal: replace newly refused sessions in the
   // background; the response never waits, nothing is retried.
   // This is per session, so an ANDROID or producer refusal earns it too,
   // unlike the cooldown tally. Only a landed different
@@ -456,7 +456,7 @@ function createStreamService({
   // record. No landing, a target evicted from that
   // history, or a newer entry deletes nothing.
   function refreshRefusalSessionsInBackground(id, entries) {
-    const refusals = entries.filter(([, r]) => isFreshRefusal(r) && r.sessionUsed);
+    const refusals = entries.filter(([, r]) => isNewRefusal(r) && r.sessionUsed);
     const bySession = Map.groupBy(refusals, ([, r]) => r.sessionUsed.generation);
     for (const groupEntries of bySession.values()) {
       const session = groupEntries[0][1].sessionUsed;
@@ -626,11 +626,11 @@ function createStreamService({
 
     // The clearing / last-success judgment, once however the
     // round ends (payload, total failure, abort or internal
-    // error): a fresh full-format-route success that is not
+    // error): a new full-format-route success that is not
     // expired records, and clears a window armed at or
     // before it was fetched, unless the final tally is
-    // still refusal-dominated -- both main routes refusing
-    // fresh through their retries beside a fresh ANDROID or
+    // still refusal-dominated -- both main routes newly refusing
+    // through their retries beside a new ANDROID or
     // IOS success is the refusal pattern continuing, not
     // recovery, so the window is armed or kept and no
     // success is recorded. An exempt round whose retry
@@ -644,10 +644,10 @@ function createStreamService({
     // provisional arming below started the window, so
     // the call stands whether that arming happened,
     // failed against a running window, or never ran.
-    const judgeCooldown = (freshFetchedAt, dominated) => {
+    const judgeCooldown = (newFetchedAt, dominated) => {
       cooldown.clearProvisional(roundSeq, dominated);
-      if (freshFetchedAt !== null && !dominated) {
-        cooldown.recordSuccess(freshFetchedAt);
+      if (newFetchedAt !== null && !dominated) {
+        cooldown.recordSuccess(newFetchedAt);
       } else if (dominated) {
         // Arming at the round's end: no exemption is
         // registered. A success recorded during the round
@@ -666,7 +666,7 @@ function createStreamService({
     // the start. The one judgment only the finished round can
     // make is gone: both main routes and ANDROID 404 puts
     // those three 404s on the long window from each failure
-    // moment, fresh or replayed alike, restating the record
+    // moment, new or replayed alike, restating the record
     // either way — the window follows the result, not how it
     // was observed or whether its entry was swept, evicted or
     // lapsed meanwhile. A newer standing entry or success is
@@ -684,8 +684,8 @@ function createStreamService({
     // Round-end processing, once however the round ends —
     // payload, total failure, abort or internal error — in
     // this order: record the gone window, ask background
-    // replacement for the fresh refusals, judge the
-    // cooldown. The fresh full-format-route successes and
+    // replacement for the new refusals, judge the
+    // cooldown. The new full-format-route successes and
     // refusal tally the cooldown judges are read here,
     // once, the same way on every path: not the producer
     // either way, not from cache, and not expired at
@@ -719,15 +719,15 @@ function createStreamService({
       refreshRefusalSessionsInBackground(id, entries);
       const now = nowMs();
       let refusals = 0;
-      let freshFetchedAt = null;
+      let newFetchedAt = null;
       for (const [clientKey, r] of entries) {
         if (!FULL_CLIENTS.includes(clientKey) || r === null) continue;
-        if (isFreshRefusal(r)) refusals++;
+        if (isNewRefusal(r)) refusals++;
         if (r.ok && !r.cached && r.urlBoundUntilAt > now) {
-          freshFetchedAt = Math.max(freshFetchedAt ?? -Infinity, r.fetchedAt);
+          newFetchedAt = Math.max(newFetchedAt ?? -Infinity, r.fetchedAt);
         }
       }
-      judgeCooldown(freshFetchedAt, refusals >= MIN_REFUSALS_TO_ARM_COOLDOWN);
+      judgeCooldown(newFetchedAt, refusals >= MIN_REFUSALS_TO_ARM_COOLDOWN);
     };
 
     try {
@@ -853,12 +853,12 @@ function createStreamService({
         !byClientKey.android_vr.ok &&
         !videoGone()
       ) {
-        // Both freshly refused: arm provisionally so rounds
+        // Both newly refused: arm provisionally so rounds
         // starting now do not each spend a retry loop. If the
         // final tally is not refusal-dominated, judgeCooldown
         // clears the window this round started.
         if (
-          mainResults.every(isFreshRefusal) &&
+          mainResults.every(isNewRefusal) &&
           cooldown.successSeq() === successSeqAtStart
         ) {
           cooldown.arm(roundSeq);
@@ -871,7 +871,7 @@ function createStreamService({
           // does.
           if (!retrySendAllowed() || cooldown.blocks(roundSeq)) break;
           // A failure-cache hit brings no new answer.
-          if (!mainResults.some(isFreshRetryableRefusal)) break;
+          if (!mainResults.some(isNewRetryableRefusal)) break;
           // No session was ever resolved (or the provider
           // resolved none): there is nothing to replace, so
           // the backoff would be dead time before the same
@@ -923,7 +923,7 @@ function createStreamService({
           const refusedBeforeRetry = mainResults;
           mainResults = await settleMainRoutes(
             mainResults.map((r, i) =>
-              isFreshRetryableRefusal(r)
+              isNewRetryableRefusal(r)
                 ? attempt(MAIN_CLIENTS[i], true)
                 : r
             )
@@ -1028,7 +1028,7 @@ function createStreamService({
         // The record rides on the error (errors.js) so
         // app.js shares this body's forms by record
         // identity: a replay of the standing record in a
-        // later round surfaces a fresh error -- its cached
+        // later round surfaces a new error -- its cached
         // judgment is that round's -- over the same forms.
         throw surfaced.record
           ? httpError(surfaced.record.code, surfaced.record.message, {
@@ -1068,7 +1068,7 @@ function createStreamService({
       // body bound, with no re-fetch of the side missing a
       // group; dropped at assembly, every re-ask the body
       // cache does not absorb -- an evicted or unstored
-      // body, a no-deadline partial beside a fresh refusal
+      // body, a no-deadline partial beside a new refusal
       // or a no-record failure -- would re-fetch that side
       // upstream at once, however often it is asked. Capped
       // at the bound, re-asks inside it hit the fetch-result

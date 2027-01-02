@@ -52,10 +52,10 @@ Source of truth for documented internal state, limit, and expiry numbers. Caller
 
 | Target | Expiry |
 |---|---|
-| Fetch-result cache | Fetch time plus the shorter of `CACHE_TTL_MS` and `expiresInSeconds`; a hit does not extend it. Exception: in a partial set, a source that does not carry both groups is capped at that set's body-bound moment, or kept to the usual failure-cache period from assembly where no body bound stands ([Partial set](architecture.md#partial-set)) |
+| Fetch-result cache | The moment session resolution completes, before the upstream request is sent, plus the shorter of `CACHE_TTL_MS` (milliseconds) and the upstream-stated URL validity (seconds, counted from that same moment); a hit does not extend it. Exception: in a partial set, a source that does not carry both groups is capped at that set's body-bound moment, or kept to the usual failure-cache period from assembly where no body bound stands ([Partial set](architecture.md#partial-set)) |
 | Failure cache | From the time of failure, for the period in [Caching and state](api.md#caching-and-state) |
 | Body cache (complete set) | The earliest surviving route's fetch-result expiry, bounded as in [Body cache retention](architecture.md#body-cache-retention) |
-| Body cache (partial set) | The same bounds, including no storage on a no-record failure or beside a fresh refusal whose background replacement may delete its failure entry and the usual failure-cache period from the failure moment on a local-resource failure; with nothing failed or excluded, the usual failure-cache period from assembly, capped by fetch-result expiry |
+| Body cache (partial set) | The same bounds, including no storage on a no-record failure or beside a new refusal whose background replacement may delete its failure entry and the usual failure-cache period from the failure moment on a local-resource failure; with nothing failed or excluded, the usual failure-cache period from assembly, capped by fetch-result expiry |
 | Session | The session's age origin plus the slot's expiry ([Expiry and empty slots](architecture.md#expiry-and-empty-slots)) |
 | Cooldown | From when it starts, for the window length above; cleared as described in [Exemptions and clearing](architecture.md#exemptions-and-clearing) |
 | Post-disconnection wait | Until the later of about 1 second after disconnection and completion of cleanup of the disconnected round |

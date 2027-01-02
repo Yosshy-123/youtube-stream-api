@@ -990,7 +990,7 @@ test('the in-flight decoded-byte budget fails the fetch that crosses it', async 
     'the budget failure is marked local (service.js neither caches nor tallies it)'
   );
 
-  // Released: a fresh fetch of the same size fits again.
+  // Released: a new fetch of the same size fits again.
   const third = fetchPlayer('ABCDEFGHIJK', CLIENTS.visionos);
   third.catch(() => {});
   await flush();

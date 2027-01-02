@@ -86,7 +86,7 @@ const REGION_REASON_RE = /in your country|in your region|region-restricted/i;
 // bot_check code would not carry the documented 403).
 const BOT_REASON_RE = /confirm you’re not a bot/i;
 
-// One server-log line per fresh upstream failure answer of
+// One server-log line per new upstream failure answer of
 // the two kinds below: the route, the playability status
 // and reason (quoted and capped below), or the HTTP
 // status of a 403/429 answer. The outward answer does

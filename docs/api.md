@@ -77,7 +77,6 @@ The following is an excerpt; the formats included and their values may change be
   "id": "aqz-KE-bpKQ",
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
-  "expiresInSeconds": 21600,
   "isLive": false,
   "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
@@ -108,17 +107,9 @@ The following is an excerpt; the formats included and their values may change be
 | `id` | string | Video ID |
 | `title` | string \| null | Video title, taken from the first route still valid at assembly time in [route priority order](architecture.md#terminology) that states a non-empty string, used unchanged; `""` if only an empty string is stated, `null` if none is |
 | `duration` | number \| null | Length in seconds, falling back in the same order as `title` to the first route that states a usable value; a stated 0 or negative value is returned as stated and does not fall back to a later route, and `null` if no route states a usable value |
-| `expiresInSeconds` | number | Validity period in seconds |
 | `isLive` | boolean | `true` when any route still valid at assembly time states `videoDetails.isLive` as the boolean `true`; a missing, `false`, or non-boolean value states no live broadcast, so `false` for a regular video and for a broadcast that has ended, and one route stating `true` decides it over another route stating none |
 | `hlsManifestUrl` | string \| null | HLS manifest URL stated by the first route still valid at assembly time in route priority order that states a usable one, judged by the same [format URL conditions](format-selection.md#format-url-conditions); `null` when none does. Live playback uses this manifest |
 | `streams` | object | Stream list (the two groups below) |
-
-#### expiresInSeconds
-
-- When multiple routes are merged, this is the smallest value reported by the routes still valid at assembly time. It is never `null` in a successful response.
-- The value is as reported at fetch time and elapsed time is not subtracted, cached or not, so it is not the remaining time. Fetch again shortly before using the URLs if they must still be valid then.
-- A route must state it as a positive integer string; any other form, or a non-positive value, fails that route as a 502. That is separate from excluding a route whose stated window had ended by assembly time.
-- A route whose validity window had ended by assembly time is excluded and its formats are not included; the remaining routes answer if they can (see [Excluding expired routes](architecture.md#excluding-expired-routes)).
 
 ### The two `streams` groups
 
@@ -310,7 +301,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 ## URL expiry and where to use URLs
 
-- **Expiry**: see [`expiresInSeconds`](#expiresinseconds); fetch again shortly before using the URLs, and call the API again once they have expired.
+- **Expiry**: returned URLs expire. A route must state its URL validity in seconds, as an integer string (digits, with an optional leading `-`) whose value is finite and positive, counted from the moment session resolution completes, before the upstream request is sent (queue wait and session resolution do not count against it; a fetch-result cache hit keeps the original moment); in an OK answer with usable formats, any other form, or a non-positive value, fails that route as a 502, and a route whose validity window had ended by assembly time is excluded and its formats are not included, the remaining routes answering if they can (see [Excluding expired routes](architecture.md#excluding-expired-routes)). Fetch again shortly before using the URLs, and call the API again once they have expired.
 - **Where to use them**: a URL is tied to the network used to fetch it (if fetched via a proxy, that proxy's egress IP). Fetching it from a different network can result in a 403; download from the same egress as at fetch time.
 - **Handling**: a stream URL is a working download address until it expires, so treat URLs and response bodies as secrets: do not log, share, or embed them in public pages, and delete any saved response after use. A reverse proxy in front of the API must not cache or record response bodies.
 - **How to download**: fetch stream URLs with a **Range GET**
@@ -330,7 +321,7 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 - A field upstream did not provide is `null`, rather than the key being omitted. `url` is always present.
 - The string fields `title`, `quality`, `codecs`, and track `id` / `label` are returned as stated, empty and whitespace-only values included; only a non-string becomes `null`. `container` is the lowercased MIME subtype and `codecs` is extracted from the MIME type. A format whose `url` or MIME type does not meet [Format URL conditions](format-selection.md#format-url-conditions) is excluded entirely instead.
-- Numeric fields are each read in one form only. `itag`, `width`, `height`, `fps`, and `bitrate` are read as JSON numbers, and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `expiresInSeconds`, `size`, and `sampleRate` are read as integer strings only: an integer string (digits, with an optional leading `-`) whose result is finite is read, and a JSON number there becomes `null`, except `expiresInSeconds`, which is never `null` in a successful response and whose numeric form fails that route as a 502.
+- Numeric fields are each read in one form only. `itag`, `width`, `height`, `fps`, and `bitrate` are read as JSON numbers, and a finite number is returned as-is, negative values and fractions included; a string there becomes `null`. `duration`, `size`, and `sampleRate` are read as integer strings only: an integer string (digits, with an optional leading `-`) whose result is finite is read, and a JSON number there becomes `null`.
   - In ordering, a `null` or negative height, fps, or bitrate counts as 0, so the two tie (see [The two `streams` groups](#the-two-streams-groups)).
 
 ## Compatibility and retries
@@ -343,6 +334,6 @@ An upstream connection error or timeout, an upstream HTTP error (redirects are n
 
 State placement and scaling are in [State and scaling](deployment.md#state-and-scaling), the mechanism in [Caches](architecture.md#caches). The three caches are the **fetch-result cache**, the **failure cache**, and the **body cache**; budgets are in [State and limits](state-and-limits.md).
 
-- Fetch results are kept for the shorter of `CACHE_TTL_MS` ([Configuration](configuration.md)) and the reported URL validity, unless the budget refuses or evicts them earlier. A repeat request may return a partial result as-is while a stored body or retained fetch results answer. A missing or failed route is re-fetched only where a later round reaches it as a main route or a fallback candidate, no stored body answers that request, its failure record (if any) no longer stands, and no send gate stops the send — the session-replacement retry aside, which bypasses its own standing record in the round that recorded it; where it is a candidate and a gate stops the send, its known answer is read instead, and a non-candidate route is not re-fetched for that request. In a partial set, a source that does not carry both groups is capped in the fetch-result cache at that set's body-bound moment (removed at once where that moment is already past), and only where no body bound stands is it kept to the usual failure-cache period from assembly ([Partial set](architecture.md#partial-set)).
+- Fetch results are kept for the shorter of `CACHE_TTL_MS` ([Configuration](configuration.md), in milliseconds) and the reported URL validity (in seconds, above), unless the budget refuses or evicts them earlier. A repeat request may return a partial result as-is while a stored body or retained fetch results answer. A missing or failed route is re-fetched only where a later round reaches it as a main route or a fallback candidate, no stored body answers that request, its failure record (if any) no longer stands, and no send gate stops the send — the session-replacement retry aside, which bypasses its own standing record in the round that recorded it; where it is a candidate and a gate stops the send, its known answer is read instead, and a non-candidate route is not re-fetched for that request. In a partial set, a source that does not carry both groups is capped in the fetch-result cache at that set's body-bound moment (removed at once where that moment is already past), and only where no body bound stands is it kept to the usual failure-cache period from assembly ([Partial set](architecture.md#partial-set)).
 - How long a shaped body is retained follows the **complete set** / **partial set** distinction ([Body cache retention](architecture.md#body-cache-retention)), bounded by the fetch-result expiry above and, where applicable, the failure periods below.
 - A failure is generally cached for 15 seconds; the long failure window is 60 seconds for a restriction answer and for a main-route or ANDROID 404 when both main routes and ANDROID returned 404. Entries may be evicted early; `X-Cache: HIT` is an indication, not proof, of a cached failure.

@@ -84,7 +84,7 @@ curl -q --noproxy '*' --max-time 90 --fail-with-body -sS "http://localhost:8080/
 [レスポンス例](#レスポンス例)を参照してください）。
 
 ```text
-{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"expiresInSeconds":21600,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
+{"id":"aqz-KE-bpKQ","title":"Big Buck Bunny 60fps 4K - ...","duration":635,"isLive":false,"hlsManifestUrl":"https://manifest.googlevideo.com/.../index.m3u8","streams":{"video":[...],"audio":[...]}}
 ```
 
 サーバーはCtrl+Cで停止します。ポート使用中や環境変数の不正で起動に
@@ -195,7 +195,6 @@ URLは省略して表記しています。この例では既定トラックの�
   "id": "aqz-KE-bpKQ",
   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
   "duration": 635,
-  "expiresInSeconds": 21600,
   "isLive": false,
   "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/.../file/index.m3u8",
   "streams": {
@@ -275,9 +274,7 @@ gzipを受け付けたうえで、レスポンス本文の受信完了までを�
   部分的になる場合があり、どの経路でも応答できない場合の
   エラーステータスは経路の失敗の仕方によって決まります
   （[APIリファレンス](docs/ja/api.md#エラー)）。
-- 返されるURLには有効期限があります。`expiresInSeconds` は、組み立て時点で有効な
-  各経路がそれぞれの取得時点で示した有効期間のうち最小の値であり、
-  残り時間ではありません。URLを使う直前に取得し直してください
+- 返されるURLには有効期限があります。URLを使う直前に取得し直してください
   （[URLの有効期限と使う場所](docs/ja/api.md#urlの有効期限と使う場所)）。
 - 本APIはYouTubeの公式APIではありません。利用にあたってはYouTubeの
   利用規約および各コンテンツの権利者の条件に従ってください。

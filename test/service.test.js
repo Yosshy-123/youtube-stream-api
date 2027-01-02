@@ -531,8 +531,8 @@ test('complementary main routes fill both groups: ANDROID runs for the missing w
 
 test('completeness needs a whole track source, a whole surround source and a usable HLS', async () => {
   // Judged by the body bound on a frozen clock: a
-  // complete set beside fresh refusals keeps the plain
-  // failure-window bound, a partial set beside a fresh
+  // complete set beside new refusals keeps the plain
+  // failure-window bound, a partial set beside a new
   // refusal is not body-cached at all (the background
   // replacement landing could improve it), and a partial
   // set with nothing failed gets only the plain window.
@@ -568,7 +568,7 @@ test('completeness needs a whole track source, a whole surround source and a usa
   ({ result, called } = await scenario(async (id, name) =>
     name === 'ANDROID' ? withHls(okData(name)) : refused()));
   assert.equal(result.bodyCacheUntilAt, 1_001_000,
-    'complete beside fresh refusals keeps the failure-window bound');
+    'complete beside new refusals keeps the failure-window bound');
   assert.ok(!called.includes('IOS'));
 
   // IOS whole with HLS (track) beside ANDROID_VR whole
@@ -584,7 +584,7 @@ test('completeness needs a whole track source, a whole surround source and a usa
   // fallback is spent for the surround loss.
   ({ result, called } = await scenario(async (id, name) =>
     name === 'ANDROID_VR' ? refused() : okData(name)));
-  assert.equal(result.bodyCacheUntilAt, null, 'partial beside a fresh refusal: no body cache');
+  assert.equal(result.bodyCacheUntilAt, null, 'partial beside a new refusal: no body cache');
   assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR']);
 
   // ANDROID and IOS whole but no usable HLS anywhere,
@@ -597,20 +597,20 @@ test('completeness needs a whole track source, a whole surround source and a usa
   // ANDROID_VR whole with HLS beside VISIONOS and
   // ANDROID refusing: IOS is spent behind the stated
   // manifest for the missing whole track source, and
-  // its whole answer completes the set beside the fresh
+  // its whole answer completes the set beside the new
   // refusals.
   ({ result, called } = await scenario(async (id, name) => {
     if (name === 'VISIONOS' || name === 'ANDROID') return refused();
     return withHls(okData(name));
   }));
   assert.equal(result.bodyCacheUntilAt, 1_001_000,
-    'complete beside fresh refusals keeps the failure-window bound');
+    'complete beside new refusals keeps the failure-window bound');
   assert.ok(called.includes('IOS'));
 
   // IOS_PRODUCER alone whole with HLS beside every
   // full-format route refusing: the producer is neither
   // a track nor a surround source, so the set is
-  // partial and, beside fresh refusals, not body-cached.
+  // partial and, beside new refusals, not body-cached.
   // IOS is not spent behind the producer's manifest.
   ({ result, called } = await scenario(async (id, name) =>
     name === 'IOS_PRODUCER' ? okData(name) : refused()));
@@ -917,7 +917,7 @@ test('a standing ANDROID restriction stops the IOS send where ANDROID is not a c
     const first = await svc.getStreams('ABCDEFGHIJK');
     assert.deepEqual(first.payload.streams.video.map((v) => v.itag), [248]);
     assert.deepEqual(called, ['VISIONOS', 'ANDROID_VR', 'ANDROID'],
-      'the fresh ANDROID restriction stops the IOS send');
+      'the new ANDROID restriction stops the IOS send');
     setNow(1_002_000);
     phase = 2;
     called.length = 0;
@@ -1171,7 +1171,7 @@ test('candidate conditions close over the complete set: track source, then IOS a
   const third = await svc3.getStreams('ABCDEFGHIJK');
   assert.equal(third.payload.hlsManifestUrl, 'https://x.googlevideo.com/hls.m3u8');
   assert.deepEqual(third.payload.streams.video.map((v) => v.itag), [137, 299]);
-  // Partial beside the fresh refusals: no body cache. The
+  // Partial beside the new refusals: no body cache. The
   // producer whole beside the IOS manifest does not
   // complete the set -- it is no surround source.
   assert.equal(third.bodyCacheUntilAt, null);
@@ -1300,7 +1300,7 @@ test('a known ANDROID/IOS/producer answer is read where the send gate stops the 
 
   // A known failure replay surfaces by the usual priority
   // where the send stops: a producer region restriction
-  // standing on its long window beside a fresh VISIONOS 429
+  // standing on its long window beside a new VISIONOS 429
   // and a plain ANDROID_VR failure answers the region 404,
   // not the 429's 502, with no ANDROID/producer send.
   await withFixedNow(1_000_000, async (setNow) => {
@@ -1380,7 +1380,7 @@ test('a known ANDROID/IOS/producer answer is read where the send gate stops the 
 test('a fallback restriction standing from an earlier round stops the retry', async () => {
   // No fallback has run when the retry is judged, so a
   // restriction standing on ANDROID, IOS or the producer
-  // is read by peek: both main routes refusing fresh in
+  // is read by peek: both main routes newly refusing in
   // the offset round spend no session replacement and no
   // retry send. What surfaces afterwards follows the
   // candidate judgments: ANDROID's own attempt replays
@@ -1788,7 +1788,7 @@ test('cooldown evidence is the four full-format routes, not the producer', async
 
   // ANDROID and IOS refusals tally: beside a plain
   // VISIONOS failure and an answering ANDROID_VR, those
-  // two fresh refusals arm the window even though a
+  // two new refusals arm the window even though a
   // payload is built.
   {
     const { refreshes, session } = countedSession(
@@ -1819,7 +1819,7 @@ test('cooldown evidence is the four full-format routes, not the producer', async
       'one full-format refusal beside the producer armed nothing');
   }
 
-  // A fresh ANDROID or IOS success clears an armed
+  // A new ANDROID or IOS success clears an armed
   // window; a fresh producer success does not, and a
   // full-format success in a refusal-dominated round
   // does not either. Each scenario arms the window on
@@ -1889,7 +1889,7 @@ test('cached flag is HIT only when every needed fetch came from cache', async ()
   assert.equal(second.cached, true);
 });
 
-test('a failed fresh fetch makes the response a cache MISS even if the rest was cached', async () => {
+test('a failed new fetch makes the response a cache MISS even if the rest was cached', async () => {
   // VISIONOS is already in the response cache; ANDROID_VR has no entry, so
   // its failure is a fresh upstream fetch and the response is a
   // MISS despite the cached half.
@@ -2189,7 +2189,7 @@ test('abort during the retry backoff stops the round; a session failure surfaces
 });
 
 test('disconnect during the retry fetch keeps the completed refusals', async () => {
-  // Both main routes refuse fresh (provisional window armed),
+  // Both main routes newly refuse (provisional window armed),
   // the session is replaced, and the disconnect lands while
   // the retry fetches are in flight. Their abort outcomes
   // state no outward status, so they must not erase the
@@ -2590,7 +2590,7 @@ test('playability failures carry their machine-readable code and log one line ea
   // the classification, and each fresh stated failure
   // leaves one upstream-failure log line naming route,
   // status and reason as stated. The line count per
-  // scenario is the fresh fetches that scenario spends:
+  // scenario is the new fetches that scenario spends:
   // a refusal is the main routes through both retries,
   // then ANDROID and the producer (8); an age restriction
   // stops at the main routes (2); a region restriction
@@ -2612,7 +2612,7 @@ test('playability failures carry their machine-readable code and log one line ea
       label
     );
     assert.equal(logged.length - before, expectedLines,
-      `${label}: one log line per fresh failure`);
+      `${label}: one log line per new failure`);
     await assert.rejects(
       () => svc.getStreams('ABCDEFGHIJK'),
       (e) => e.code === code && e.errorCode === errorCode,
@@ -2659,7 +2659,7 @@ test('playability failures carry their machine-readable code and log one line ea
     }
     // A non-200 upstream answer logs its HTTP status instead
     // of a playability status and reason: an HTTP 403 is a
-    // refusal (8 fresh fetches, as above), an HTTP 429 is
+    // refusal (8 new fetches, as above), an HTTP 429 is
     // rate limiting (the main routes alone).
     for (const [upstreamStatusCode, expectedLines] of [[403, 8], [429, 2]]) {
       const httpSvc = makeService(
@@ -2805,7 +2805,7 @@ test('a restricted answer takes the gone failure window, and bounds a partial bo
 
 test('an expired source beside refusals surfaces the refusal and arms the cooldown', async () => {
   // ANDROID_VR answered from cache but expired by payload
-  // time; VISIONOS, ANDROID and IOS freshly refuse (the
+  // time; VISIONOS, ANDROID and IOS newly refuse (the
   // cached ANDROID_VR set makes IOS a candidate, and its
   // whole union keeps the producer unspent). The refusal
   // surfaces by the usual priority, and earns the
@@ -2905,7 +2905,7 @@ test('no session resolved: the retry loop breaks before the dead backoff', async
 
 // One main route throws internally while its answer is
 // judged (a null player answer, outside the fetch
-// boundary) and the other refuses fresh; whichever lands
+// boundary) and the other newly refuses; whichever lands
 // second, the internal error is that route's no-status
 // failure, exactly as one thrown inside the fetch: the
 // sibling refusal still retries, ANDROID and IOS still
@@ -3081,15 +3081,15 @@ test('an abort round records its hidden internal error before unwinding', async 
 
 test('an assembly throw after finalization finalizes the round once', async () => {
   // VISIONOS answers video-only from cache, ANDROID_VR
-  // refuses fresh, ANDROID complements the missing audio
+  // newly refuses, ANDROID complements the missing audio
   // and IOS follows for the missing HLS.
   // Shaping then throws on the cached source's title. The
   // round was already finalized before shaping, so the
-  // catch must not finalize it again: the fresh refusal
+  // catch must not finalize it again: the new refusal
   // earns exactly one background replacement. The error
   // surfaces as itself -- no outward status is fabricated
   // -- carrying the mixed round's cached judgment (false:
-  // fresh answers stand beside the cached source).
+  // new answers stand beside the cached source).
   const cache = makeCache(60_000);
   const assemblyError = new Error('assembly broke');
   const data = videoOnlyData('VISIONOS');
@@ -3110,11 +3110,11 @@ test('an assembly throw after finalization finalizes the round once', async () =
     (e) => e === assemblyError && e.cached === false && e.code === undefined
   );
   assert.deepEqual(called, ['ANDROID_VR', 'ANDROID', 'IOS']);
-  assert.equal(refreshes.background, 1, 'the fresh refusal earns one background replacement');
+  assert.equal(refreshes.background, 1, 'the new refusal earns one background replacement');
 });
 
 test('an assembly throw over only cached sources carries cached: true', async () => {
-  // Both main routes answer from cache, so no fresh fetch
+  // Both main routes answer from cache, so no new fetch
   // stands beside the cached sources: shaping's throw on
   // the cached title carries the all-cached judgment
   // (true), unlike the mixed round above.

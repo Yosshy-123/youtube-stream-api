@@ -421,7 +421,7 @@ server.on('checkContinue', handleRequest);
 function rawJsonAnswer(socket, code, message, errorCode, allowGet = false, omitBody = false) {
   // A call arriving on a socket that has already closed
   // must not recreate its entry: socketState would mint a
-  // fresh one, trackInFlight would count this answer on
+  // new one, trackInFlight would count this answer on
   // it, and no second close would ever remove it, so the
   // entry would stay for the life of the process. No
   // parser path has been observed to deliver such a call;

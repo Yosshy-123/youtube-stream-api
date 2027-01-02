@@ -353,7 +353,6 @@ test('missing source fields become null, never missing keys', () => {
   assert.deepEqual(tracked.track, { id: 'en.4', label: 'English', isDefault: null });
   assert.equal(p.title, null);
   assert.equal(p.duration, null);
-  assert.equal(p.expiresInSeconds, 3600);
 });
 
 test('formats without an itag are never deduped away', () => {
@@ -378,13 +377,10 @@ test('metadata falls back per field to later sources', () => {
   ]);
   assert.equal(p.title, 'T');
   assert.equal(p.duration, 60);
-  assert.equal(p.expiresInSeconds, 3600);
 
   // An empty-string title states no title for fallback: the
   // next source's title wins. Numeric zeroes are real values
-  // and are kept as 0; expiresInSeconds is the minimum
-  // stated, 0 included (service.js drops expired sources
-  // before shaping; all-expired is a 502).
+  // and are kept as 0.
   const zeroed = buildPayload('ABCDEFGHIJK', [
     wrap({
       videoDetails: { title: '', lengthSeconds: '0' },
@@ -397,10 +393,10 @@ test('metadata falls back per field to later sources', () => {
     wrap({ adaptiveFormats: [fmt({ itag: 248 })] }),
   ]);
   assert.deepEqual(
-    [zeroed.title, zeroed.duration, zeroed.expiresInSeconds,
+    [zeroed.title, zeroed.duration,
       zeroed.streams.video.find((v) => v.itag === 137).size,
       zeroed.streams.audio[0].sampleRate, zeroed.streams.audio[0].size],
-    ['T', 0, 0, 0, 0, 0]);
+    ['T', 0, 0, 0, 0]);
 });
 
 test('container and codecs split from mimeType', () => {
@@ -569,16 +565,10 @@ test('a non-default track with a missing id keeps its own identity, behind defau
   assert.deepEqual(p2.streams.audio.map((a) => a.url), ['https://x.googlevideo.com/en251', 'https://x.googlevideo.com/hi251']);
 });
 
-test('expiresInSeconds is the minimum across sources', () => {
-  const src = (expiresInSeconds) => wrap({ expiresInSeconds, adaptiveFormats: [fmt({ itag: 137 })] });
-  assert.equal(buildPayload('ABCDEFGHIJK', [src('10000'), src('100')]).expiresInSeconds, 100);
-  assert.equal(buildPayload('ABCDEFGHIJK', [src('100'), src('10000')]).expiresInSeconds, 100);
-});
-
-test('top-level payload has exactly the seven keys, in order', () => {
+test('top-level payload has exactly the six keys, in order', () => {
   const p = buildPayload('ABCDEFGHIJK', [sourceData]);
   assert.deepEqual(Object.keys(p),
-    ['id', 'title', 'duration', 'expiresInSeconds', 'isLive', 'hlsManifestUrl', 'streams']);
+    ['id', 'title', 'duration', 'isLive', 'hlsManifestUrl', 'streams']);
   assert.equal(p.isLive, false);
   assert.equal(p.hlsManifestUrl, null);
   assert.deepEqual(Object.keys(p.streams), ['video', 'audio']);
@@ -1308,7 +1298,6 @@ test('fractional values are as stated in every numeric field, never rounded', ()
   assert.equal(video.bitrate, 4_000_000.5);
   assert.equal(video.size, null);
   assert.equal(p.streams.audio[0].bitrate, 140_000.5);
-  assert.equal(p.expiresInSeconds, 3600);
   // A decimal spelling is not an integer string in any field.
   const whole = buildPayload('ABCDEFGHIJK', [
     wrap({

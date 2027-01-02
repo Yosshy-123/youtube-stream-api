@@ -6,7 +6,8 @@
 // rejection, runSync's listed environment and
 // bound, collectTail's kept tail and chunk judgment,
 // testConfig's load under a hostile ambient
-// environment, sessionOf's spelling, sessionStub's
+// environment, loadConfig's environment and cache
+// restoration on success and on throw, sessionOf's spelling, sessionStub's
 // currency, and okData's client-name refusal,
 // makeService's cooldown default, countedConnection's
 // live count, queuedProvider's exhaustion sentinel and
@@ -36,6 +37,7 @@ const {
   rejectsCodeMessage,
   rejectsCodeMessageIncludes,
   testConfig,
+  loadConfig,
 } = require('../test-helpers/common');
 const {
   sessionOf, sessionStub, countedSession, okData, refused, makeService,
@@ -76,7 +78,7 @@ test('stubRes closes once, however often destroy follows', () => {
   assert.equal(ended.destroyCalls, 1);
 });
 
-test('serviceResult mints a fresh round sequence per call', () => {
+test('serviceResult mints a new round sequence per call', () => {
   assert.ok(serviceResult().roundSeq < serviceResult().roundSeq);
   assert.equal(serviceResult({ roundSeq: 7 }).roundSeq, 7);
 });
@@ -390,6 +392,65 @@ test('testConfig loads under a hostile ambient environment and restores it', () 
   assert.equal(loaded.port, 'invalid', 'ambient PORT restored after the load');
   assert.equal(loaded.cacheTtlMs, 'invalid', 'ambient CACHE_TTL_MS restored');
   assert.equal(loaded.httpsProxy, envOverrides.https_proxy ?? null);
+});
+
+test('loadConfig restores the environment and cache entry, throw included', () => {
+  // The shared loader clears every name config reads and
+  // applies the stated entries; whatever it cleared or
+  // stated -- a name config does not read included -- and
+  // any prior module-cache entry stand restored after,
+  // on a startup error as on success.
+  const configPath = require.resolve('../src/config');
+  const savedPort = process.env.PORT;
+  const savedExtra = process.env.HELPERS_TEST_EXTRA;
+  const savedCache = require.cache[configPath];
+  const sentinel = { exports: { sentinel: true } };
+  process.env.PORT = '18081';
+  process.env.HELPERS_TEST_EXTRA = 'before';
+  require.cache[configPath] = sentinel;
+  try {
+    assert.throws(
+      () => loadConfig({ PORT: 'bad', HELPERS_TEST_EXTRA: 'stated' }),
+      /PORT must be an integer/);
+    assert.equal(process.env.PORT, '18081', 'cleared name restored on throw');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, 'before',
+      'stated name config does not read restored on throw');
+    assert.equal(require.cache[configPath], sentinel,
+      'prior cache entry restored on throw');
+    const loaded = loadConfig({ PORT: '18082', HELPERS_TEST_EXTRA: 'stated' });
+    assert.equal(loaded.port, 18082);
+    assert.equal(process.env.PORT, '18081', 'cleared name restored on success');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, 'before',
+      'stated name config does not read restored on success');
+    assert.equal(require.cache[configPath], sentinel,
+      'prior cache entry restored on success');
+    // Absent before stays absent after, success and throw
+    // alike: the fresh cache entry is dropped, not left.
+    delete process.env.PORT;
+    delete process.env.HELPERS_TEST_EXTRA;
+    delete require.cache[configPath];
+    loadConfig({ PORT: '18083', HELPERS_TEST_EXTRA: 'stated' });
+    assert.equal(process.env.PORT, undefined, 'absent name absent after success');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, undefined,
+      'absent stated name absent after success');
+    assert.equal(require.cache[configPath], undefined,
+      'no cache entry left after success');
+    assert.throws(
+      () => loadConfig({ PORT: 'bad', HELPERS_TEST_EXTRA: 'stated' }),
+      /PORT must be an integer/);
+    assert.equal(process.env.PORT, undefined, 'absent name absent after throw');
+    assert.equal(process.env.HELPERS_TEST_EXTRA, undefined,
+      'absent stated name absent after throw');
+    assert.equal(require.cache[configPath], undefined,
+      'no cache entry left after throw');
+  } finally {
+    if (savedPort === undefined) delete process.env.PORT;
+    else process.env.PORT = savedPort;
+    if (savedExtra === undefined) delete process.env.HELPERS_TEST_EXTRA;
+    else process.env.HELPERS_TEST_EXTRA = savedExtra;
+    if (savedCache === undefined) delete require.cache[configPath];
+    else require.cache[configPath] = savedCache;
+  }
 });
 
 test('runSync neither inherits the ambient environment nor runs unbounded', async () => {
