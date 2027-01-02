@@ -254,7 +254,7 @@ test('withEnv sets, deletes and restores, even on throw', async () => {
 });
 
 test('withConsoleError captures, answers, and restores even on throw', async () => {
-  const standingError = console.error;
+  const realError = console.error;
   const logged = [];
   const answer = await withConsoleError(logged, async () => {
     console.error('captured');
@@ -262,12 +262,12 @@ test('withConsoleError captures, answers, and restores even on throw', async () 
   });
   assert.equal(answer, 'done');
   assert.deepEqual(logged, ['captured']);
-  assert.equal(console.error, standingError, 'the standing console.error is restored');
+  assert.equal(console.error, realError, 'the real console.error is restored');
   await assert.rejects(
     withConsoleError(logged, async () => { throw new Error('inside broke'); }),
     /inside broke/
   );
-  assert.equal(console.error, standingError, 'restored even on throw');
+  assert.equal(console.error, realError, 'restored even on throw');
 });
 
 test('withDateOffset offsets both clocks, answers, and restores even on throw', async () => {

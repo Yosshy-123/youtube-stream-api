@@ -91,17 +91,23 @@ const BOT_REASON_RE = /confirm you’re not a bot/i;
 // and reason as stated, or the HTTP status of a 403/429
 // answer. The outward answer does not carry this; it is the
 // observation record classification wording is judged from.
-// Status and reason are quoted as stated, never truncated,
-// so a stated newline cannot forge a second log line; the
-// upstream response byte cap bounds their length.
-// JSON.stringify alone leaves DEL, the C1 controls, the
-// line/paragraph separators and format characters (bidi
-// controls included) raw, so those are escaped too, as in
-// scripts/check-version-bump.js's log sanitizer: the quoted
-// text stays recoverable as stated, on one line, with no
-// terminal control or visual reordering in it.
+// Status and reason are quoted as stated, so a stated
+// newline cannot forge a second log line, but each quote
+// is capped: a stated value can run to the upstream
+// response byte cap, and one multi-megabyte log line
+// stalls log ingestion. Measured statuses and reasons are
+// under 100 characters, so the cap leaves every measured
+// value whole; a longer value is quoted to the cap and
+// its full length follows the quote, so the truncation is
+// stated, never silent. JSON.stringify alone leaves DEL,
+// the C1 controls, the line/paragraph separators and
+// format characters (bidi controls included) raw, so those
+// are escaped too, as in scripts/check-version-bump.js's
+// log sanitizer: the quoted text stays on one line, with
+// no terminal control or visual reordering in it.
+const LOG_QUOTE_CAP = 256;
 const quoteForLog = (value) =>
-  JSON.stringify(value).replace(
+  JSON.stringify(value.slice(0, LOG_QUOTE_CAP)).replace(
     /[\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/gu,
     (ch) => {
       const cp = ch.codePointAt(0);
@@ -110,6 +116,9 @@ const quoteForLog = (value) =>
         : `\\u${cp.toString(16).padStart(4, '0')}`;
     }
   );
+const quotedFieldForLog = (name, value) =>
+  `${name}=${quoteForLog(value)}` +
+  (value.length > LOG_QUOTE_CAP ? ` ${name}Chars=${value.length}` : '');
 const logUpstreamFailure = (clientKey, fields) =>
   console.error(`upstream failure route=${clientKey} ${fields}`);
 
@@ -209,8 +218,8 @@ function createRouteFetcher({ fetchPlayer, cache, failures }) {
         detailParts.some((v) => BOT_REASON_RE.test(v));
       logUpstreamFailure(
         clientKey,
-        `status=${quoteForLog(typeof status === 'string' ? status : 'unknown')} ` +
-          `reason=${quoteForLog(detailParts.join(' '))}`
+        `${quotedFieldForLog('status', typeof status === 'string' ? status : 'unknown')} ` +
+          quotedFieldForLog('reason', detailParts.join(' '))
       );
       return statedFailure(
         restricted === 'region' ? 404 : restricted === 'age' || status === 'LOGIN_REQUIRED' ? 403 : KNOWN_UNPLAYABLE_STATUSES.has(status) ? 404 : 502,

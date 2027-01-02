@@ -2689,6 +2689,20 @@ test('playability failures carry their machine-readable code and log one line ea
       { session: throttledBackgroundSession() }
     );
     await runScenario(forgedSvc, 502, 'upstream_error', 4, 'forged status');
+    // A stated status and reason past the log quote cap are
+    // quoted to the cap, with each full length stated after
+    // its quote: one failure line stays bounded however
+    // long the stated values run.
+    const hugeSvc = makeService(
+      async () => ({
+        playabilityStatus: {
+          status: 'S'.repeat(300),
+          reason: 'x'.repeat(10_000),
+        },
+      }),
+      { session: throttledBackgroundSession() }
+    );
+    await runScenario(hugeSvc, 502, 'upstream_error', 4, 'huge status and reason');
   });
   assert.ok(
     logged.includes(
@@ -2725,6 +2739,14 @@ test('playability failures carry their machine-readable code and log one line ea
   assert.ok(
     logged.every((line) => !/[\u007f-\u009f\u034f\u2028\u2029\p{Cf}]/u.test(line)),
     `no raw separator or control in a log entry: ${JSON.stringify(logged)}`
+  );
+  assert.ok(
+    logged.includes(
+      'upstream failure route=visionos ' +
+      `status="${'S'.repeat(256)}" statusChars=300 ` +
+      `reason="${'x'.repeat(256)}" reasonChars=10000`
+    ),
+    'a stated value past the cap is quoted to the cap with its full length'
   );
 });
 
